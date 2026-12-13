@@ -129,6 +129,12 @@ app.post('/ai/rsvp-chase', limiter(10), requireUser, async (req: Request, res: R
   try {
     const { createClient } = await import('@supabase/supabase-js');
     const sb = createClient(SUPABASE_URL!, SUPABASE_SERVICE_ROLE_KEY!);
+    // service_role bypassa RLS: verificar propiedad antes de contar.
+    const { data: owned, error: ownErr } = await sb
+      .from('events').select('id')
+      .eq('id', eventId).eq('owner_id', res.locals.userId).maybeSingle();
+    if (ownErr) throw ownErr;
+    if (!owned) return void res.status(404).json({ error: 'not_found' });
     const { count, error } = await sb.from('guests').select('id', { count: 'exact', head: true })
       .eq('event_id', eventId).eq('rsvp_status', 'pending').eq('is_deleted', false);
     if (error) throw error;

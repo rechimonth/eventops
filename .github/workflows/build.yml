@@ -19,6 +19,30 @@ jobs:
       - run: npm run test:logic
       - run: npm run test:rls
       - run: npm run typecheck
+  rls-pg:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: RLS owner isolation on real PostgreSQL
+        env:
+          EVENTOPS_USE_EXTERNAL_PG: 'true'
+          PGHOST: localhost
+          PGPORT: '5432'
+          PGUSER: postgres
+          PGPASSWORD: postgres
+        run: bash scripts/test-rls.sh
   eas-preview:
     needs: verify
     if: github.ref == 'refs/heads/main'

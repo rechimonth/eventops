@@ -11,6 +11,7 @@
     "test": "jest",
     "test:logic": "jest __tests__/budget.test.ts __tests__/gantt.test.ts __tests__/retry.test.ts __tests__/sync.test.ts __tests__/landing.test.ts",
     "test:rls": "node supabase/tests/rls_isolation.mjs",
+    "test:rls:pg": "bash scripts/test-rls.sh",
     "test:e2e": "detox test",
     "typecheck": "tsc --noEmit",
     "sync:check": "ts-node scripts/check-sync.ts"

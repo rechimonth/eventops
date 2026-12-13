@@ -82,6 +82,31 @@ credenciales y está prohibido tocar producción). Para aplicarla:
    o el mecanismo habitual del proyecto.
 3. Verificar con dos cuentas reales que A no ve datos de B.
 
+## HITO 1 — segunda capa de verificación (ejecución de reconciliación)
+
+Se conservó la implementación previa (`868cc43`) como base. Sobre ella se añadió:
+
+- `supabase/tests/bootstrap.sql`, `supabase/tests/seed.sql`,
+  `supabase/tests/rls_isolation.sql` y `scripts/test-rls.sh`: segunda suite que
+  corre sobre **PostgreSQL real** (clúster temporal local o servicio en CI), con
+  `SET ROLE authenticated/anon` y claims JWT. Complementa la suite PGlite y valida
+  el mismo aislamiento en un motor distinto.
+  - Script: `npm run test:rls:pg`.
+  - CI: job `rls-pg` con `postgres:17`.
+  - Control negativo verificado: al desactivar RLS en `guests`, la suite falla.
+- `functions/server.ts`: `/ai/rsvp-chase` usa `service_role` (bypassa RLS); ahora
+  verifica `events.owner_id = userId` antes de contar y responde 404 si el evento
+  no pertenece al usuario. Cierra una fuga de conteo entre inquilinos sin
+  reconstruir el backend.
+
+Evidencia (2026-12-13):
+- `npm run test:rls` (PGlite) → 32/32.
+- `npm run test:rls:pg` (PostgreSQL 17 real, local y modo externo) → PASS.
+- `npm run test:logic` → 15/15; `npm run typecheck` → OK.
+- Migración `0003` aplicada dos veces seguidas → OK (idempotente).
+
+Nota: el modelo de organizaciones/membresías sigue fuera de alcance (no definido).
+
 ## Hitos pendientes (continuar en próximas ejecuciones)
 
 - **HITO 2 — Almacenamiento local persistente**: `src/db/database.ts` usa LokiJS en
