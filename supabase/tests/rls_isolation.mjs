@@ -97,6 +97,7 @@ await db.exec(`
 await db.exec(readSql('supabase/schema.sql'));
 await db.exec(readSql('supabase/migrations/0002_soft_delete_lww.sql'));
 await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
+await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
 
 async function as(role, userId, fn) {
   await db.exec('reset role');
@@ -301,6 +302,34 @@ ok(
   svcGuests.some((r) => r.id === gA1) && svcGuests.some((r) => r.id === gB1),
   'service_role bypasses RLS (backend /rsvp path)',
 );
+
+// ---- schema mirror completeness + idempotencia (HITO 2) -------------------
+const syncCols = await db.query(`
+  select table_name, column_name
+  from information_schema.columns
+  where table_schema = 'public'
+    and table_name in ('events', 'guests', 'providers', 'budget_items', 'timeline_nodes')
+    and column_name in ('is_deleted', 'last_write_at', 'last_writer')
+`);
+ok(
+  syncCols.rows.length === 15,
+  'all sync tables expose is_deleted/last_write_at/last_writer',
+);
+
+const ownerCol = await db.query(`
+  select 1 from information_schema.columns
+  where table_schema = 'public' and table_name = 'events' and column_name = 'owner_id'
+`);
+ok(ownerCol.rows.length === 1, 'events has owner_id for the local mirror');
+
+let idempotent = true;
+try {
+  await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
+  await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
+} catch {
+  idempotent = false;
+}
+ok(idempotent, '0003 + 0004 can be applied twice (idempotent)');
 
 await db.close();
 

@@ -70,6 +70,7 @@ echo "[rls] aplicando schema + migraciones"
 admin_psql "$DB_NAME" -f supabase/schema.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0002_soft_delete_lww.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0003_rls_owner_isolation.sql >/dev/null
+admin_psql "$DB_NAME" -f supabase/migrations/0004_uniform_sync_columns.sql >/dev/null
 
 echo "[rls] cargando fixtures (2 inquilinos)"
 admin_psql "$DB_NAME" -f supabase/tests/seed.sql >/dev/null

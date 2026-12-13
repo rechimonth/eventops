@@ -9,7 +9,7 @@
     "ios": "expo run:ios",
     "web": "expo start --web",
     "test": "jest",
-    "test:logic": "jest __tests__/budget.test.ts __tests__/gantt.test.ts __tests__/retry.test.ts __tests__/sync.test.ts __tests__/landing.test.ts",
+    "test:logic": "jest __tests__/budget.test.ts __tests__/gantt.test.ts __tests__/retry.test.ts __tests__/sync.test.ts __tests__/landing.test.ts __tests__/storage.test.ts",
     "test:rls": "node supabase/tests/rls_isolation.mjs",
     "test:rls:pg": "bash scripts/test-rls.sh",
     "test:e2e": "detox test",
@@ -38,6 +38,7 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.3",
+    "@morrowdigital/watermelondb-expo-plugin": "^2.3.3",
     "@types/express": "^4.17.21",
     "@types/jest": "^29.5.0",
     "@types/node": "^20.12.0",

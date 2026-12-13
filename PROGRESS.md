@@ -8,10 +8,11 @@ Repo: `rechimonth/eventops` (exclusivo)
 ## Estado del entorno (esta ejecución)
 
 - OpenHands inició correctamente. No fue un caso `SKIPPED — Preparing environment`.
-- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (1437 paquetes, ~19s con caché).
-- `npm run test:logic` → 15/15 tests OK.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- `npm run test:logic` → 26/26 tests OK (se sumaron los de almacenamiento).
 - `npm run typecheck` → OK (sin errores).
-- `npm run test:rls` → 32/32 checks OK.
+- `npm run test:rls` → 35/35 checks OK.
+- `npm run test:rls:pg` → PASS (PostgreSQL 17 real).
 
 ## HITO 1 — Seguridad y RLS: COMPLETADO
 
@@ -107,17 +108,66 @@ Evidencia (2026-12-13):
 
 Nota: el modelo de organizaciones/membresías sigue fuera de alcance (no definido).
 
+## HITO 2 — Almacenamiento local persistente: COMPLETADO
+
+### Archivos
+
+- `src/db/storageMode.ts` (nuevo): selección de adaptador pura y testeable.
+- `src/db/database.ts`: un modo por entorno, sin fallback silencioso.
+- `src/db/watermelonSchema.ts`: esquema v4 (espejo completo de Supabase).
+- `src/db/migrations.ts` (nuevo): migración local v3 → v4.
+- `src/db/models.ts`: modelos alineados 1:1 con el esquema.
+- `supabase/migrations/0004_uniform_sync_columns.sql`: columnas LWW/soft delete
+  uniformes en `events`, `providers`, `budget_items`, `timeline_nodes` + índices.
+- `__tests__/storage.test.ts`: 11 tests (selección de modo + invariantes de esquema).
+- `app.json` + `package.json`: plugin `@morrowdigital/watermelondb-expo-plugin@2.3.3`.
+
+### Comportamiento
+
+- Nativo producción → **SQLite persistente** (`jsi: true`, `dbName: eventops`).
+  Si el módulo nativo no está compilado, se lanza un error explícito; ya no se
+  cae a LokiJS en memoria.
+- `EXPO_PUBLIC_USE_MOCKS=true` (sin `EXPO_PUBLIC_USE_SQLITE`) → LokiJS en memoria,
+  con warning; solo demos.
+- Web producción → LokiJS sobre IndexedDB (persistente); web mock → memoria.
+- `EXPO_PUBLIC_USE_SQLITE=true` fuerza SQLite aunque haya mocks.
+- Esquema v4 agrega `is_deleted`, `last_write_at`, `last_writer`, `owner_id`
+  (events), `invite_slug`, `source`, `phone`, `venue_lat/lng` y timestamps; la
+  migración local v3 → v4 los crea en instalaciones existentes.
+
+### Evidencia (2026-12-13, ejecución de continuación)
+
+- `npm run typecheck` → OK.
+- `npm run test:logic` → 26/26.
+- `npm run test:rls` → 35/35 (incluye 3 checks nuevos de esquema e idempotencia).
+- `npm run test:rls:pg` → PASS.
+- `npx expo config --type prebuild` → exit 0 (el plugin resuelve).
+
+### Límites y pendientes de este hito
+
+- No se compiló un binario nativo (no hay Android SDK/Xcode en el entorno): el
+  plugin se validó a nivel de configuración, no con un build real de EAS.
+- `npx expo-doctor` reporta 2 fallos **preexistentes** (peers de `expo-router` y
+  `sentry-expo` sin instalar, y drift de versiones de `react-native`,
+  `expo-contacts`, `netinfo`, `sentry-expo`). No los introdujo este cambio y no
+  se tocaron para no mezclar alcances; conviene resolverlos en un hito de build.
+
 ## Hitos pendientes (continuar en próximas ejecuciones)
 
-- **HITO 2 — Almacenamiento local persistente**: `src/db/database.ts` usa LokiJS en
-  memoria por defecto; SQLite no está garantizado. LokiJS solo para mocks/demos.
-- **HITO 3 — Modelos/esquema**: alinear `src/db/models.ts` con
-  `watermelonSchema.ts` y el esquema remoto; cobertura uniforme de soft delete/LWW.
-- **HITO 4 — Sincronización bidireccional**: `src/sync/syncEngine.ts` no cubre todos
-  los escenarios (pull/push/soft delete) ni la entidad raíz `events`; `RetryQueue`
-  debe procesar efectivamente la cola, no solo encolarla.
-- **HITO 5 — Errores y pruebas integrales**: dejar de ocultar fallos detrás de
-  `offline`; probar sincronización integral con dos usuarios.
+- **HITO 3 — Sincronización bidireccional**: `src/sync/syncEngine.ts` solo mueve
+  4 tablas (falta `events`), descarta borrados en pull y no procesa `deleted` en
+  push; `src/db/sync.ts:pushPull` sigue siendo un stub. **Ojo**: el pull pasa
+  filas crudas de Supabase a Watermelon; los timestamptz (`updated_at`,
+  `last_write_at`, `created_at`) llegan como ISO string y Watermelon los
+  sanitiza a `0` en columnas numéricas. Hay que convertirlos a epoch ms antes de
+  aplicar `changes` (y hacer lo inverso en push).
+- **HITO 4 — RetryQueue efectiva**: hoy el drenaje vive solo en
+  `SyncSemaphore.tsx` (evento NetInfo), no al arrancar ni por temporizador; al
+  agotar `MAX_ATTEMPTS` se descarta el cambio en silencio.
+- **HITO 5 — Errores visibles y pruebas integrales**: `syncEngine` etiqueta todo
+  como `offline` (incluso 401/403/RLS) y faltan pruebas de sync con dos usuarios.
+- **HITO 6 — Build nativo**: resolver peers/versiones de `expo-doctor` y validar
+  un build EAS con el plugin de WatermelonDB.
 
 ## Reglas de continuidad
 
