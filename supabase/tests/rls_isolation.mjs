@@ -1,0 +1,308 @@
+// RLS isolation tests for EventOps (HITO 1).
+//
+// Runs real PostgreSQL (PGlite, WASM) with real roles and JWT claims:
+//   * anon          -> unauthenticated client
+//   * authenticated -> mobile client carrying a Supabase JWT (sub = user id)
+//   * service_role  -> backend only, BYPASSRLS (POST /rsvp path)
+//
+// The test applies schema.sql + migrations in order, seeds two independent
+// owners, then asserts cross-tenant reads/writes are blocked by RLS. It never
+// uses a superuser to prove isolation: every assertion runs under SET ROLE.
+//
+// Usage: npm run test:rls   (or: node supabase/tests/rls_isolation.mjs)
+
+import { PGlite } from '@electric-sql/pglite';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const repoRoot = join(here, '..', '..');
+const readSql = (rel) => readFileSync(join(repoRoot, rel), 'utf8');
+
+let passed = 0;
+let failed = 0;
+
+function ok(condition, name) {
+  if (condition) {
+    passed += 1;
+    console.log(`ok ${passed} - ${name}`);
+  } else {
+    failed += 1;
+    console.error(`not ok - ${name}`);
+  }
+}
+
+async function rejects(fn, name) {
+  try {
+    await fn();
+    failed += 1;
+    console.error(`not ok - ${name} (expected rejection, got success)`);
+  } catch {
+    passed += 1;
+    console.log(`ok ${passed} - ${name}`);
+  }
+}
+
+async function noAccess(fn, name) {
+  try {
+    const rows = await fn();
+    ok(rows.length === 0, `${name} (no rows)`);
+  } catch {
+    ok(true, `${name} (rejected)`);
+  }
+}
+
+const sameSet = (actual, expected) => {
+  const a = [...actual].sort().join('|');
+  const b = [...expected].sort().join('|');
+  return a === b;
+};
+
+const db = new PGlite();
+await db.waitReady;
+
+// Supabase-compatible auth emulation: auth.uid() reads the JWT claims GUC.
+await db.exec(`
+  do $$
+  begin
+    if not exists (select 1 from pg_roles where rolname = 'anon') then
+      create role anon nologin noinherit;
+    end if;
+    if not exists (select 1 from pg_roles where rolname = 'authenticated') then
+      create role authenticated nologin noinherit;
+    end if;
+    if not exists (select 1 from pg_roles where rolname = 'service_role') then
+      create role service_role nologin noinherit bypassrls;
+    end if;
+  end $$;
+
+  create schema if not exists auth;
+
+  create or replace function auth.uid()
+  returns uuid
+  language sql
+  stable
+  as $$
+    select (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')::uuid
+  $$;
+
+  grant usage on schema public to anon, authenticated, service_role;
+  grant usage on schema auth to anon, authenticated, service_role;
+  grant execute on function auth.uid() to anon, authenticated, service_role;
+`);
+
+// Apply the project schema and every migration in order.
+await db.exec(readSql('supabase/schema.sql'));
+await db.exec(readSql('supabase/migrations/0002_soft_delete_lww.sql'));
+await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
+
+async function as(role, userId, fn) {
+  await db.exec('reset role');
+  const claims = userId ? JSON.stringify({ sub: userId, role }) : '';
+  await db.query("select set_config('request.jwt.claims', $1, false)", [claims]);
+  await db.exec(`set role ${role}`);
+  try {
+    return await fn();
+  } finally {
+    await db.exec('reset role');
+    await db.query("select set_config('request.jwt.claims', '', false)");
+  }
+}
+
+const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
+
+// ---- Fixtures: two independent owners -------------------------------------
+const A = randomUUID();
+const B = randomUUID();
+const evA1 = randomUUID();
+const evA2 = randomUUID();
+const evB1 = randomUUID();
+const gA1 = randomUUID();
+const gB1 = randomUUID();
+const pA1 = randomUUID();
+const pB1 = randomUUID();
+const bA1 = randomUUID();
+const bB1 = randomUUID();
+const tA1 = randomUUID();
+const tB1 = randomUUID();
+
+await db.query(
+  `insert into public.events (id, owner_id, name, event_date) values
+     ($1, $2, 'A1', now()), ($3, $2, 'A2', now()), ($4, $5, 'B1', now())`,
+  [evA1, A, evA2, evB1, B],
+);
+await db.query(
+  `insert into public.guests (id, event_id, full_name, invite_slug) values
+     ($1, $2, 'Guest A', 'slug-a-1'), ($3, $4, 'Guest B', 'slug-b-1')`,
+  [gA1, evA1, gB1, evB1],
+);
+await db.query(
+  `insert into public.providers (id, event_id, category, name, qr_token) values
+     ($1, $2, 'catering', 'Prov A', 'qr-a-1'), ($3, $4, 'catering', 'Prov B', 'qr-b-1')`,
+  [pA1, evA1, pB1, evB1],
+);
+await db.query(
+  `insert into public.budget_items (id, event_id, concept, amount) values
+     ($1, $2, 'Budget A', 100), ($3, $4, 'Budget B', 200)`,
+  [bA1, evA1, bB1, evB1],
+);
+await db.query(
+  `insert into public.timeline_nodes (id, event_id, title, starts_at, ends_at) values
+     ($1, $2, 'Timeline A', now(), now() + interval '1 hour'),
+     ($3, $4, 'Timeline B', now(), now() + interval '1 hour')`,
+  [tA1, evA1, tB1, evB1],
+);
+
+// ---- Owner A: reads only its own rows -------------------------------------
+ok(
+  sameSet((await as('authenticated', A, () => rows('select id from public.events'))).map((r) => r.id), [evA1, evA2]),
+  'A only reads its own events',
+);
+ok(
+  sameSet((await as('authenticated', A, () => rows('select id from public.guests'))).map((r) => r.id), [gA1]),
+  'A only reads its own guests',
+);
+ok(
+  sameSet((await as('authenticated', A, () => rows('select id from public.providers'))).map((r) => r.id), [pA1]),
+  'A only reads its own providers',
+);
+ok(
+  sameSet((await as('authenticated', A, () => rows('select id from public.budget_items'))).map((r) => r.id), [bA1]),
+  'A only reads its own budget items',
+);
+ok(
+  sameSet((await as('authenticated', A, () => rows('select id from public.timeline_nodes'))).map((r) => r.id), [tA1]),
+  'A only reads its own timeline nodes',
+);
+
+// ---- Owner B: symmetric isolation -----------------------------------------
+ok(
+  sameSet((await as('authenticated', B, () => rows('select id from public.events'))).map((r) => r.id), [evB1]),
+  'B only reads its own events',
+);
+ok(
+  sameSet((await as('authenticated', B, () => rows('select id from public.guests'))).map((r) => r.id), [gB1]),
+  'B only reads its own guests',
+);
+ok(
+  (await as('authenticated', B, () => rows('update public.events set name = $1 where id = $2 returning id', ['x', evA1]))).length === 0,
+  'B cannot update an event owned by A',
+);
+
+// ---- A cannot mutate B's rows ---------------------------------------------
+ok(
+  (await as('authenticated', A, () => rows('update public.events set name = $1 where id = $2 returning id', ['hacked', evB1]))).length === 0,
+  'A cannot update an event owned by B',
+);
+ok(
+  (await as('authenticated', A, () => rows('delete from public.events where id = $1 returning id', [evB1]))).length === 0,
+  'A cannot delete an event owned by B',
+);
+ok(
+  (await as('authenticated', A, () => rows('update public.guests set full_name = $1 where id = $2 returning id', ['x', gB1]))).length === 0,
+  'A cannot update a guest owned by B',
+);
+ok(
+  (await as('authenticated', A, () => rows('delete from public.guests where id = $1 returning id', [gB1]))).length === 0,
+  'A cannot delete a guest owned by B',
+);
+ok(
+  (await as('authenticated', A, () => rows('delete from public.timeline_nodes where id = $1 returning id', [tB1]))).length === 0,
+  'A cannot delete a timeline node owned by B',
+);
+
+// ---- A cannot attach new/edited rows to B's event -------------------------
+await rejects(
+  () => as('authenticated', A, () => rows(`insert into public.guests (event_id, full_name) values ($1, 'intruder')`, [evB1])),
+  'A cannot insert a guest into B event',
+);
+await rejects(
+  () => as('authenticated', A, () => rows(`insert into public.providers (event_id, category, name, qr_token) values ($1, 'c', 'n', 'qr-intruder')`, [evB1])),
+  'A cannot insert a provider into B event',
+);
+await rejects(
+  () => as('authenticated', A, () => rows('update public.guests set event_id = $1 where id = $2', [evB1, gA1])),
+  'A cannot move its own guest to B event',
+);
+await rejects(
+  () => as('authenticated', A, () => rows('update public.budget_items set event_id = $1 where id = $2', [evB1, bA1])),
+  'A cannot move its own budget item to B event',
+);
+await rejects(
+  () => as('authenticated', A, () => rows('update public.events set owner_id = $1 where id = $2', [B, evA2])),
+  'A cannot hand its own event to B',
+);
+
+// ---- The legitimate owner can operate -------------------------------------
+const inserted = await as('authenticated', A, () =>
+  rows(`insert into public.guests (event_id, full_name) values ($1, 'new guest') returning id`, [evA1]),
+);
+ok(inserted.length === 1, 'A can insert a guest into its own event');
+const newGuestId = inserted[0]?.id;
+ok(
+  (await as('authenticated', A, () => rows('update public.guests set full_name = $1 where id = $2 returning id', ['renamed', newGuestId]))).length === 1,
+  'A can update its own guest',
+);
+ok(
+  (await as('authenticated', A, () => rows('delete from public.guests where id = $1 returning id', [newGuestId]))).length === 1,
+  'A can delete its own guest',
+);
+const autoEvent = await as('authenticated', A, () =>
+  rows(`insert into public.events (name, event_date) values ('auto', now()) returning id, owner_id`),
+);
+ok(autoEvent.length === 1 && autoEvent[0].owner_id === A, 'event insert defaults owner_id to auth.uid()');
+
+// ---- Unauthenticated (anon) has no access ---------------------------------
+await noAccess(() => as('anon', null, () => rows('select id from public.guests')), 'anon cannot read guests');
+await noAccess(() => as('anon', null, () => rows('select id from public.events')), 'anon cannot read events');
+await noAccess(() => as('anon', null, () => rows('select id from public.audit_logs')), 'anon cannot read audit logs');
+await rejects(
+  () => as('anon', null, () => rows(`insert into public.guests (event_id, full_name) values ($1, 'anon')`, [evA1])),
+  'anon cannot insert guests',
+);
+
+// ---- authenticated without JWT claims cannot operate ----------------------
+ok(
+  (await as('authenticated', null, () => rows('select id from public.events'))).length === 0,
+  'authenticated without claims reads no events',
+);
+await rejects(
+  () => as('authenticated', null, () => rows(`insert into public.events (name, event_date) values ('noauth', now())`)),
+  'authenticated without claims cannot insert events',
+);
+
+// ---- Audit logs: owner-only reads, trigger writes -------------------------
+const aAudit = await as('authenticated', A, () => rows('select event_id from public.audit_logs'));
+ok(
+  aAudit.length > 0 && aAudit.every((r) => r.event_id === evA1),
+  'A only reads audit logs of its own events',
+);
+const bAudit = await as('authenticated', B, () => rows('select event_id from public.audit_logs'));
+ok(
+  bAudit.length > 0 && bAudit.every((r) => r.event_id === evB1),
+  'B only reads audit logs of its own events',
+);
+await rejects(
+  () =>
+    as('authenticated', A, () =>
+      rows(
+        `insert into public.audit_logs (event_id, actor, action, entity, entity_id) values ($1, 'x', 'INSERT', 'x', '1')`,
+        [evA1],
+      ),
+    ),
+  'A cannot write audit logs directly',
+);
+
+// ---- service_role keeps full access for the backend RSVP path -------------
+const svcGuests = await as('service_role', null, () => rows('select id from public.guests'));
+ok(
+  svcGuests.some((r) => r.id === gA1) && svcGuests.some((r) => r.id === gB1),
+  'service_role bypasses RLS (backend /rsvp path)',
+);
+
+await db.close();
+
+console.log(`\nRLS isolation: ${passed} passed, ${failed} failed`);
+if (failed > 0) process.exit(1);
