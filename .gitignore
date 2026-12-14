@@ -7,6 +7,8 @@ node_modules/
 android/
 ios/
 dist/
+# compiled helpers for the two-user sync integration test
+.test-build/
 # env & secrets
 .env
 .env.local

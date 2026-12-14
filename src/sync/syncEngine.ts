@@ -12,6 +12,12 @@ import {
   type SyncTable,
   type TableChanges,
 } from './mapping';
+import {
+  classifySyncError,
+  statusForFailure,
+  type SyncFailure,
+  type SyncFailureStatus,
+} from './syncErrors';
 
 // FASE 9/HITO 3: sync() real bidireccional con WatermelonDB.
 // - pullChanges: trae TODAS las tablas (incluida la raíz `events`) desde
@@ -23,7 +29,12 @@ import {
 //   guarda como epoch ms. mapping.ts convierte en ambos sentidos.
 // - Conflictos: Last-Write-Wins por last_write_at (reloj LWW) + updated_at.
 
-export type SyncStatus = 'syncing' | 'ok' | 'offline' | 'error';
+export type SyncStatus = 'syncing' | 'ok' | SyncFailureStatus;
+
+export interface SyncOutcome {
+  status: Exclude<SyncStatus, 'syncing'>;
+  failure?: SyncFailure;
+}
 
 async function currentUserId(): Promise<string | undefined> {
   try {
@@ -34,7 +45,9 @@ async function currentUserId(): Promise<string | undefined> {
   }
 }
 
-export async function fullSync(onStatus?: (s: SyncStatus) => void) {
+export async function fullSync(
+  onStatus?: (status: SyncStatus, failure?: SyncFailure) => void,
+): Promise<SyncOutcome> {
   onStatus?.('syncing');
   try {
     await synchronize({
@@ -81,16 +94,20 @@ export async function fullSync(onStatus?: (s: SyncStatus) => void) {
             }
             const { error } = await supabase.from(typedTable).upsert(row);
             if (error) {
-              const rec: RetryRecord = {
-                id: `${typedTable}:${row.id}:${Date.now()}`,
-                table: typedTable,
-                op: 'upsert',
-                payload: row,
-                attempts: 0,
-                nextRetryAt: Date.now(),
-              };
-              await enqueueFailed(rec);
-              throw error; // corta el push; lo local queda intacto y reintenta
+              // Un 403/RLS o un esquema desactualizado no se arregla reintentando:
+              // se reporta y Watermelon lo reenvía en el próximo sync.
+              if (classifySyncError(error).retriable) {
+                const rec: RetryRecord = {
+                  id: `${typedTable}:${row.id}:${Date.now()}`,
+                  table: typedTable,
+                  op: 'upsert',
+                  payload: row,
+                  attempts: 0,
+                  nextRetryAt: Date.now(),
+                };
+                await enqueueFailed(rec);
+              }
+              throw error; // corta el push; lo local queda intacto
             }
           }
 
@@ -103,14 +120,16 @@ export async function fullSync(onStatus?: (s: SyncStatus) => void) {
             if (error) {
               // HITO 4: el borrado que falla se encola como op 'soft-delete' para
               // que el drenaje lo reintente; antes se perdía al abortar el push.
-              await enqueueFailed({
-                id: `${typedTable}:${id}:del:${Date.now()}`,
-                table: typedTable,
-                op: 'soft-delete',
-                payload: { id },
-                attempts: 0,
-                nextRetryAt: Date.now(),
-              });
+              if (classifySyncError(error).retriable) {
+                await enqueueFailed({
+                  id: `${typedTable}:${id}:del:${Date.now()}`,
+                  table: typedTable,
+                  op: 'soft-delete',
+                  payload: { id },
+                  attempts: 0,
+                  nextRetryAt: Date.now(),
+                });
+              }
               throw error; // Watermelon reintenta el push completo
             }
           }
@@ -118,7 +137,16 @@ export async function fullSync(onStatus?: (s: SyncStatus) => void) {
       },
     });
     onStatus?.('ok');
-  } catch {
-    onStatus?.('offline'); // red inestable: Guardado Local, reintento programado
+    return { status: 'ok' };
+  } catch (error) {
+    // HITO 5: no todo fallo es "offline". Se clasifica la causa real (red, JWT,
+    // RLS, esquema) y se expone para que la UI deje de ocultarla.
+    const failure = classifySyncError(error);
+    const status = statusForFailure(failure);
+    console.warn(
+      `[sync] ${status} (${failure.kind}${failure.code ? ` ${failure.code}` : ''}): ${failure.message}`,
+    );
+    onStatus?.(status, failure);
+    return { status, failure };
   }
 }

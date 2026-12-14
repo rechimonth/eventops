@@ -1,21 +1,39 @@
 import { create } from 'zustand';
 
-// FASE 9: semáforo global de red para la UI.
-// 🟢 Sincronizado | 🟡 Guardado Local (offline) | 🔴 Error de Sync
-export type SyncState = 'ok' | 'offline' | 'error' | 'syncing';
+// HITO 5: semáforo global de red para la UI.
+// 🟢 Sincronizado | 🟡 Guardado Local (offline) | 🔐 Sesión | ⛔ RLS |
+// 🧩 Esquema | 🔴 Error. `message` expone la causa real en vez de un genérico.
+export type SyncState =
+  | 'ok'
+  | 'offline'
+  | 'syncing'
+  | 'auth'
+  | 'forbidden'
+  | 'schema'
+  | 'error';
 
-interface SyncUI { state: SyncState; pending: number; dead: number; set: (s: Partial<SyncUI>) => void; }
+interface SyncUI {
+  state: SyncState;
+  pending: number;
+  dead: number;
+  message: string | null;
+  set: (s: Partial<SyncUI>) => void;
+}
 
 export const useSyncUI = create<SyncUI>((set) => ({
   state: 'offline',
   pending: 0,
   dead: 0,
+  message: null,
   set: (s) => set(s),
 }));
 
 export const SEMAPHORE: Record<SyncState, { dot: string; label: string }> = {
   ok: { dot: '🟢', label: 'Sincronizado' },
   offline: { dot: '🟡', label: 'Guardado Local (Offline)' },
-  error: { dot: '🔴', label: 'Error de Sync' },
   syncing: { dot: '🔵', label: 'Sincronizando…' },
+  auth: { dot: '🔐', label: 'Sesión no válida' },
+  forbidden: { dot: '⛔', label: 'Sin permiso (RLS)' },
+  schema: { dot: '🧩', label: 'Esquema desactualizado' },
+  error: { dot: '🔴', label: 'Error de Sync' },
 };

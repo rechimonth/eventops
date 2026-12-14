@@ -5,14 +5,16 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
-## Estado del entorno (esta ejecución)
+## Estado del entorno (ejecución HITO 5)
 
 - OpenHands inició correctamente. No fue un caso `SKIPPED — Preparing environment`.
-- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `9898ce8`.
-- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `fb1a299`
+  (HITOS 1–4 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (19 s).
 - `npx tsc --noEmit` → OK (sin errores).
-- `npm run test:logic` → **56/56** tests OK (8 suites; incluye `retryDrain`).
+- `npm run test:logic` → **65/65** tests OK (9 suites; incluye `syncErrors`).
 - `npm run test:rls` → **35/35** checks OK (PGlite).
+- `npm run test:sync:pg` → **31/31** checks OK (PGlite + código real de sync).
 - `npm run test:rls:pg` → no ejecutado: el entorno no trae PostgreSQL/`psql`.
   La suite sigue en CI (`postgres:17`).
 
@@ -251,13 +253,77 @@ los borrados encolados no se podían reintentar (`op` solo era `'upsert'`).
 - No hay un runner de componentes RN en CI: `SyncSemaphore.tsx` se valida por
   tipos y por la lógica pura de `retryDrain.ts`, no con un render montado.
 
+## HITO 5 — Errores visibles y pruebas integrales: COMPLETADO
+
+### Problema
+
+`syncEngine.fullSync` atrapaba cualquier fallo y emitía siempre `offline`. Un
+401/JWT vencido, un 403 por RLS o un esquema sin migrar quedaban ocultos como
+"sin conexión", y la cola de reintentos gastaba 16 intentos en errores que no se
+arreglan esperando red. Además no había ninguna prueba que ejercitara el motor
+real de sync con dos usuarios.
+
+### Archivos
+
+- `src/sync/syncErrors.ts` (nuevo): clasificación pura de errores.
+  - `classifySyncError(error)` → `{ kind, message, code, status, retriable }`.
+  - Kinds: `offline`, `auth` (401/JWT), `forbidden` (403/`42501`/RLS), `schema`
+    (`42P01`/`42703`/`PGRST204`/`PGRST205`), `conflict` (`23505`/`23514`; FK
+    `23503` sí reintenta por orden de push), `server` (5xx), `unknown`.
+  - `statusForFailure` traduce a estado de UI; `isRetriable` expone la política.
+- `src/sync/syncEngine.ts`:
+  - `SyncStatus` ahora incluye `auth | forbidden | schema`; `fullSync` devuelve
+    `SyncOutcome { status, failure? }` y reporta la causa por `onStatus`.
+  - Solo se encola en `RetryQueue` si el fallo es reintentable. Un 403/RLS o un
+    esquema desactualizado se reporta y Watermelon lo reenvía en el próximo sync
+    (no se gastan 16 reintentos inútiles).
+- `src/sync/useSyncUI.ts`: estados `auth`/`forbidden`/`schema` + `message`.
+- `src/sync/SyncSemaphore.tsx`: muestra el estado clasificado y el mensaje real
+  (truncado a 120 caracteres), en vez de un genérico.
+- `__tests__/syncErrors.test.ts` (nuevo): 9 tests de clasificación y mapeo a UI.
+- `supabase/tests/sync_two_users.mjs` (nuevo): integración con **dos usuarios**
+  sobre PostgreSQL real (PGlite), roles y claims JWT reales.
+  - Ejercita el código **real**: `pushPull` (`src/db/sync.ts`) y
+    `splitRemoteRows` (`src/sync/mapping.ts`), compilados con
+    `tsconfig.sync-test.json` a `.test-build/` (gitignored).
+  - Adaptador `SyncClient` sobre PGlite que emula el upsert de PostgREST
+    (`INSERT ... ON CONFLICT (id) DO UPDATE`) bajo `SET ROLE authenticated`.
+  - Cubre: pull aislado por RLS, push a evento propio, rechazo de insert/upsert
+    en el tenant de B, evento con `owner_id` de B, `owner_id` por defecto
+    (`auth.uid()`), LWW (local viejo no pisa remoto nuevo, local nuevo sí gana),
+    tombstone remoto que no resucita con copia local vieja, empate donde gana el
+    borrado, push de soft delete sin `DELETE` físico, partición del pull en
+    `deleted`, y `anon` sin lectura ni escritura.
+  - Evidencia de clasificación: el rechazo de RLS se clasifica como `forbidden`
+    (no `offline`).
+- `package.json`: `test:sync:pg` (`tsc -p tsconfig.sync-test.json && node ...`);
+  `test:logic` incluye `syncErrors.test.ts`.
+- `.github/workflows/build.yml`: el job `verify` corre `test:sync:pg`.
+- `.gitignore`: `.test-build/`.
+
+### Evidencia (2026-12-14)
+
+- `npx tsc --noEmit` → OK.
+- `npm run test:logic` → **65/65** (antes 56/56; +9 de `syncErrors`).
+- `npm run test:rls` (PGlite) → **35/35** (sin regresión de HITO 1).
+- `npm run test:sync:pg` → **31/31**.
+- No se aplicó ninguna migración ni se tocó Supabase productivo.
+- `functions/server.ts` no se modificó.
+
+### Límites
+
+- La integración corre sobre PGlite (mismo motor PostgreSQL, WASM) y un adaptador
+  que emula PostgREST; no hay un proyecto Supabase real en este entorno. Las
+  políticas RLS y el esquema aplicados son los archivos reales del repo.
+- `SyncSemaphore.tsx` sigue sin test de render (no hay runner de componentes RN);
+  su lógica se valida por tipos y por `syncErrors`/`retryDrain` puros.
+
 ## Hitos pendientes (continuar en próximas ejecuciones)
 
-- **HITO 5 — Errores visibles y pruebas integrales**: `syncEngine` etiqueta todo
-  como `offline` (incluso 401/403/RLS) y faltan pruebas de sync con dos usuarios
-  (incluido el borde de resurrección de tombstone).
 - **HITO 6 — Build nativo**: resolver peers/versiones de `expo-doctor` y validar
   un build EAS con el plugin de WatermelonDB.
+- Pendiente de cableado de UI real: la UI todavía usa mocks; cuando se conecte la
+  escritura, los ids locales deben generarse como UUID para el upsert remoto.
 
 ## Reglas de continuidad
 

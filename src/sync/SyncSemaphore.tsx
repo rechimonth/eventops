@@ -17,7 +17,7 @@ import { createSupabaseRetryClient } from './retryClient';
 const DRAIN_INTERVAL_MS = 60 * 1000;
 
 export function SyncSemaphore() {
-  const { state, pending, dead, set } = useSyncUI();
+  const { state, pending, dead, message, set } = useSyncUI();
 
   useEffect(() => {
     const client = createSupabaseRetryClient();
@@ -48,11 +48,15 @@ export function SyncSemaphore() {
     };
 
     const runFullSync = async () => {
-      set({ state: 'syncing' });
+      set({ state: 'syncing', message: null });
       await runDrain();
-      await fullSync((s) =>
-        set({ state: s === 'ok' ? 'ok' : s === 'offline' ? 'offline' : 'error' }),
-      );
+      // HITO 5: el estado ya no es binario ok/offline; se muestra la causa
+      // (sesión, RLS, esquema) y su mensaje en vez de ocultarla.
+      const outcome = await fullSync();
+      set({
+        state: outcome.status,
+        message: outcome.status === 'ok' ? null : outcome.failure?.message ?? null,
+      });
       await refreshCounts();
     };
 
@@ -63,7 +67,7 @@ export function SyncSemaphore() {
     // 2) Al recuperar la red: drena y sincroniza.
     const unsub = NetInfo.addEventListener(async (net) => {
       if (!net.isConnected) {
-        set({ state: 'offline' });
+        set({ state: 'offline', message: null });
         await refreshCounts();
         return;
       }
@@ -85,11 +89,13 @@ export function SyncSemaphore() {
   const s = SEMAPHORE[state];
   const pendingSuffix = pending > 0 ? ` (${pending} pendientes)` : '';
   const deadSuffix = dead > 0 ? ` · ${dead} en cuarentena` : '';
+  const messageSuffix = message ? ` · ${message.slice(0, 120)}` : '';
   return (
-    <Text>
+    <Text numberOfLines={2}>
       {s.dot} {s.label}
       {pendingSuffix}
       {deadSuffix}
+      {messageSuffix}
     </Text>
   );
 }
