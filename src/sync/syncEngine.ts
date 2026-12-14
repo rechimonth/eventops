@@ -100,7 +100,19 @@ export async function fullSync(onStatus?: (s: SyncStatus) => void) {
               .from(typedTable)
               .update({ is_deleted: true, updated_at: nowIso, last_write_at: nowIso })
               .eq('id', id);
-            if (error) throw error; // Watermelon reintenta el push completo
+            if (error) {
+              // HITO 4: el borrado que falla se encola como op 'soft-delete' para
+              // que el drenaje lo reintente; antes se perdía al abortar el push.
+              await enqueueFailed({
+                id: `${typedTable}:${id}:del:${Date.now()}`,
+                table: typedTable,
+                op: 'soft-delete',
+                payload: { id },
+                attempts: 0,
+                nextRetryAt: Date.now(),
+              });
+              throw error; // Watermelon reintenta el push completo
+            }
           }
         }
       },

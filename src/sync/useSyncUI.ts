@@ -4,11 +4,12 @@ import { create } from 'zustand';
 // 🟢 Sincronizado | 🟡 Guardado Local (offline) | 🔴 Error de Sync
 export type SyncState = 'ok' | 'offline' | 'error' | 'syncing';
 
-interface SyncUI { state: SyncState; pending: number; set: (s: Partial<SyncUI>) => void; }
+interface SyncUI { state: SyncState; pending: number; dead: number; set: (s: Partial<SyncUI>) => void; }
 
 export const useSyncUI = create<SyncUI>((set) => ({
   state: 'offline',
   pending: 0,
+  dead: 0,
   set: (s) => set(s),
 }));
 

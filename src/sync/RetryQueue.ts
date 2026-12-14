@@ -1,20 +1,33 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { scheduleNextPure, MAX_ATTEMPTS } from './backoff';
+import { MAX_ATTEMPTS } from './backoff';
+import type { RetryRecord, RetryStore } from './retryDrain';
 
-// FASE 9: Dead-letter Queue. Los cambios que fallan NO se pierden:
-// se encolan y reintentan con Exponential Backoff cada 3 minutos base.
-// backoff: 3min * 2^attempts, tope 24 reintentos (~equivale a días de salón sin Wi-Fi).
+// HITO 4: cola de reintentos persistente (dead-letter queue) sobre AsyncStorage.
+// Los cambios que fallan NO se pierden: se encolan y el drenaje (retryDrain.ts)
+// los reintenta con backoff. Al agotar MAX_ATTEMPTS pasan a una lista de
+// "dead-letter" visible para diagnóstico; nunca se descartan en silencio.
 export { MAX_ATTEMPTS };
+export type { RetryRecord, RetryOp } from './retryDrain';
 
 const KEY = '@eventops/retry-queue';
+const DEAD_KEY = '@eventops/retry-dead-letter';
 
-export interface RetryRecord { id: string; table: string; op: 'upsert'; payload: any; attempts: number; nextRetryAt: number }
-
-async function load(): Promise<RetryRecord[]> {
-  try { return JSON.parse((await AsyncStorage.getItem(KEY)) ?? '[]'); }
-  catch { return []; }
+async function readList(key: string): Promise<RetryRecord[]> {
+  try {
+    return JSON.parse((await AsyncStorage.getItem(key)) ?? '[]');
+  } catch {
+    return [];
+  }
 }
-async function save(q: RetryRecord[]) { await AsyncStorage.setItem(KEY, JSON.stringify(q)); }
+
+async function writeList(key: string, q: RetryRecord[]) {
+  await AsyncStorage.setItem(key, JSON.stringify(q));
+}
+
+const load = () => readList(KEY);
+const save = (q: RetryRecord[]) => writeList(KEY, q);
+const loadDead = () => readList(DEAD_KEY);
+const saveDead = (q: RetryRecord[]) => writeList(DEAD_KEY, q);
 
 export async function enqueueFailed(rec: RetryRecord) {
   const q = await load();
@@ -23,16 +36,33 @@ export async function enqueueFailed(rec: RetryRecord) {
   return q.length;
 }
 
-export async function dueRecords(now = Date.now()) {
-  return (await load()).filter((r) => r.nextRetryAt <= now && r.attempts < MAX_ATTEMPTS);
+// Implementación de RetryStore que consume drainRetryQueue().
+export const asyncStorageRetryStore: RetryStore = {
+  due: async (now) =>
+    (await load()).filter((r) => r.nextRetryAt <= now && r.attempts < MAX_ATTEMPTS),
+  remove: async (id) => save((await load()).filter((r) => r.id !== id)),
+  reschedule: async (rec) =>
+    save((await load()).map((r) => (r.id === rec.id ? rec : r))),
+  deadLetter: async (rec) => {
+    const dead = await loadDead();
+    if (!dead.find((r) => r.id === rec.id)) dead.push(rec);
+    await saveDead(dead);
+    await save((await load()).filter((r) => r.id !== rec.id));
+  },
+};
+
+export async function pendingCount() {
+  return (await load()).length;
 }
 
-export function scheduleNext(rec: RetryRecord, now = Date.now()): RetryRecord {
-  return scheduleNextPure(rec, now);
+export async function deadLetterCount() {
+  return (await loadDead()).length;
 }
 
-export async function markDone(id: string) { await save((await load()).filter((r) => r.id !== id)); }
-export async function markRescheduled(rec: RetryRecord) {
-  await save((await load()).map((r) => (r.id === rec.id ? scheduleNext(r) : r)));
+export async function loadDeadLetters() {
+  return loadDead();
 }
-export async function pendingCount() { return (await load()).length; }
+
+export async function clearDeadLetters() {
+  await saveDead([]);
+}

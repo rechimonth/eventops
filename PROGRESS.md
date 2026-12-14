@@ -8,11 +8,13 @@ Repo: `rechimonth/eventops` (exclusivo)
 ## Estado del entorno (esta ejecución)
 
 - OpenHands inició correctamente. No fue un caso `SKIPPED — Preparing environment`.
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `9898ce8`.
 - `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
-- `npm run test:logic` → 26/26 tests OK (se sumaron los de almacenamiento).
-- `npm run typecheck` → OK (sin errores).
-- `npm run test:rls` → 35/35 checks OK.
-- `npm run test:rls:pg` → PASS (PostgreSQL 17 real).
+- `npx tsc --noEmit` → OK (sin errores).
+- `npm run test:logic` → **56/56** tests OK (8 suites; incluye `retryDrain`).
+- `npm run test:rls` → **35/35** checks OK (PGlite).
+- `npm run test:rls:pg` → no ejecutado: el entorno no trae PostgreSQL/`psql`.
+  La suite sigue en CI (`postgres:17`).
 
 ## HITO 1 — Seguridad y RLS: COMPLETADO
 
@@ -204,13 +206,53 @@ Nota: el modelo de organizaciones/membresías sigue fuera de alcance (no definid
   cuando se cablee la escritura real, los ids locales deben generarse como UUID
   para que el `upsert` remoto sea válido. El motor respeta el id tal cual.
 
+## HITO 4 — RetryQueue efectiva: COMPLETADO
+
+Problema: el drenaje vivía inline en `SyncSemaphore.tsx` y solo corría en el
+evento NetInfo; al agotar `MAX_ATTEMPTS` el cambio se descartaba en silencio y
+los borrados encolados no se podían reintentar (`op` solo era `'upsert'`).
+
+### Archivos
+
+- `src/sync/retryDrain.ts` (nuevo): drenaje **puro e inyectable** (sin
+  AsyncStorage ni Supabase), testeable en CI.
+  - `RetryRecord.op` ahora es `'upsert' | 'soft-delete'`.
+  - `RetryStore` (due/remove/reschedule/deadLetter) y `RetryClient`
+    (upsert/softDelete) son interfaces; la cola y el cliente reales se inyectan.
+  - `drainRetryQueue(store, client, now)` procesa cada registro vencido:
+    éxito → `remove`; fallo con intentos → `reschedule` con backoff; fallo al
+    agotar `MAX_ATTEMPTS` → `deadLetter` (**visible, no descartado**).
+  - `'soft-delete'` hace `update { is_deleted: true }` por id; nunca `DELETE`.
+- `src/sync/RetryQueue.ts`: reescrito como implementación de `RetryStore` sobre
+  AsyncStorage + lista de **dead-letter** separada (`@eventops/retry-dead-letter`).
+  Expone `pendingCount`, `deadLetterCount`, `loadDeadLetters`, `clearDeadLetters`.
+- `src/sync/retryClient.ts` (nuevo): adaptador `RetryClient` sobre Supabase
+  (`upsert` / `softDelete`). Aísla la red para que `retryDrain.ts` quede puro.
+- `src/sync/syncEngine.ts`: el push de borrados que falla ahora se **encola**
+  como `op: 'soft-delete'` (antes se perdía al abortar el push).
+- `src/sync/SyncSemaphore.tsx`: el drenaje corre en **tres** momentos:
+  1. al montar (arranque), 2. al recuperar la red, 3. por **temporizador** (60 s).
+  Guard anti-concurrencia (`draining`); reporta por `console.warn` los cambios
+  que caen a dead-letter y muestra el conteo en cuarentena en la UI.
+- `src/sync/useSyncUI.ts`: agrega `dead` al estado del semáforo.
+- `__tests__/retryDrain.test.ts` (nuevo): 8 tests con `RetryStore`/`RetryClient`
+  falsos: upsert OK, soft-delete OK, reprogramación con backoff, dead-letter al
+  agotar intentos, solo vencidos, varios registros, excepción del cliente, cola
+  vacía.
+
+### Evidencia (2026-12-14, ejecución de continuación)
+
+- `npx tsc --noEmit` → OK.
+- `npm run test:logic` → **56/56** (antes 48/48; +8 de `retryDrain.test.ts`).
+- `npm run test:rls` (PGlite) → **35/35** (sin regresión de HITO 1).
+
+### Límite
+
+- No hay un runner de componentes RN en CI: `SyncSemaphore.tsx` se valida por
+  tipos y por la lógica pura de `retryDrain.ts`, no con un render montado.
+
 ## Hitos pendientes (continuar en próximas ejecuciones)
 
-- **HITO 4 — RetryQueue efectiva**: hoy el drenaje vive solo en
-  `SyncSemaphore.tsx` (evento NetInfo), no al arrancar ni por temporizador; al
-  agotar `MAX_ATTEMPTS` se descarta el cambio en silencio. Además, el drenaje
-  hace `upsert` de `rec.payload`, pero los borrados encolados necesitarían
-  `update { is_deleted: true }`.
 - **HITO 5 — Errores visibles y pruebas integrales**: `syncEngine` etiqueta todo
   como `offline` (incluso 401/403/RLS) y faltan pruebas de sync con dos usuarios
   (incluido el borde de resurrección de tombstone).
