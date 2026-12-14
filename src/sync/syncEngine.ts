@@ -1,41 +1,106 @@
 import { synchronize } from '@nozbe/watermelondb/sync';
+import type { SyncPullResult, SyncTableChangeSet } from '@nozbe/watermelondb/sync';
 import { database } from '../db/database';
+import { SYNC_TABLES } from '../db/watermelonSchema';
 import { supabase } from '../lib/supabase';
 import { enqueueFailed, RetryRecord } from '../sync/RetryQueue';
+import {
+  localToRemote,
+  maxUpdatedAtMs,
+  splitRemoteRows,
+  type RawRow,
+  type SyncTable,
+  type TableChanges,
+} from './mapping';
 
-// FASE 9: sync() real con WatermelonDB.
-// - pullChanges: trae desde Supabase (updated_at > lastPulledAt), ignora is_deleted.
-// - pushChanges: sube locales; PROHIBIDO el DELETE real: se escribe is_deleted=true.
-// - Conflictos: Last-Write-Wins por updated_at (Supabase resuelve en la nube).
-// - Si la red falla: nada se borra local; se encola en RetryQueue (dead-letter).
+// FASE 9/HITO 3: sync() real bidireccional con WatermelonDB.
+// - pullChanges: trae TODAS las tablas (incluida la raíz `events`) desde
+//   Supabase (updated_at > lastPulledAt). Incluye tombstones: las filas con
+//   is_deleted viajan como ids en `deleted` para que el borrado se propague.
+// - pushChanges: sube creados/actualizados; PROHIBIDO el DELETE real: los ids en
+//   `deleted` se empujan como is_deleted = true (soft delete).
+// - Timestamps: Supabase entrega timestamptz como ISO string; Watermelon los
+//   guarda como epoch ms. mapping.ts convierte en ambos sentidos.
+// - Conflictos: Last-Write-Wins por last_write_at (reloj LWW) + updated_at.
 
-export async function fullSync(onStatus?: (s: 'syncing' | 'ok' | 'offline' | 'error') => void) {
+export type SyncStatus = 'syncing' | 'ok' | 'offline' | 'error';
+
+async function currentUserId(): Promise<string | undefined> {
+  try {
+    const { data } = await supabase.auth.getSession();
+    return data.session?.user?.id ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function fullSync(onStatus?: (s: SyncStatus) => void) {
   onStatus?.('syncing');
   try {
     await synchronize({
       database,
-      pullChanges: async ({ lastPulledAt }) => {
-        const since = lastPulledAt ? new Date(lastPulledAt).toISOString() : new Date(0).toISOString();
-        const tables = ['guests', 'providers', 'budget_items', 'timeline_nodes'];
-        const changes: Record<string, { created: any[]; updated: any[]; deleted: string[] }> = {};
-        for (const t of tables) {
-          const { data, error } = await supabase.from(t).select('*').gt('updated_at', since).eq('is_deleted', false);
+      pullChanges: async ({ lastPulledAt }): Promise<SyncPullResult> => {
+        const sinceMs = lastPulledAt ?? 0;
+        const sinceIso = new Date(sinceMs).toISOString();
+        const changes: Record<string, TableChanges> = {};
+        let watermark = sinceMs;
+
+        for (const table of SYNC_TABLES) {
+          const base = supabase.from(table).select('*');
+          const query = sinceMs > 0 ? base.gt('updated_at', sinceIso) : base;
+          const { data, error } = await query;
           if (error) throw error;
-          changes[t] = { created: [], updated: data ?? [], deleted: [] };
+
+          const rows = (data ?? []) as RawRow[];
+          const localIds = new Set(
+            (await database.get(table).query().fetchIds()).map(String),
+          );
+          changes[table] = splitRemoteRows(table, rows, localIds);
+          watermark = Math.max(watermark, maxUpdatedAtMs(rows));
         }
-        return { changes, timestamp: Date.now() };
+
+        return { changes, timestamp: watermark } as SyncPullResult;
       },
       pushChanges: async ({ changes }) => {
-        for (const [table, { created, updated }] of Object.entries(changes as Record<string, { created: any[]; updated: any[] }>)) {
-          const rows = [...(created ?? []), ...(updated ?? [])];
-          for (const row of rows) {
-            // Soft delete: nunca DELETE; el borrado viaja como update { is_deleted: true }
-            const { error } = await supabase.from(table).upsert({ ...row, updated_at: new Date().toISOString() });
-            if (error) {
-              const rec: RetryRecord = { id: `${table}:${row.id}:${Date.now()}`, table, op: 'upsert', payload: row, attempts: 0, nextRetryAt: Date.now() };
-              await enqueueFailed(rec);
-              throw error; // corta el push; lo local queda intacto y reintenta con backoff
+        const userId = await currentUserId();
+        const nowIso = new Date().toISOString();
+
+        for (const [table, set] of Object.entries(
+          changes as Record<string, SyncTableChangeSet>,
+        )) {
+          const typedTable = table as SyncTable;
+          const rows = [...(set.created ?? []), ...(set.updated ?? [])];
+
+          for (const raw of rows) {
+            const row = localToRemote(typedTable, raw as RawRow, {
+              now: nowIso,
+              writer: userId,
+            });
+            if (typedTable === 'events' && !row.owner_id && userId) {
+              row.owner_id = userId;
             }
+            const { error } = await supabase.from(typedTable).upsert(row);
+            if (error) {
+              const rec: RetryRecord = {
+                id: `${typedTable}:${row.id}:${Date.now()}`,
+                table: typedTable,
+                op: 'upsert',
+                payload: row,
+                attempts: 0,
+                nextRetryAt: Date.now(),
+              };
+              await enqueueFailed(rec);
+              throw error; // corta el push; lo local queda intacto y reintenta
+            }
+          }
+
+          // Soft delete: nunca DELETE; se propaga como update { is_deleted: true }.
+          for (const id of set.deleted ?? []) {
+            const { error } = await supabase
+              .from(typedTable)
+              .update({ is_deleted: true, updated_at: nowIso, last_write_at: nowIso })
+              .eq('id', id);
+            if (error) throw error; // Watermelon reintenta el push completo
           }
         }
       },

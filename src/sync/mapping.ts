@@ -1,0 +1,171 @@
+// Conversión pura entre filas de Supabase (timestamptz como ISO string) y
+// registros crudos de WatermelonDB (timestamptz como epoch ms numérico).
+//
+// Sin imports de React Native ni WatermelonDB: se testea en CI sin motor nativo.
+// El espejo de columnas está declarado acá y un test lo contrasta contra
+// watermelonSchema para detectar desincronización.
+
+export const SYNC_TABLES = [
+  'events',
+  'guests',
+  'providers',
+  'budget_items',
+  'timeline_nodes',
+] as const;
+
+export type SyncTable = (typeof SYNC_TABLES)[number];
+
+// Columnas por tabla: exactamente las del esquema local (schema v4).
+export const TABLE_COLUMNS: Record<SyncTable, readonly string[]> = {
+  events: [
+    'id', 'owner_id', 'name', 'event_date', 'venue', 'venue_lat', 'venue_lng',
+    'mode', 'guest_count', 'is_deleted', 'last_write_at', 'last_writer',
+    'created_at', 'updated_at',
+  ],
+  guests: [
+    'id', 'event_id', 'full_name', 'phone', 'invite_slug', 'rsvp_status',
+    'dietary', 'table_id', 'source', 'is_deleted', 'last_write_at',
+    'last_writer', 'created_at', 'updated_at',
+  ],
+  providers: [
+    'id', 'event_id', 'category', 'name', 'phone', 'status', 'scheduled_at',
+    'duration_min', 'depends_on', 'qr_token', 'is_deleted', 'last_write_at',
+    'last_writer', 'created_at', 'updated_at',
+  ],
+  budget_items: [
+    'id', 'event_id', 'concept', 'amount', 'tax_rate', 'is_deleted',
+    'last_write_at', 'last_writer', 'created_at', 'updated_at',
+  ],
+  timeline_nodes: [
+    'id', 'event_id', 'provider_id', 'title', 'starts_at', 'ends_at',
+    'sort_order', 'is_deleted', 'last_write_at', 'last_writer',
+    'created_at', 'updated_at',
+  ],
+};
+
+// Columnas timestamptz en Supabase que localmente son epoch ms (number).
+export const DATE_COLUMNS: ReadonlySet<string> = new Set([
+  'event_date',
+  'scheduled_at',
+  'starts_at',
+  'ends_at',
+  'created_at',
+  'updated_at',
+  'last_write_at',
+]);
+
+// Columnas numéricas que no son fechas (numeric/int/double).
+export const NUMBER_COLUMNS: ReadonlySet<string> = new Set([
+  'venue_lat',
+  'venue_lng',
+  'guest_count',
+  'duration_min',
+  'amount',
+  'tax_rate',
+  'sort_order',
+]);
+
+const BOOLEAN_COLUMNS: ReadonlySet<string> = new Set(['is_deleted']);
+
+export type RawRow = Record<string, unknown>;
+
+export interface TableChanges {
+  created: RawRow[];
+  updated: RawRow[];
+  deleted: string[];
+}
+
+/** ISO/timestamptz -> epoch ms. Acepta ya un número (idempotente). */
+export function isoToMs(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  const ms = Date.parse(String(value));
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/** epoch ms (o ISO) -> ISO string para Postgres. */
+export function msToIso(value: unknown): string | null {
+  if (value === null || value === undefined || value === '') return null;
+  const ms = typeof value === 'number' ? value : Date.parse(String(value));
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}
+
+function coerce(column: string, value: unknown): unknown {
+  if (DATE_COLUMNS.has(column)) return isoToMs(value);
+  if (BOOLEAN_COLUMNS.has(column)) return value === null || value === undefined ? false : Boolean(value);
+  if (NUMBER_COLUMNS.has(column)) return value === null || value === undefined ? null : Number(value);
+  return value;
+}
+
+/** Fila remota -> registro local crudo (solo columnas conocidas). */
+export function remoteToLocal(table: SyncTable, row: RawRow): RawRow {
+  const out: RawRow = {};
+  for (const column of TABLE_COLUMNS[table]) {
+    if (!(column in row)) continue;
+    out[column] = column === 'id' ? row[column] : coerce(column, row[column]);
+  }
+  return out;
+}
+
+export interface PushClock {
+  now?: string; // ISO string del servidor/cliente para updated_at/last_write_at
+  writer?: string; // auth.uid() para last_writer
+}
+
+/** Registro local crudo -> fila remota para upsert (solo columnas conocidas). */
+export function localToRemote(table: SyncTable, row: RawRow, clock: PushClock = {}): RawRow {
+  const out: RawRow = {};
+  for (const column of TABLE_COLUMNS[table]) {
+    if (!(column in row)) continue;
+    if (column === 'id') {
+      out.id = row[column];
+    } else if (DATE_COLUMNS.has(column)) {
+      out[column] = msToIso(row[column]);
+    } else {
+      out[column] = coerce(column, row[column]);
+    }
+  }
+  if (clock.now) {
+    out.updated_at = clock.now;
+    out.last_write_at = clock.now;
+  }
+  if (clock.writer !== undefined) out.last_writer = clock.writer;
+  return out;
+}
+
+/**
+ * Particiona filas remotas en created/updated/deleted para el pull de
+ * WatermelonDB. Los tombstones (`is_deleted`) viajan como ids en `deleted`;
+ * el resto se separa según exista o no localmente.
+ */
+export function splitRemoteRows(
+  table: SyncTable,
+  rows: RawRow[],
+  localIds: ReadonlySet<string>,
+): TableChanges {
+  const created: RawRow[] = [];
+  const updated: RawRow[] = [];
+  const deleted: string[] = [];
+  for (const row of rows) {
+    const id = String(row.id);
+    if (row.is_deleted) {
+      deleted.push(id);
+      continue;
+    }
+    const local = remoteToLocal(table, row);
+    if (localIds.has(id)) updated.push(local);
+    else created.push(local);
+  }
+  return { created, updated, deleted };
+}
+
+/** Mayor `updated_at` (epoch ms) de un conjunto de filas remotas. */
+export function maxUpdatedAtMs(rows: RawRow[]): number {
+  let max = 0;
+  for (const row of rows) {
+    const ms = isoToMs(row.updated_at ?? row.last_write_at);
+    if (ms !== null && ms > max) max = ms;
+  }
+  return max;
+}

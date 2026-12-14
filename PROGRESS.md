@@ -1,6 +1,6 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-13
+Actualizado: 2026-12-14
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
@@ -152,20 +152,68 @@ Nota: el modelo de organizaciones/membresías sigue fuera de alcance (no definid
   `expo-contacts`, `netinfo`, `sentry-expo`). No los introdujo este cambio y no
   se tocaron para no mezclar alcances; conviene resolverlos en un hito de build.
 
+## HITO 3 — Sincronización bidireccional: COMPLETADO
+
+### Archivos
+
+- `src/sync/mapping.ts` (nuevo): conversión pura Supabase <-> WatermelonDB.
+  - `remoteToLocal` / `localToRemote`: timestamptz ISO <-> epoch ms, coerción de
+    numéricos y booleanos, y **whitelist de columnas** (descarta claves que no
+    existen en el esquema local/remoto).
+  - `splitRemoteRows`: particiona el pull en `created`/`updated`/`deleted`
+    comparando contra los ids locales y usando `is_deleted` como tombstone.
+  - `maxUpdatedAtMs`: marca de agua del pull.
+  - `TABLE_COLUMNS` declarado por tabla; un test lo contrasta contra
+    `watermelonSchema` para detectar desincronización.
+- `src/db/sync.ts`: `pushPull` dejó de ser un stub. Ahora lee lo remoto, decide
+  por LWW (`resolveConflict` con `last_write_at` en ms) qué filas locales
+  empujar (upsert), y devuelve las filas remotas nuevas ya convertidas a formato
+  local. Cliente inyectable (`SyncClient`) para testear con un fake.
+- `src/sync/syncEngine.ts`: reescrito.
+  - Pull sobre **las 5 tablas** (`SYNC_TABLES`, incluida la raíz `events`).
+  - **Incluye tombstones**: ya no filtra `is_deleted = false`; las filas borradas
+    viajan como ids en `deleted`.
+  - **Push de borrados**: los ids en `changes[table].deleted` se empujan como
+    `update { is_deleted: true }` (nunca `DELETE`).
+  - Timestamps convertidos en ambos sentidos (antes Watermelon los colapsaba a 0).
+  - Marca de agua = máximo `updated_at` observado (evita saltos por reloj).
+- `__tests__/mapping.test.ts` (nuevo) y `__tests__/sync.test.ts` (ampliado):
+  conversión ISO/ms, round-trip, tombstones, paridad de columnas y `pushPull`
+  bidireccional (empuja local más nuevo, respeta remoto más nuevo, tombstone en
+  empate, pull con `since`).
+- `package.json`: `test:logic` incluye `mapping.test.ts`.
+
+### Evidencia (2026-12-14)
+
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- `npx tsc --noEmit` → OK (sin errores).
+- `npm run test:logic` → **48/48** (antes 26/26; +22 nuevos).
+- `npm run test:rls` (PGlite) → **35/35** (sin regresión en HITO 1).
+- `npm run test:rls:pg` → no ejecutado en esta sesión: el entorno no tiene
+  PostgreSQL ni `psql`/`pg_ctlcluster` instalados. La suite sigue en CI
+  (`postgres:17`). No se tocó SQL en este hito.
+
+### Límite conocido (para HITO 5)
+
+- WatermelonDB excluye de las consultas locales los registros marcados como
+  borrados (`_status='deleted'`). En un caso borde (borrado local pendiente +
+  pull que vuelve a traer la fila remota) podría producirse un "resurrection".
+  La suite integral con dos usuarios (HITO 5) debe cubrirlo. El LWW por
+  `last_write_at` ya está implementado; falta la prueba end-to-end.
+- El PK remoto es `uuid`. La app todavía no crea registros (la UI usa mocks);
+  cuando se cablee la escritura real, los ids locales deben generarse como UUID
+  para que el `upsert` remoto sea válido. El motor respeta el id tal cual.
+
 ## Hitos pendientes (continuar en próximas ejecuciones)
 
-- **HITO 3 — Sincronización bidireccional**: `src/sync/syncEngine.ts` solo mueve
-  4 tablas (falta `events`), descarta borrados en pull y no procesa `deleted` en
-  push; `src/db/sync.ts:pushPull` sigue siendo un stub. **Ojo**: el pull pasa
-  filas crudas de Supabase a Watermelon; los timestamptz (`updated_at`,
-  `last_write_at`, `created_at`) llegan como ISO string y Watermelon los
-  sanitiza a `0` en columnas numéricas. Hay que convertirlos a epoch ms antes de
-  aplicar `changes` (y hacer lo inverso en push).
 - **HITO 4 — RetryQueue efectiva**: hoy el drenaje vive solo en
   `SyncSemaphore.tsx` (evento NetInfo), no al arrancar ni por temporizador; al
-  agotar `MAX_ATTEMPTS` se descarta el cambio en silencio.
+  agotar `MAX_ATTEMPTS` se descarta el cambio en silencio. Además, el drenaje
+  hace `upsert` de `rec.payload`, pero los borrados encolados necesitarían
+  `update { is_deleted: true }`.
 - **HITO 5 — Errores visibles y pruebas integrales**: `syncEngine` etiqueta todo
-  como `offline` (incluso 401/403/RLS) y faltan pruebas de sync con dos usuarios.
+  como `offline` (incluso 401/403/RLS) y faltan pruebas de sync con dos usuarios
+  (incluido el borde de resurrección de tombstone).
 - **HITO 6 — Build nativo**: resolver peers/versiones de `expo-doctor` y validar
   un build EAS con el plugin de WatermelonDB.
 

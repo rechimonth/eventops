@@ -3,7 +3,21 @@
 // Caso: A elimina offline, B edita online => gana el timestamp mayor; el delete
 // se modela como tombstone con last_write_at para no resucitar filas.
 
-export interface SyncRecord { id: string; last_write_at: number; last_writer?: string; deleted?: boolean }
+import {
+  localToRemote,
+  maxUpdatedAtMs,
+  remoteToLocal,
+  type RawRow,
+  type SyncTable,
+} from '../sync/mapping';
+
+export interface SyncRecord {
+  id: string;
+  last_write_at: number;
+  last_writer?: string;
+  deleted?: boolean;
+  [key: string]: unknown;
+}
 
 export function resolveConflict(local: SyncRecord, remote: SyncRecord): 'local' | 'remote' {
   if (local.last_write_at !== remote.last_write_at) {
@@ -15,14 +29,80 @@ export function resolveConflict(local: SyncRecord, remote: SyncRecord): 'local' 
   return 'local';
 }
 
-export async function pushPull(supabase: any, table: string, localRows: SyncRecord[]) {
-  // Pull: trae cambios desde updated_at / last_write_at
-  const { data: remoteRows } = await supabase.from(table).select('*');
-  // Push: en producción, batch upsert solo con winner local
-  const toPush = localRows.filter((l) => {
-    const r = (remoteRows ?? []).find((x: any) => x.id === l.id);
-    if (!r) return true;
-    return resolveConflict(l, { ...r, last_write_at: new Date(r.last_write_at ?? r.updated_at).getTime() }) === 'local';
-  });
-  return { pulled: (remoteRows ?? []).length, pushed: toPush.length };
+// Cliente mínimo inyectable (Supabase real o fake en tests).
+export interface SyncClient {
+  from(table: string): {
+    select(columns: string): Promise<{ data: RawRow[] | null; error: unknown }>;
+    upsert(rows: RawRow[] | RawRow): Promise<{ error: unknown }>;
+  };
+}
+
+export interface PushPullOptions {
+  since?: number; // epoch ms: solo se devuelven filas remotas más nuevas
+  now?: string; // ISO para updated_at/last_write_at al empujar
+  writer?: string; // auth.uid() para last_writer
+}
+
+export interface PushPullResult {
+  pulled: RawRow[]; // filas remotas nuevas/actualizadas ya convertidas a formato local
+  pushed: number;
+  remote: number; // total de filas remotas leídas
+}
+
+function parseClock(value: unknown): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (value === null || value === undefined) return 0;
+  const ms = Date.parse(String(value));
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+/**
+ * Sincronización bidireccional de una tabla: lee lo remoto, decide por LWW qué
+ * filas locales empujar (upsert) y devuelve las filas remotas a aplicar local.
+ * Nunca borra: los tombstones viajan como `is_deleted = true`.
+ */
+export async function pushPull(
+  client: SyncClient,
+  table: SyncTable,
+  localRows: SyncRecord[],
+  options: PushPullOptions = {},
+): Promise<PushPullResult> {
+  const { data, error } = await client.from(table).select('*');
+  if (error) throw error;
+
+  const remoteRows = (data ?? []) as RawRow[];
+  const remoteById = new Map(remoteRows.map((r) => [String(r.id), r]));
+
+  const toPush: SyncRecord[] = [];
+  for (const local of localRows) {
+    const remote = remoteById.get(local.id);
+    if (!remote) {
+      toPush.push(local);
+      continue;
+    }
+    const winner = resolveConflict(
+      { id: local.id, last_write_at: Number(local.last_write_at) || 0, deleted: local.deleted },
+      {
+        id: local.id,
+        last_write_at: parseClock(remote.last_write_at ?? remote.updated_at),
+        deleted: Boolean(remote.is_deleted),
+      },
+    );
+    if (winner === 'local') toPush.push(local);
+  }
+
+  const since = options.since ?? 0;
+  const pulled = remoteRows
+    .filter((r) => maxUpdatedAtMs([r]) > since)
+    .map((r) => remoteToLocal(table, r));
+
+  if (toPush.length > 0) {
+    const payload = toPush.map((r) =>
+      localToRemote(table, r, { now: options.now, writer: options.writer }),
+    );
+    const { error: pushError } = await client.from(table).upsert(payload);
+    if (pushError) throw pushError;
+  }
+
+  return { pulled, pushed: toPush.length, remote: remoteRows.length };
 }

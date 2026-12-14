@@ -1,0 +1,166 @@
+import {
+  DATE_COLUMNS,
+  NUMBER_COLUMNS,
+  SYNC_TABLES,
+  TABLE_COLUMNS,
+  isoToMs,
+  localToRemote,
+  maxUpdatedAtMs,
+  msToIso,
+  remoteToLocal,
+  splitRemoteRows,
+  type SyncTable,
+} from '../src/sync/mapping';
+import { schema } from '../src/db/watermelonSchema';
+
+const ISO = '2024-01-01T00:00:00.000Z';
+const MS = 1704067200000; // Date.UTC(2024, 0, 1)
+
+describe('conversión de timestamps ISO <-> epoch ms', () => {
+  test('isoToMs y msToIso son inversos', () => {
+    expect(isoToMs(ISO)).toBe(MS);
+    expect(msToIso(MS)).toBe(ISO);
+  });
+
+  test('acepta ya un número / null y entradas inválidas', () => {
+    expect(isoToMs(MS)).toBe(MS);
+    expect(isoToMs(null)).toBeNull();
+    expect(isoToMs('no-es-fecha')).toBeNull();
+    expect(msToIso(null)).toBeNull();
+    expect(msToIso('no-es-fecha')).toBeNull();
+  });
+});
+
+describe('remoteToLocal (Supabase -> Watermelon)', () => {
+  test('convierte timestamptz a epoch ms y respeta tipos', () => {
+    const local = remoteToLocal('events', {
+      id: 'e1',
+      owner_id: 'u1',
+      name: 'Boda',
+      event_date: ISO,
+      venue_lat: '12.5',
+      guest_count: '150',
+      is_deleted: false,
+      created_at: ISO,
+      updated_at: ISO,
+      last_write_at: ISO,
+      columna_desconocida: 'x',
+    });
+    expect(local.id).toBe('e1');
+    expect(local.event_date).toBe(MS);
+    expect(local.created_at).toBe(MS);
+    expect(local.updated_at).toBe(MS);
+    expect(local.last_write_at).toBe(MS);
+    expect(local.venue_lat).toBe(12.5);
+    expect(local.guest_count).toBe(150);
+    expect(local.is_deleted).toBe(false);
+    expect(local).not.toHaveProperty('columna_desconocida');
+  });
+
+  test('propaga el tombstone como booleano', () => {
+    const local = remoteToLocal('guests', { id: 'g1', is_deleted: true });
+    expect(local.is_deleted).toBe(true);
+  });
+});
+
+describe('localToRemote (Watermelon -> Supabase)', () => {
+  test('convierte epoch ms a ISO y aplica el reloj de push', () => {
+    const remote = localToRemote(
+      'guests',
+      {
+        id: 'g1',
+        event_id: 'e1',
+        full_name: 'Ana',
+        rsvp_status: 'pending',
+        is_deleted: false,
+        last_write_at: MS,
+        created_at: MS,
+        updated_at: MS,
+        extra: 'x',
+      },
+      { now: ISO, writer: 'u1' },
+    );
+    expect(remote.last_write_at).toBe(ISO);
+    expect(remote.created_at).toBe(ISO);
+    expect(remote.updated_at).toBe(ISO);
+    expect(remote.last_writer).toBe('u1');
+    expect(remote).not.toHaveProperty('extra');
+  });
+
+  test('el soft delete local viaja como is_deleted = true', () => {
+    const remote = localToRemote('providers', { id: 'p1', is_deleted: true }, { now: ISO });
+    expect(remote.is_deleted).toBe(true);
+    expect(remote.updated_at).toBe(ISO);
+    expect(remote.last_write_at).toBe(ISO);
+  });
+
+  test('round-trip remoto -> local -> remoto conserva el timestamp', () => {
+    const local = remoteToLocal('budget_items', {
+      id: 'b1',
+      amount: '100.50',
+      tax_rate: '21.00',
+      created_at: ISO,
+      updated_at: ISO,
+      last_write_at: ISO,
+    });
+    const remote = localToRemote('budget_items', local);
+    expect(remote.created_at).toBe(ISO);
+    expect(remote.updated_at).toBe(ISO);
+    expect(remote.last_write_at).toBe(ISO);
+    expect(remote.amount).toBe(100.5);
+  });
+});
+
+describe('splitRemoteRows (pull con tombstones)', () => {
+  test('separa creados, actualizados y borrados por is_deleted', () => {
+    const rows = [
+      { id: 'a', name: 'nuevo', updated_at: ISO, is_deleted: false },
+      { id: 'b', name: 'existente', updated_at: ISO, is_deleted: false },
+      { id: 'c', name: 'borrado', updated_at: ISO, is_deleted: true },
+    ];
+    const localIds = new Set(['b']);
+    const part = splitRemoteRows('events', rows, localIds);
+    expect(part.created.map((r) => r.id)).toEqual(['a']);
+    expect(part.updated.map((r) => r.id)).toEqual(['b']);
+    expect(part.deleted).toEqual(['c']);
+    // Los tombstones no se duplican como filas creadas/actualizadas.
+    expect(part.created).toHaveLength(1);
+    expect(part.updated).toHaveLength(1);
+  });
+
+  test('un borrado remoto de una fila inexistente local se marca deleted', () => {
+    const part = splitRemoteRows('guests', [{ id: 'x', is_deleted: true }], new Set());
+    expect(part.deleted).toEqual(['x']);
+    expect(part.created).toHaveLength(0);
+    expect(part.updated).toHaveLength(0);
+  });
+});
+
+describe('maxUpdatedAtMs (marca de agua del pull)', () => {
+  test('toma el mayor updated_at y devuelve 0 sin filas', () => {
+    const later = '2024-01-02T00:00:00.000Z';
+    expect(maxUpdatedAtMs([{ updated_at: ISO }, { updated_at: later }])).toBe(
+      Date.parse(later),
+    );
+    expect(maxUpdatedAtMs([])).toBe(0);
+  });
+});
+
+describe('paridad mapping <-> watermelonSchema', () => {
+  const schemaColumns = (table: string): string[] =>
+    (schema.tables as unknown as Record<string, { columnArray: { name: string }[] }>)[table]
+      .columnArray.map((c) => c.name);
+
+  test.each([...SYNC_TABLES])('%s: TABLE_COLUMNS coincide con el esquema local', (table) => {
+    const mapped = new Set(TABLE_COLUMNS[table as SyncTable].filter((c) => c !== 'id'));
+    expect(mapped).toEqual(new Set(schemaColumns(table)));
+    expect(TABLE_COLUMNS[table as SyncTable]).toContain('id');
+  });
+
+  test('toda columna de fecha o numérica aparece en alguna tabla', () => {
+    const all = new Set(SYNC_TABLES.flatMap((t) => TABLE_COLUMNS[t as SyncTable]));
+    for (const c of [...DATE_COLUMNS, ...NUMBER_COLUMNS]) {
+      expect(all.has(c)).toBe(true);
+    }
+  });
+});
