@@ -92,6 +92,7 @@ await db.exec(readSql('supabase/schema.sql'));
 await db.exec(readSql('supabase/migrations/0002_soft_delete_lww.sql'));
 await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
 await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
+await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 

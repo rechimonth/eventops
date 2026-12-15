@@ -150,6 +150,44 @@ begin
   end;
 end $$;
 
+-- 0005: no se puede colgar un nodo propio de un provider de otro inquilino.
+do $$
+begin
+  begin
+    insert into public.timeline_nodes(event_id, provider_id, title, starts_at, ends_at)
+    values ('a0000000-0000-0000-0000-000000000001',
+            'b2000000-0000-0000-0000-000000000001', 'evil', now(), now());
+    raise exception 'A colgó un timeline_node del provider de B';
+  exception when insufficient_privilege then
+    raise notice 'A: no puede usar un provider de B en un timeline_node OK';
+  end;
+end $$;
+
+do $$
+begin
+  begin
+    update public.timeline_nodes
+       set provider_id = 'b2000000-0000-0000-0000-000000000001'
+     where id = 'a4000000-0000-0000-0000-000000000001';
+    raise exception 'A movió su timeline_node al provider de B';
+  exception when insufficient_privilege then
+    raise notice 'A: no puede mover un timeline_node al provider de B OK';
+  end;
+end $$;
+
+-- Control positivo: el proveedor propio sí se puede asociar (no sobre-restringir).
+do $$
+begin
+  begin
+    update public.timeline_nodes
+       set provider_id = 'a2000000-0000-0000-0000-000000000001'
+     where id = 'a4000000-0000-0000-0000-000000000001';
+    raise notice 'A: puede usar su propio provider en un timeline_node OK';
+  exception when insufficient_privilege then
+    raise exception 'A no pudo usar su propio provider: la política sobre-restringe';
+  end;
+end $$;
+
 -- Reasignar una fila propia a un evento ajeno: rechazado por WITH CHECK.
 do $$
 begin

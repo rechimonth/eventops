@@ -318,10 +318,85 @@ real de sync con dos usuarios.
 - `SyncSemaphore.tsx` sigue sin test de render (no hay runner de componentes RN);
   su lógica se valida por tipos y por `syncErrors`/`retryDrain` puros.
 
+## Ejecución 2026-12-15 — PostgreSQL real + cierre de un hueco de tenencia
+
+### Entorno
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- La rama ya existía en origin con HITOS 1–5. Se recuperó y se continuó sobre ella;
+  no se creó otra rama ni se reimplementó nada.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Esta vez el entorno **sí** trae PostgreSQL: `postgresql` 17.12 instalado vía apt.
+
+### `test:rls:pg` ejecutado por primera vez contra PostgreSQL real
+
+Hasta ahora la evidencia RLS era sobre PGlite (PostgreSQL compilado a WASM) con un
+adaptador que emula PostgREST. Nunca se había corrido la suite contra un motor
+PostgreSQL nativo. En esta ejecución:
+
+- `bash scripts/test-rls.sh` → **`RLS isolation suite: PASS`** sobre PostgreSQL 17
+  real (clúster temporal, `rls_tester` no superusuario, `SET ROLE authenticated`).
+
+Esto no reemplaza la prueba contra un proyecto Supabase real (sigue pendiente),
+pero sí elimina la duda de si el comportamiento dependía del emulador.
+
+### Hueco encontrado y cerrado: `timeline_nodes.provider_id`
+
+La política de `timeline_nodes` (0003) validaba `event_id` pero **no** `provider_id`.
+Reproducido sobre el esquema real:
+
+```
+-- como usuario A, con claims reales
+insert into timeline_nodes (event_id, provider_id, ...)
+values ('<evento de A>', '<provider de B>', ...);   -- INSERT 0 1
+```
+
+No era una lectura cruzada directa (`providers` tiene su propia RLS), pero dejaba
+una referencia entre inquilinos: cualquier join futuro sobre `provider_id` la
+convierte en fuga, y el borrado de B puede arrastrar filas de A.
+
+**`supabase/migrations/0005_timeline_provider_tenant_guard.sql`** (aditivo,
+idempotente, recrea solo las políticas INSERT/UPDATE de `timeline_nodes`) exige
+que el `provider_id` pertenezca a un evento del usuario autenticado. La
+verificación es explícita sobre `pe.owner_id = auth.uid()`, así que no depende de
+que la RLS de `providers` siga siendo estricta.
+
+Control negativo ejecutado (misma base, mismo INSERT):
+
+| Estado | Resultado |
+|--------|-----------|
+| sin 0005 | `INSERT 0 1` — el nodo se crea apuntando al provider de B |
+| con 0005 | bloqueado con `42501` |
+
+### Evidencia de esta ejecución
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm test` | **65/65** (9 suites) |
+| `npm run typecheck` | OK |
+| `npm run test:rls` (PGlite) | **38/38** (antes 35: +3 del guard) |
+| `npm run test:sync:pg` (PGlite) | **31/31** |
+| `bash scripts/test-rls.sh` (PostgreSQL 17 real) | **PASS** |
+
+Se agregaron tres aserciones en las dos suites (SQL y PGlite): no insertar un nodo
+con el provider de otro, no mover un nodo propio al provider de otro, y el control
+positivo de que el provider propio sí se puede asociar (para no sobre-restringir).
+
+`0005` quedó cableada en `scripts/test-rls.sh`, `rls_isolation.mjs` (incluido el
+chequeo de idempotencia) y `sync_two_users.mjs`.
+
+### Límite
+
+`0005` tampoco está aplicada contra un proyecto Supabase: no hay credenciales en
+este entorno. Está validada contra PostgreSQL 17 real.
+
 ## Hitos pendientes (continuar en próximas ejecuciones)
 
 - **HITO 6 — Build nativo**: resolver peers/versiones de `expo-doctor` y validar
   un build EAS con el plugin de WatermelonDB.
+- **Aplicar 0003/0004/0005 a un proyecto Supabase real** y reejecutar
+  `test:rls:pg` + `test:sync:pg` contra él. Todo lo verificado hasta ahora es
+  PostgreSQL real local y PGlite, nunca el proyecto remoto.
 - Pendiente de cableado de UI real: la UI todavía usa mocks; cuando se conecte la
   escritura, los ids locales deben generarse como UUID para el upsert remoto.
 

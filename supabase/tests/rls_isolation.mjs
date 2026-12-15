@@ -98,6 +98,7 @@ await db.exec(readSql('supabase/schema.sql'));
 await db.exec(readSql('supabase/migrations/0002_soft_delete_lww.sql'));
 await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
 await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
+await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
 
 async function as(role, userId, fn) {
   await db.exec('reset role');
@@ -231,6 +232,24 @@ await rejects(
   () => as('authenticated', A, () => rows('update public.budget_items set event_id = $1 where id = $2', [evB1, bA1])),
   'A cannot move its own budget item to B event',
 );
+
+// ---- 0005: timeline_nodes.provider_id no cruza de inquilino ----------------
+await rejects(
+  () => as('authenticated', A, () => rows(
+    `insert into public.timeline_nodes (event_id, provider_id, title, starts_at, ends_at)
+     values ($1, $2, 'intruder', now(), now())`, [evA1, pB1])),
+  'A cannot attach a timeline node to B provider',
+);
+await rejects(
+  () => as('authenticated', A, () => rows(
+    'update public.timeline_nodes set provider_id = $1 where id = $2', [pB1, tA1])),
+  'A cannot move its own timeline node to B provider',
+);
+ok(
+  (await as('authenticated', A, () => rows(
+    'update public.timeline_nodes set provider_id = $1 where id = $2 returning id', [pA1, tA1]))).length === 1,
+  'A can attach its own provider to its own timeline node',
+);
 await rejects(
   () => as('authenticated', A, () => rows('update public.events set owner_id = $1 where id = $2', [B, evA2])),
   'A cannot hand its own event to B',
@@ -326,10 +345,11 @@ let idempotent = true;
 try {
   await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
   await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
+await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003 + 0004 can be applied twice (idempotent)');
+ok(idempotent, '0003 + 0004 + 0005 can be applied twice (idempotent)');
 
 await db.close();
 
