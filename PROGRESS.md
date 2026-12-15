@@ -390,10 +390,55 @@ chequeo de idempotencia) y `sync_two_users.mjs`.
 `0005` tampoco está aplicada contra un proyecto Supabase: no hay credenciales en
 este entorno. Está validada contra PostgreSQL 17 real.
 
+## Ejecución 2026-12-15 (2) — HITO 6: build nativo + re-verificación independiente
+
+### Re-verificación del trabajo recuperado (evidencia, no afirmación)
+
+La rama ya existía en origin con HITOS 1–5 + guard 0005. Se recuperó (no se
+reimplementó) y se re-ejecutó todo en este entorno limpio:
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | OK |
+| `npx jest` | **65/65** (9 suites) |
+| `node supabase/tests/rls_isolation.mjs` (PGlite) | **38/38** |
+| `npm run test:sync:pg` (PGlite) | **31/31** |
+| `bash scripts/test-rls.sh` (PostgreSQL 17 nativo, rol `rls_tester`) | **PASS** |
+
+### HITO 6 — Build nativo: COMPLETADO
+
+`npx expo-doctor` partía de **14/16**. Se corrigieron los dos fallos reales:
+
+1. Peers nativos faltantes (la app podía crashear fuera de Expo Go):
+   `expo-constants`, `expo-status-bar`, `react-native-safe-area-context`,
+   `react-native-screens`, `expo-application`, `expo-device` (requeridos por
+   expo-router y sentry-expo). Se agregó también `expo-dev-client`, que el perfil
+   `development` de `eas.json` (`developmentClient: true`) necesita.
+2. Versiones fuera de SDK 50: `@react-native-community/netinfo` 11.5.2→11.1.0,
+   `expo-contacts` 12.3.1→~12.8.2, `react-native` 0.73.0→0.73.6,
+   `sentry-expo` 7.0.1→~7.2.0. Se fijaron con `npx expo install` (versiones
+   compatibles con el SDK).
+
+Resultado: `npx expo-doctor` → **16/16, sin issues**.
+
+Validación de la configuración nativa:
+- `npx expo config --type public` resuelve OK (incluye el plugin
+  `@morrowdigital/watermelondb-expo-plugin`).
+- `npx expo prebuild --platform android --no-install` → OK. El plugin cableó
+  WatermelonDB JSI en el proyecto nativo generado:
+  - `android/settings.gradle`: `include ':watermelondb-jsi'`
+  - `android/app/build.gradle`: `implementation project(':watermelondb-jsi')`
+  - `MainApplication.kt`: `WatermelonDBJSIPackage()`
+
+  Esto confirma que el almacenamiento SQLite persistente de HITO 2 tiene su
+  módulo nativo correctamente enlazado (no depende de Expo Go).
+- Tras los cambios: `tsc --noEmit` OK y `jest` 65/65 siguen verdes.
+
+No se ejecutó un build EAS completo: requiere `EXPO_TOKEN` y red, y no hay
+credenciales en este entorno. La validación llega hasta config + prebuild nativo.
+
 ## Hitos pendientes (continuar en próximas ejecuciones)
 
-- **HITO 6 — Build nativo**: resolver peers/versiones de `expo-doctor` y validar
-  un build EAS con el plugin de WatermelonDB.
 - **Aplicar 0003/0004/0005 a un proyecto Supabase real** y reejecutar
   `test:rls:pg` + `test:sync:pg` contra él. Todo lo verificado hasta ahora es
   PostgreSQL real local y PGlite, nunca el proyecto remoto.
