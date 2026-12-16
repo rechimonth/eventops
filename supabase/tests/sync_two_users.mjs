@@ -93,6 +93,7 @@ await db.exec(readSql('supabase/migrations/0002_soft_delete_lww.sql'));
 await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
 await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
 await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
+await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
@@ -383,9 +384,32 @@ ok(
 const rawB = await as('authenticated', B, () => rows('select * from public.guests'));
 ok(!rawB.some((r) => r.id === gA || r.id === newGuest), "B never sees A's rows or tombstones");
 
-// Incremental pull: watermark filters older rows.
-const sincePull = await pushPull(pgClient(A), 'guests', [], { since: ms(T6) + 1000 });
+// Incremental pull: el cursor es updated_at del servidor, así que un cursor en
+// el futuro no devuelve nada.
+const sincePull = await pushPull(pgClient(A), 'guests', [], { since: Date.now() + 60_000 });
 ok(sincePull.pulled.length === 0, 'since watermark filters rows older than the cursor');
+
+// HITO 5: el reloj del dispositivo ya no mueve el cursor. Un equipo con el reloj
+// atrasado empuja con `now` en 2001; el servidor igual sella updated_at.
+const skewGuest = randomUUID();
+await pushPull(
+  pgClient(A),
+  'guests',
+  [localGuest(skewGuest, evA, 'Reloj atrasado', '2001-01-01T00:00:00.000Z')],
+  { now: '2001-01-01T00:00:00.000Z', writer: A },
+);
+const skewRow = await rows(
+  'select updated_at, last_write_at from public.guests where id = $1',
+  [skewGuest],
+);
+ok(
+  new Date(skewRow[0].updated_at).getTime() > Date.parse('2002-01-01T00:00:00Z'),
+  'server ignores a past updated_at from the client (cursor cannot be skewed)',
+);
+ok(
+  new Date(skewRow[0].last_write_at).getTime() === Date.parse('2001-01-01T00:00:00.000Z'),
+  'last_write_at stays client-owned (LWW clock preserved)',
+);
 
 // ---- Unauthenticated clients cannot sync ----------------------------------
 let anonBlocked = false;

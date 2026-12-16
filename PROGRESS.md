@@ -1,6 +1,6 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-14
+Actualizado: 2026-12-16
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
@@ -437,16 +437,108 @@ Validación de la configuración nativa:
 No se ejecutó un build EAS completo: requiere `EXPO_TOKEN` y red, y no hay
 credenciales en este entorno. La validación llega hasta config + prebuild nativo.
 
+## Ejecución 2026-12-16 — HITO 7: `updated_at` autoridad del servidor
+
+### Entorno
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **Lección de proceso:** el clon es *shallow* y solo traía `main`; la rama
+  `openhands/eventops-sync-hardening` **ya existía en origin** con HITOS 1–6.
+  Por no verla, se reimplementó HITO 1 localmente (commit `5daa711`, guardado en
+  el ref local `backup/local-hito1-duplicate`, **no pusheado**). Al detectar la
+  rama se descartó ese trabajo y se continuó sobre la existente.
+  → **Antes de escribir código, correr `git fetch origin <rama>` y revisar su
+  contenido.**
+- `npm ci` → OK. PostgreSQL 17.12 disponible.
+
+### Re-verificación independiente del trabajo recuperado
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm run typecheck` | exit 0 |
+| `npm run test:logic` | **65/65** (9 suites) |
+| `npm run test:rls` (PGlite) | 38/38 → **40/40** tras este hito |
+| `npm run test:sync:pg` (PGlite + código real) | 31/31 → **33/33** tras este hito |
+| `bash scripts/test-rls.sh` (PostgreSQL 17 nativo) | **PASS** |
+
+Todo lo de HITOS 1–6 se reproduce en este entorno limpio.
+
+### Defecto real encontrado y corregido
+
+El cursor del pull incremental es `updated_at > lastPulledAt`, pero `updated_at`
+lo escribía el **cliente**: `localToRemote` (`src/sync/mapping.ts`) le pasa
+`clock.now = new Date().toISOString()` del dispositivo.
+
+Consecuencia con dos dispositivos y un reloj desfasado:
+
+- Reloj **atrasado**: el equipo escribe `updated_at` en el pasado. El otro
+  dispositivo ya avanzó su cursor y **nunca trae esa fila**. El cambio se pierde
+  en silencio, sin error ni dead-letter.
+- Reloj **adelantado**: el cursor salta al futuro y congela los pulls siguientes.
+
+Ninguna suite lo cubría: `sync_two_users.mjs` solo probaba que el cursor filtra
+filas viejas, que es justamente el comportamiento que falla.
+
+**Fix — `supabase/migrations/0006_server_updated_at.sql`** (aditivo e
+idempotente, no toca 0002–0005): trigger `BEFORE INSERT OR UPDATE` que fuerza
+`updated_at = now()` en las 5 tablas de sync. El cliente deja de decidir el
+cursor.
+
+`last_write_at` **sigue** siendo del cliente a propósito: es el reloj que resuelve
+Last-Write-Wins. Separar los dos relojes es lo que permite un cursor monótono sin
+romper la semántica de conflicto — por eso el test verifica ambas cosas a la vez.
+
+### Regresiones añadidas (fallan si alguien quita el trigger)
+
+- `rls_isolation.mjs`: INSERT y UPDATE con `updated_at = '2001-01-01'` → el
+  servidor lo pisa (2 aserciones nuevas; de 38 a 40).
+- `sync_two_users.mjs`: un push con `now` de 2001 a través del `pushPull` **real**
+  queda con `updated_at` del servidor, y `last_write_at` conserva 2001
+  (2 aserciones nuevas; de 31 a 33). Esta aserción falló primero porque
+  `sync_two_users.mjs` no aplicaba `0006`: detecta la migración faltante, que es
+  exactamente lo que debe hacer.
+- `0006` cableada en `scripts/test-rls.sh`, `rls_isolation.mjs` y
+  `sync_two_users.mjs`; la idempotencia ahora cubre `0003..0006`.
+
+### Evidencia (2026-12-16)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm run typecheck` | exit 0 |
+| `npm run test:logic` | **65/65** |
+| `npm run test:rls` (PGlite) | **40/40** |
+| `npm run test:sync:pg` | **33/33** |
+| `npm run test:rls:pg` (PostgreSQL 17 real) | **PASS** |
+
+Ninguna migración se aplicó a Supabase; no se tocó `functions/server.ts`.
+
+### Límite que queda abierto (honesto)
+
+`updated_at = now()` es monótono por reloj, pero **no** por orden de commit: dos
+transacciones concurrentes pueden commitear fuera de orden y una fila con
+`updated_at` menor podría llegar después de que otro dispositivo avanzó el
+cursor. Cerrarlo del todo requiere un cursor lógico (`xmin`, una secuencia o
+`pg_current_snapshot`). Con pocos dispositivos el riesgo es bajo, pero es real y
+es el próximo candidato natural (HITO 8).
+
 ## Hitos pendientes (continuar en próximas ejecuciones)
 
-- **Aplicar 0003/0004/0005 a un proyecto Supabase real** y reejecutar
+- **HITO 8 (candidato):** cursor lógico que cierre la carrera de commit descrita
+  arriba, o cursor con ventana de solape verificada.
+- **Aplicar 0003..0006 a un proyecto Supabase real** y reejecutar
   `test:rls:pg` + `test:sync:pg` contra él. Todo lo verificado hasta ahora es
   PostgreSQL real local y PGlite, nunca el proyecto remoto.
 - Pendiente de cableado de UI real: la UI todavía usa mocks; cuando se conecte la
   escritura, los ids locales deben generarse como UUID para el upsert remoto.
+- Auditoría: `trg_guest_audit` cubre solo `guests`; las demás tablas no generan
+  `audit_logs`.
 
 ## Reglas de continuidad
 
+- **Antes de escribir código:** `git fetch origin openhands/eventops-sync-hardening`
+  y leer este archivo + `git log`. El clon es *shallow* y solo trae `main`; la rama
+  de trabajo no aparece hasta hacer fetch (en la ejecución del 2026-12-16 se
+  duplicó HITO 1 por no hacerlo).
 - Seguir en `openhands/eventops-sync-hardening`; no crear ramas duplicadas.
 - Un hito principal por ejecución, con tests ejecutados y evidencia.
 - No reescribir migraciones históricas; cambios aditivos.

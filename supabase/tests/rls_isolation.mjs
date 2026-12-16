@@ -99,6 +99,7 @@ await db.exec(readSql('supabase/migrations/0002_soft_delete_lww.sql'));
 await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
 await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
 await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
+await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
 
 async function as(role, userId, fn) {
   await db.exec('reset role');
@@ -341,15 +342,39 @@ const ownerCol = await db.query(`
 `);
 ok(ownerCol.rows.length === 1, 'events has owner_id for the local mirror');
 
+// ---- HITO 5: el servidor es dueño de updated_at (cursor monótono) ----------
+const skewId = randomUUID();
+await db.query(
+  `insert into public.events (id, owner_id, name, event_date, updated_at)
+   values ($1, $2, 'skew', now(), '2001-01-01T00:00:00Z')`,
+  [skewId, A],
+);
+const skewIns = await db.query('select updated_at from public.events where id = $1', [skewId]);
+ok(
+  new Date(skewIns.rows[0].updated_at).getTime() > Date.parse('2002-01-01T00:00:00Z'),
+  'insert ignores a client-supplied past updated_at',
+);
+
+await db.query(
+  `update public.events set name = 'skew2', updated_at = '2001-01-01T00:00:00Z' where id = $1`,
+  [skewId],
+);
+const skewUpd = await db.query('select updated_at from public.events where id = $1', [skewId]);
+ok(
+  new Date(skewUpd.rows[0].updated_at).getTime() > Date.parse('2002-01-01T00:00:00Z'),
+  'update ignores a client-supplied past updated_at',
+);
+
 let idempotent = true;
 try {
   await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
   await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
 await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
+await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003 + 0004 + 0005 can be applied twice (idempotent)');
+ok(idempotent, '0003..0006 can be applied twice (idempotent)');
 
 await db.close();
 
