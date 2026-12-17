@@ -637,3 +637,58 @@ Supabase gestionado no expone de forma simple; queda documentado, no fingido.
 - No reescribir migraciones históricas; cambios aditivos.
 - No tocar `functions/server.ts` ni reconstruir el backend.
 - No aplicar migraciones a producción ni introducir secretos.
+
+## Ejecución 2026-12-17 (2) — Verificación nativa de HITOS 1–8
+
+### Entorno
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **Incidencia de continuidad (corregida y registrada):** el clon solo traía
+  `main`; se creó una rama local desde `9687a8e` y se reimplementó HITO 1 antes
+  de descubrir que `origin/openhands/eventops-sync-hardening` ya existía con
+  HITOS 1–8 (`7c97f97`). El `git push` fue rechazado (non-fast-forward); se hizo
+  `git fetch`, se preservó el commit local en la rama local
+  `backup/hito1-local-236bcca` y se continuó sobre la rama remota. No se forzó
+  push ni se borró nada. **Regla reforzada: `git fetch` de la rama de trabajo
+  antes de escribir una sola línea.**
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Esta sesión **sí** dispone de PostgreSQL 17 nativo (instalado en el
+  contenedor), por lo que se pudo ejecutar `test:rls:pg`, que en las sesiones
+  anteriores nunca había corrido.
+
+### Re-verificación sobre la rama recuperada (`7c97f97`)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **74/74** (10 suites) |
+| `npm run test:rls` (PGlite) | **41/41** |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** — primera ejecución nativa |
+
+`test:rls:pg` corre con el rol **no-superusuario** `rls_tester`, que hace
+`SET ROLE authenticated|anon`: no elude RLS.
+
+### Controles extra nativos (no estaban en la suite)
+
+- **Idempotencia:** aplicar `0003..0007` dos veces y luego la suite → PASS.
+- **Control negativo:** eliminar la política `events_owner_select` y correr la
+  suite → falla con `A: esperaba 2 eventos propios, vio 0`. La suite no es vacua.
+
+### Estado
+
+- HITOS 1–8 quedan verificados en un entorno limpio. La brecha
+  "`test:rls:pg` nunca ejecutado" queda cerrada **localmente**.
+- Sin cambios de código en esta ejecución: recuperación + verificación nativa +
+  bitácora. El commit local duplicado quedó aislado en una rama de respaldo y
+  **no** se integró.
+
+### Pendientes (sin cambios respecto de arriba)
+
+- Aplicar `0003..0007` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en el encargo actual: no se aplican
+  migraciones a Supabase productivo).
+- Cierre exacto de la carrera de commit (cursor lógico), opcional.
+- Cableado de UI a escritura real (ids UUID locales para el upsert remoto).
+- Auditoría: `trg_guest_audit` cubre solo `guests`; el resto no genera
+  `audit_logs` (candidato a próximo hito acotado).
