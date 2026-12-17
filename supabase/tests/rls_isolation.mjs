@@ -100,6 +100,7 @@ await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
 await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
 await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
 await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
+await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
 
 async function as(role, userId, fn) {
   await db.exec('reset role');
@@ -342,6 +343,18 @@ const ownerCol = await db.query(`
 `);
 ok(ownerCol.rows.length === 1, 'events has owner_id for the local mirror');
 
+// ---- HITO 8: índices de cursor (cubren también tombstones) -----------------
+const cursorIdx = await db.query(`
+  select indexname from pg_indexes
+  where schemaname = 'public' and indexname in (
+    'idx_events_updated_at', 'idx_guests_updated_at', 'idx_providers_updated_at',
+    'idx_budget_items_updated_at', 'idx_timeline_nodes_updated_at')
+`);
+ok(
+  cursorIdx.rows.length === 5,
+  '0007 creates an updated_at cursor index for every sync table',
+);
+
 // ---- HITO 5: el servidor es dueño de updated_at (cursor monótono) ----------
 const skewId = randomUUID();
 await db.query(
@@ -371,10 +384,11 @@ try {
   await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
 await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
 await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
+await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0006 can be applied twice (idempotent)');
+ok(idempotent, '0003..0007 can be applied twice (idempotent)');
 
 await db.close();
 

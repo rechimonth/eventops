@@ -94,6 +94,7 @@ await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
 await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
 await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
 await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
+await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
@@ -385,8 +386,11 @@ const rawB = await as('authenticated', B, () => rows('select * from public.guest
 ok(!rawB.some((r) => r.id === gA || r.id === newGuest), "B never sees A's rows or tombstones");
 
 // Incremental pull: el cursor es updated_at del servidor, así que un cursor en
-// el futuro no devuelve nada.
-const sincePull = await pushPull(pgClient(A), 'guests', [], { since: Date.now() + 60_000 });
+// el futuro no devuelve nada (con overlap 0 = cursor estricto).
+const sincePull = await pushPull(pgClient(A), 'guests', [], {
+  since: Date.now() + 60_000,
+  overlapMs: 0,
+});
 ok(sincePull.pulled.length === 0, 'since watermark filters rows older than the cursor');
 
 // HITO 5: el reloj del dispositivo ya no mueve el cursor. Un equipo con el reloj
@@ -409,6 +413,39 @@ ok(
 ok(
   new Date(skewRow[0].last_write_at).getTime() === Date.parse('2001-01-01T00:00:00.000Z'),
   'last_write_at stays client-owned (LWW clock preserved)',
+);
+
+// ---- HITO 8: la ventana de solape cubre un commit fuera de orden -----------
+// `updated_at = now()` fija el inicio de la transacción, no el commit. Simulamos
+// una transacción que arrancó antes del cursor pero commiteó después: su fila
+// queda con `updated_at` ANTERIOR al cursor que otro dispositivo ya avanzó.
+const cursor = Date.now();
+const lateId = randomUUID();
+const lateUpdatedAt = new Date(cursor - 60_000).toISOString(); // 1 min antes
+await db.exec('alter table public.guests disable trigger trg_guests_touch_updated_at');
+try {
+  await db.query(
+    `insert into public.guests (id, event_id, full_name, last_write_at, updated_at)
+     values ($1, $2, 'Late commit', $3, $3)`,
+    [lateId, evA, lateUpdatedAt],
+  );
+} finally {
+  await db.exec('alter table public.guests enable trigger trg_guests_touch_updated_at');
+}
+
+const strictLate = await pushPull(pgClient(A), 'guests', [], {
+  since: cursor,
+  overlapMs: 0,
+});
+ok(
+  !strictLate.pulled.some((r) => r.id === lateId),
+  'strict cursor misses a late-committed row (commit-order race reproduced)',
+);
+
+const windowLate = await pushPull(pgClient(A), 'guests', [], { since: cursor });
+ok(
+  windowLate.pulled.some((r) => r.id === lateId),
+  'overlap window recovers the late-committed row',
 );
 
 // ---- Unauthenticated clients cannot sync ----------------------------------

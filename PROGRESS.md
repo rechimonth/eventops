@@ -521,13 +521,106 @@ cursor. Cerrarlo del todo requiere un cursor lógico (`xmin`, una secuencia o
 `pg_current_snapshot`). Con pocos dispositivos el riesgo es bajo, pero es real y
 es el próximo candidato natural (HITO 8).
 
+## Ejecución 2026-12-17 — HITO 8: cursor con ventana de solape verificada
+
+### Entorno
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **Continuidad respetada:** antes de escribir código se hizo
+  `git fetch --depth=50 origin openhands/eventops-sync-hardening`; la rama ya
+  existía con HITOS 1–7 (`0316809`). Se recuperó y se continuó sobre ella; no se
+  creó otra rama ni se reimplementó nada.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (18 s).
+- Esta vez el entorno **no** trae PostgreSQL nativo (`psql`/`pg_ctlcluster`
+  ausentes). La verificación RLS/sync corre sobre PGlite (mismo motor, WASM).
+  `test:rls:pg` queda para CI (`postgres:17`), como en ejecuciones previas.
+
+### Re-verificación del trabajo recuperado (antes del hito)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **65/65** |
+| `npm run test:rls` (PGlite) | **40/40** |
+| `npm run test:sync:pg` (PGlite + código real) | **33/33** |
+
+Todo HITOS 1–7 se reproduce en este entorno limpio.
+
+### Problema
+
+`updated_at = now()` (0006) es monótono por reloj, pero **no por orden de
+commit**: dos transacciones concurrentes pueden commitear fuera de orden. Una
+fila cuyo `updated_at` (inicio de transacción) es anterior al cursor que otro
+dispositivo ya avanzó **nunca se trae** y el cambio se pierde en silencio. No
+había ninguna prueba que lo reprodujera.
+
+### Fix — ventana de solape verificada
+
+- `src/sync/cursor.ts` (nuevo, puro y testeable):
+  - `DEFAULT_OVERLAP_MS = 5 min`.
+  - `pullSinceMs(cursor, overlap)` → `max(0, cursor - overlap)`; cursor 0 (primer
+    sync) devuelve 0 (trae todo).
+  - `nextWatermark(prev, rows)` → `max(prev, maxUpdatedAtMs(rows))`, nunca
+    retrocede.
+- `src/sync/syncEngine.ts` (`pullChanges`): consulta
+  `updated_at >= cursor - overlap` (`gte`, inclusivo en el borde) y avanza el
+  cursor con `nextWatermark`. La aplicación local es idempotente (upsert por id),
+  así que releer la ventana no tiene efecto; una fila que commiteó tarde, dentro
+  de la ventana, se recupera.
+- `src/db/sync.ts` (`pushPull`): mismo criterio (`overlapMs` configurable;
+  `overlapMs: 0` = cursor estricto) para que la implementación de referencia y
+  las pruebas de integración se comporten igual que el motor.
+- `supabase/migrations/0007_cursor_indexes.sql` (aditivo, idempotente): índices
+  `updated_at` **sin predicado** en las 5 tablas. Los de 0004 son parciales
+  (`where is_deleted = false`) y no cubren tombstones, que el pull ahora incluye.
+
+### Pruebas
+
+- `__tests__/cursor.test.ts` (nuevo, 9 tests): ventana, clamp a 0, overlap 0,
+  cursor monótono, no retroceso, y el caso de commit fuera de orden (estricto la
+  pierde, con solape se recupera).
+- `__tests__/sync.test.ts`: la aserción de cursor estricto pasa a
+  `overlapMs: 0`; se agrega un test que prueba que la ventana recupera la fila
+  tardía.
+- `supabase/tests/sync_two_users.mjs`: **reproduce la carrera con SQL real**.
+  Inserta una fila con `updated_at = cursor - 60 s` (trigger deshabilitado solo
+  para el fixture, restaurado en `finally`) y verifica:
+  - cursor estricto (`overlapMs: 0`) **no** la trae → la carrera existe;
+  - ventana de solape (por defecto) **sí** la trae.
+- `supabase/tests/rls_isolation.mjs`: 0007 se aplica; se afirma que existen los 5
+  índices de cursor; la idempotencia ahora cubre `0003..0007`.
+- `scripts/test-rls.sh`: aplica 0007.
+- `package.json`: `test:logic` incluye `cursor.test.ts`.
+
+### Evidencia (2026-12-17)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **74/74** (antes 65; +9 de cursor) |
+| `npm run test:rls` (PGlite) | **41/41** (antes 40; +1 índice 0007) |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** (antes 33; +2 carrera/solape) |
+| `npm run test:rls:pg` | no ejecutado: sin PostgreSQL nativo en esta sesión (sigue en CI) |
+
+Ninguna migración se aplicó a Supabase; no se tocó `functions/server.ts`.
+
+### Límite honesto que queda
+
+La ventana acota la carrera al tiempo entre el **inicio** de una transacción
+(que fija `now()`) y el pull que avanza el cursor. Con 5 min y transacciones
+cortas el riesgo es despreciable, pero **no es un cierre exacto**: una
+transacción abierta más que la ventana aún podría perderse. Un cierre exacto
+requiere un cursor de commit (`xmin`/snapshot/`track_commit_timestamp`), que un
+Supabase gestionado no expone de forma simple; queda documentado, no fingido.
+
 ## Hitos pendientes (continuar en próximas ejecuciones)
 
-- **HITO 8 (candidato):** cursor lógico que cierre la carrera de commit descrita
-  arriba, o cursor con ventana de solape verificada.
-- **Aplicar 0003..0006 a un proyecto Supabase real** y reejecutar
+- **Aplicar 0003..0007 a un proyecto Supabase real** y reejecutar
   `test:rls:pg` + `test:sync:pg` contra él. Todo lo verificado hasta ahora es
   PostgreSQL real local y PGlite, nunca el proyecto remoto.
+- **Cierre exacto de la carrera de commit** (opcional): cursor lógico
+  `xmin`/snapshot si se migra a un Postgres propio o se habilita
+  `track_commit_timestamp`. La ventana de solape ya cubre el caso práctico.
 - Pendiente de cableado de UI real: la UI todavía usa mocks; cuando se conecte la
   escritura, los ids locales deben generarse como UUID para el upsert remoto.
 - Auditoría: `trg_guest_audit` cubre solo `guests`; las demás tablas no generan

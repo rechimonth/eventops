@@ -90,11 +90,25 @@ describe('pushPull bidireccional (LWW)', () => {
     expect(res.remote).toBe(1);
   });
 
-  test('ignora filas remotas anteriores a `since`', async () => {
+  test('con overlap 0 ignora filas remotas anteriores a `since`', async () => {
     const { client } = fakeClient([
       { id: 'e1', name: 'Boda', updated_at: ISO, is_deleted: false },
     ]);
-    const res = await pushPull(client, 'events', [], { since: MS + 1000 });
+    const res = await pushPull(client, 'events', [], { since: MS + 1000, overlapMs: 0 });
     expect(res.pulled).toHaveLength(0);
+  });
+
+  test('la ventana de solape recupera un commit fuera de orden', async () => {
+    // Fila con updated_at 1 min antes del cursor: el cursor estricto la pierde,
+    // la ventana de solape (HITO 8) la vuelve a traer.
+    const late = new Date(MS - 60_000).toISOString();
+    const { client } = fakeClient([
+      { id: 'e1', name: 'Late', updated_at: late, is_deleted: false },
+    ]);
+    const strict = await pushPull(client, 'events', [], { since: MS, overlapMs: 0 });
+    expect(strict.pulled).toHaveLength(0);
+    const windowed = await pushPull(client, 'events', [], { since: MS });
+    expect(windowed.pulled).toHaveLength(1);
+    expect(windowed.pulled[0].id).toBe('e1');
   });
 });

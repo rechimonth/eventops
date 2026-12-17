@@ -10,6 +10,7 @@ import {
   type RawRow,
   type SyncTable,
 } from '../sync/mapping';
+import { pullSinceMs } from '../sync/cursor';
 
 export interface SyncRecord {
   id: string;
@@ -38,7 +39,8 @@ export interface SyncClient {
 }
 
 export interface PushPullOptions {
-  since?: number; // epoch ms: solo se devuelven filas remotas más nuevas
+  since?: number; // epoch ms: cursor del pull
+  overlapMs?: number; // ventana de solape para cubrir commits fuera de orden
   now?: string; // ISO para updated_at/last_write_at al empujar
   writer?: string; // auth.uid() para last_writer
 }
@@ -91,9 +93,13 @@ export async function pushPull(
     if (winner === 'local') toPush.push(local);
   }
 
+  // Cursor con ventana de solape: se relee `cursor - overlap` para recuperar
+  // filas que commitearon fuera de orden (ver src/sync/cursor.ts). En el primer
+  // sync (`since <= 0`) se trae todo.
   const since = options.since ?? 0;
+  const windowStart = pullSinceMs(since, options.overlapMs);
   const pulled = remoteRows
-    .filter((r) => maxUpdatedAtMs([r]) > since)
+    .filter((r) => since <= 0 || maxUpdatedAtMs([r]) > windowStart)
     .map((r) => remoteToLocal(table, r));
 
   if (toPush.length > 0) {

@@ -6,12 +6,12 @@ import { supabase } from '../lib/supabase';
 import { enqueueFailed, RetryRecord } from '../sync/RetryQueue';
 import {
   localToRemote,
-  maxUpdatedAtMs,
   splitRemoteRows,
   type RawRow,
   type SyncTable,
   type TableChanges,
 } from './mapping';
+import { nextWatermark, pullSinceMs } from './cursor';
 import {
   classifySyncError,
   statusForFailure,
@@ -21,7 +21,8 @@ import {
 
 // FASE 9/HITO 3: sync() real bidireccional con WatermelonDB.
 // - pullChanges: trae TODAS las tablas (incluida la raíz `events`) desde
-//   Supabase (updated_at > lastPulledAt). Incluye tombstones: las filas con
+//   Supabase (updated_at >= cursor - ventana de solape, HITO 8). Incluye
+//   tombstones: las filas con
 //   is_deleted viajan como ids en `deleted` para que el borrado se propague.
 // - pushChanges: sube creados/actualizados; PROHIBIDO el DELETE real: los ids en
 //   `deleted` se empujan como is_deleted = true (soft delete).
@@ -54,13 +55,16 @@ export async function fullSync(
       database,
       pullChanges: async ({ lastPulledAt }): Promise<SyncPullResult> => {
         const sinceMs = lastPulledAt ?? 0;
-        const sinceIso = new Date(sinceMs).toISOString();
+        // HITO 8: ventana de solape. `updated_at = now()` no garantiza orden de
+        // commit; releer `cursor - overlap` recupera filas que commiteó tarde.
+        const windowStartMs = pullSinceMs(sinceMs);
+        const sinceIso = new Date(windowStartMs).toISOString();
         const changes: Record<string, TableChanges> = {};
         let watermark = sinceMs;
 
         for (const table of SYNC_TABLES) {
           const base = supabase.from(table).select('*');
-          const query = sinceMs > 0 ? base.gt('updated_at', sinceIso) : base;
+          const query = windowStartMs > 0 ? base.gte('updated_at', sinceIso) : base;
           const { data, error } = await query;
           if (error) throw error;
 
@@ -69,7 +73,7 @@ export async function fullSync(
             (await database.get(table).query().fetchIds()).map(String),
           );
           changes[table] = splitRemoteRows(table, rows, localIds);
-          watermark = Math.max(watermark, maxUpdatedAtMs(rows));
+          watermark = nextWatermark(watermark, rows);
         }
 
         return { changes, timestamp: watermark } as SyncPullResult;
