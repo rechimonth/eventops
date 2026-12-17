@@ -138,11 +138,23 @@ export function localToRemote(table: SyncTable, row: RawRow, clock: PushClock = 
  * Particiona filas remotas en created/updated/deleted para el pull de
  * WatermelonDB. Los tombstones (`is_deleted`) viajan como ids en `deleted`;
  * el resto se separa según exista o no localmente.
+ *
+ * `locallyDeletedIds` son los ids que este dispositivo borró y todavía no
+ * propagó. WatermelonDB no los devuelve en `query().fetchIds()` y, si el pull
+ * los envía como `created`, destruye el borrado local y recrea la fila
+ * (resurrección silenciosa: el usuario borra y el registro reaparece). Por eso
+ * una fila remota viva con borrado local pendiente se omite; el push posterior
+ * propaga el borrado.
+ *
+ * Política de conflicto: el borrado local gana sobre una edición remota
+ * concurrente (delete-wins), igual que para los tombstones remotos. La
+ * alternativa —recrear la fila— es justamente el defecto que esto corrige.
  */
 export function splitRemoteRows(
   table: SyncTable,
   rows: RawRow[],
   localIds: ReadonlySet<string>,
+  locallyDeletedIds: ReadonlySet<string> = new Set(),
 ): TableChanges {
   const created: RawRow[] = [];
   const updated: RawRow[] = [];
@@ -153,6 +165,7 @@ export function splitRemoteRows(
       deleted.push(id);
       continue;
     }
+    if (locallyDeletedIds.has(id)) continue;
     const local = remoteToLocal(table, row);
     if (localIds.has(id)) updated.push(local);
     else created.push(local);

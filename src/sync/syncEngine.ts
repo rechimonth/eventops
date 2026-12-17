@@ -6,11 +6,11 @@ import { supabase } from '../lib/supabase';
 import { enqueueFailed, RetryRecord } from '../sync/RetryQueue';
 import {
   localToRemote,
-  splitRemoteRows,
   type RawRow,
   type SyncTable,
   type TableChanges,
 } from './mapping';
+import { buildTablePull } from './pullPlan';
 import { nextWatermark, pullSinceMs } from './cursor';
 import {
   classifySyncError,
@@ -69,10 +69,12 @@ export async function fullSync(
           if (error) throw error;
 
           const rows = (data ?? []) as RawRow[];
-          const localIds = new Set(
-            (await database.get(table).query().fetchIds()).map(String),
-          );
-          changes[table] = splitRemoteRows(table, rows, localIds);
+          // `fetchIds()` excluye los borrados locales; buildTablePull los
+          // recupera aparte para que el pull no los resucite (ver pullPlan.ts).
+          changes[table] = await buildTablePull(table, rows, {
+            fetchLocalIds: () => database.get(table).query().fetchIds(),
+            fetchDeletedIds: () => database.adapter.getDeletedRecords(table),
+          });
           watermark = nextWatermark(watermark, rows);
         }
 

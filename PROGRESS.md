@@ -692,3 +692,118 @@ Supabase gestionado no expone de forma simple; queda documentado, no fingido.
 - Cableado de UI a escritura real (ids UUID locales para el upsert remoto).
 - Auditoría: `trg_guest_audit` cubre solo `guests`; el resto no genera
   `audit_logs` (candidato a próximo hito acotado).
+
+## Ejecución 2026-12-17 (3) — HITO 9: los borrados locales ya no resucitan
+
+### Entorno
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **Continuidad respetada:** antes de escribir código se hizo
+  `git fetch --depth=50 origin openhands/eventops-sync-hardening`. La rama ya
+  existía con HITOS 1–8 (`bf38d45`); se recuperó y se continuó sobre ella. No se
+  creó otra rama ni se reimplementó nada.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (17 s).
+- Esta sesión **no** trae PostgreSQL nativo (`psql`/`pg_ctlcluster` ausentes), así
+  que RLS/sync se verifican sobre PGlite. `test:rls:pg` queda para CI
+  (`postgres:17`), igual que en la ejecución anterior.
+
+### Re-verificación del trabajo recuperado (antes del hito)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **74/74** (10 suites) |
+| `npm run test:rls` (PGlite) | **41/41** |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** |
+
+Todo HITOS 1–8 se reproduce en este entorno limpio.
+
+### Defecto real encontrado y corregido: resurrección de borrados locales
+
+Era el límite documentado en HITO 3 y nunca se había probado de punta a punta.
+**Sí existía, y con pérdida total del borrado.**
+
+Secuencia real de `synchronize` (`@nozbe/watermelondb`): `pullChanges` →
+`applyRemoteChanges` → `pushChanges`. En el pull, `database.get(t).query().fetchIds()`
+**excluye** los registros con `_status = 'deleted'`. Por eso una fila que el
+usuario borró y todavía no se propagó se clasificaba como `created`. Entonces
+`applyRemoteChanges` hacía exactamente esto (log real capturado en el test):
+
+```
+[Sync] Server wants client to create record events#e1, but it already exists
+locally and is marked as deleted. ... Will delete local record and recreate it instead.
+```
+
+`applyRemoteChanges` destruye el tombstone y recrea la fila con
+`prepareCreateFromRaw` → `_status: 'synced'`. Resultado medido: el registro
+reaparece en la UI **y como ya está "sincronizado" no se empuja nada**, así que
+el borrado se pierde en silencio (sin error, sin dead-letter, sin retry). La
+ventana de solape de HITO 8 amplifica el problema: cada pull relee 5 minutos de
+filas, incluidas las que el usuario acaba de borrar.
+
+Reproducido con WatermelonDB real (LokiJS) antes del fix: `deleted before sync:
+['e1']` → `deleted after sync: []`, `_status: 'synced'`, `pushChanges` nunca se
+llamó.
+
+### Fix
+
+- `src/sync/mapping.ts` — `splitRemoteRows(table, rows, localIds, locallyDeletedIds)`:
+  una fila remota viva cuyo id tiene borrado local pendiente se **omite**. El
+  push posterior (que corre después del pull) propaga el borrado.
+- `src/sync/pullPlan.ts` (nuevo) — `buildTablePull(table, rows, state)`: reúne
+  `fetchLocalIds()` **y** `fetchDeletedIds()` (`adapter.getDeletedRecords`, la
+  API que el propio WatermelonDB usa) y delega en `splitRemoteRows`. Se inyecta
+  el estado local para poder testear con el adaptador real.
+- `src/sync/syncEngine.ts` — el pull usa `buildTablePull` con
+  `database.adapter.getDeletedRecords(table)`.
+
+Política de conflicto explícita (**delete-wins**): un borrado local pendiente gana
+sobre una edición remota concurrente, igual que ya ocurría con los tombstones
+remotos (`resolveConflict` en empate). Es preferible a recrear la fila, que es
+justamente el defecto. Queda documentado, no fingido: una edición remota
+concurrente sobre un registro borrado localmente se descarta.
+
+### Pruebas
+
+- `__tests__/mapping.test.ts`: **+5** casos puros (no resucita, gana el borrado
+  aunque el remoto parezca más nuevo, otras filas del mismo pull sí se aplican,
+  tombstone remoto sigue viajando como `deleted`, sin borrados locales no cambia).
+- `__tests__/syncEngine.wm.test.ts` (nuevo): integración con **WatermelonDB real
+  (LokiJS) y `synchronize` real**, usando el código de producción
+  (`buildTablePull` + `splitRemoteRows`):
+  1. borrado local pendiente + fila remota viva → el registro **no** reaparece y
+     el borrado se envía (`deleted` contiene `e1`, nunca `created`/`updated`);
+  2. **control negativo** con el comportamiento anterior → la fila vuelve viva y
+     no se empuja ningún borrado (el test detecta la regresión, no pasa en vacío);
+  3. tombstone remoto → borra el registro local.
+- `package.json`: script `test:sync:wm` (`jest ... --forceExit`; LokiJS deja un
+  temporizador vivo) y `forceExit: true` en la config de jest para que `npm test`
+  no quede colgado.
+- `.github/workflows/build.yml`: el job `verify` corre `npm run test:sync:wm`.
+
+### Evidencia (2026-12-17)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **79/79** (antes 74; +5 de mapping) |
+| `npm test` (todas las suites) | **82/82**, 11 suites |
+| `npm run test:rls` (PGlite) | **41/41** (sin regresión) |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** (sin regresión) |
+| `npm run test:sync:wm` (WatermelonDB real) | **3/3** |
+
+No se aplicó ninguna migración ni se tocó Supabase; no se modificó
+`functions/server.ts`; no hubo cambios de esquema remoto.
+
+### Pendientes (actualizados)
+
+- Aplicar `0003..0007` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- Cierre exacto de la carrera de commit (cursor lógico `xmin`/snapshot), opcional.
+- Cableado de UI a escritura real: la UI todavía usa mocks; cuando se conecte,
+  los ids locales deben generarse como UUID para el upsert remoto.
+- Auditoría: `trg_guest_audit` cubre solo `guests`; el resto no genera
+  `audit_logs`.
+- `applyRemoteChanges` de WatermelonDB registra un `logError` cuando recrea un
+  registro; con este fix ya no se dispara en el camino normal, pero conviene no
+  confundirlo con un fallo si apareciera por otra causa.

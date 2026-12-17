@@ -136,6 +136,46 @@ describe('splitRemoteRows (pull con tombstones)', () => {
   });
 });
 
+describe('splitRemoteRows (borrados locales pendientes)', () => {
+  const alive = { id: 'e1', name: 'remoto', is_deleted: false, updated_at: ISO };
+
+  test('una fila remota viva no resucita un borrado local pendiente', () => {
+    const part = splitRemoteRows('events', [alive], new Set(), new Set(['e1']));
+    expect(part.created).toHaveLength(0);
+    expect(part.updated).toHaveLength(0);
+    expect(part.deleted).toHaveLength(0);
+  });
+
+  test('el borrado local gana aunque la fila remota parezca más nueva', () => {
+    const newer = { ...alive, updated_at: '2030-01-01T00:00:00.000Z' };
+    const part = splitRemoteRows('events', [newer], new Set(), new Set(['e1']));
+    expect(part.created).toHaveLength(0);
+    expect(part.updated).toHaveLength(0);
+  });
+
+  test('otras filas del mismo pull sí se aplican', () => {
+    const rows = [alive, { id: 'e2', name: 'otro', is_deleted: false, updated_at: ISO }];
+    const part = splitRemoteRows('events', rows, new Set(), new Set(['e1']));
+    expect(part.created.map((r) => r.id)).toEqual(['e2']);
+  });
+
+  test('un tombstone remoto de un borrado local sigue viajando como deleted', () => {
+    const part = splitRemoteRows(
+      'events',
+      [{ id: 'e1', is_deleted: true, updated_at: ISO }],
+      new Set(),
+      new Set(['e1']),
+    );
+    expect(part.deleted).toEqual(['e1']);
+    expect(part.created).toHaveLength(0);
+  });
+
+  test('sin borrados locales el comportamiento no cambia', () => {
+    const part = splitRemoteRows('events', [alive], new Set(['e1']));
+    expect(part.updated.map((r) => r.id)).toEqual(['e1']);
+  });
+});
+
 describe('maxUpdatedAtMs (marca de agua del pull)', () => {
   test('toma el mayor updated_at y devuelve 0 sin filas', () => {
     const later = '2024-01-02T00:00:00.000Z';
