@@ -1037,3 +1037,75 @@ No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
   `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
 - Cierre exacto de la carrera de commit (cursor lógico `xmin`/snapshot), opcional.
 - `audit_logs` no se sincroniza al cliente (es server-side).
+
+## HITO 13 — Alta de invitados e ítems de presupuesto desde la UI live: COMPLETADO
+
+Ejecución 2026-12-18. El entorno inició correctamente (no fue
+`SKIPPED — Preparing environment`). Se recuperó `openhands/eventops-sync-hardening`
+@ `b3490b9` (HITOS 1–12) y se continuó sobre esa rama; no se creó otra.
+
+### Defecto real corregido: el flujo live seguía incompleto
+
+`createGuest` existía en el repositorio, pero la UI live no lo exponía; y no había
+forma de dar de alta un ítem de presupuesto (`setBudgetItemAmount` solo editaba
+uno ya existente). Un evento creado desde la app podía tener proveedores y
+cronograma, pero nunca invitados ni presupuesto: había que insertarlos por fuera.
+
+### Implementación
+
+- `src/db/repository.ts`:
+  - `createGuest` ahora recorta el nombre y rechaza uno vacío (mismo criterio que
+    proveedores y nodos).
+  - `createBudgetItem(db, input, writer?)` (nuevo): UUID v4, `tax_rate` default
+    0.21, `is_deleted = false`, `last_write_at`/`last_writer` (LWW). Valida
+    concepto no vacío, monto finito ≥ 0 y alícuota finita ≥ 0.
+  - `setBudgetItemAmount(..., writer?)`: valida monto ≥ 0 y registra `last_writer`
+    para que el LWW no dependa solo del reloj.
+- `src/live/LiveProvider.tsx`: `currentWriter()` (una sola lectura de sesión) y
+  nuevos métodos `createGuest`, `createBudgetItem`, `setBudgetItemAmount`, todos
+  ligados al `eventId` activo. `createProvider`/`createTimelineNode` reutilizan el
+  mismo helper.
+- `app/(organizer)/dashboard.tsx`:
+  - `DashboardBody` lista los invitados (`full_name · rsvp_status`).
+  - `LiveCreateForms` suma alta de invitado (nombre + teléfono opcional), alta de
+    ítem de presupuesto (concepto + monto) y edición de monto por ítem.
+  - El modo mock queda intacto (los tipos nuevos son opcionales).
+
+### Pruebas añadidas
+
+- `__tests__/repository.wm.test.ts` (WatermelonDB real + LokiJS, `test:sync:wm`):
+  - `createGuest` recorta el nombre, guarda `lastWriter` y rechaza nombre vacío.
+  - `createBudgetItem` genera UUID v4, aplica alícuota default 0.21, respeta una
+    alícuota explícita, setea campos LWW y se observa por evento.
+  - `createBudgetItem` rechaza concepto vacío, monto negativo/NaN y alícuota
+    negativa.
+  - `setBudgetItemAmount` actualiza monto y `lastWriter`, y rechaza negativos.
+- `__tests__/syncEngine.wm.test.ts`: invitado e ítem de presupuesto creados con la
+  API del repositorio llegan al `pushChanges` del `synchronize` real, con
+  `event_id`/`rsvp_status`/`tax_rate`/`last_writer` correctos y timestamps ISO al
+  mapearse con `localToRemote`.
+
+### Evidencia (2026-12-18)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **82/82** (sin regresión) |
+| `npm run test:sync:wm` | **18/18** (antes 13; +5) |
+| `npm run test:rls` (PGlite) | **49/49** (sin regresión) |
+| `npm run test:sync:pg` | **35/35** (sin regresión) |
+| `npm run test:rls:pg` | no ejecutado: el contenedor no trae PostgreSQL; este hito no cambia esquema ni migraciones |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+`npx expo export --platform web` no corre en este entorno porque faltan
+`react-native-web`/`react-dom` (brecha preexistente, ajena a este hito). La
+verificación de UI es por `tsc` + la capa de datos real (LokiJS/WatermelonDB).
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- La UI live aún no borra registros ni asigna mesas desde la pantalla (el
+  repositorio ya tiene `softDeleteRecord`/`assignGuestTable`).
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- `audit_logs` no se sincroniza al cliente (es server-side).

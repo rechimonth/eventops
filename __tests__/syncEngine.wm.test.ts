@@ -9,8 +9,9 @@ import {
   BudgetItemModel,
   TimelineNodeModel,
 } from '../src/db/models';
-import { SYNC_TABLES, splitRemoteRows, type RawRow } from '../src/sync/mapping';
+import { SYNC_TABLES, localToRemote, splitRemoteRows, type RawRow } from '../src/sync/mapping';
 import { buildTablePull, type PullLocalState } from '../src/sync/pullPlan';
+import * as repo from '../src/db/repository';
 
 // Prueba de integración con WatermelonDB real (LokiJS) y el `synchronize` real.
 // LokiJS deja un temporizador vivo, por eso la suite corre con --forceExit
@@ -158,5 +159,45 @@ describe('synchronize con borrados locales pendientes', () => {
     });
 
     expect(await db.get('events').query().fetch()).toHaveLength(0);
+  });
+});
+
+describe('altas de la UI live llegan al push del motor', () => {
+  test('invitado e ítem de presupuesto creados por el repositorio se empujan', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) }, 'u1');
+    await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana', phone: '+54911' }, 'u1');
+    const item = await repo.createBudgetItem(
+      db,
+      { eventId: ev.id, concept: 'Salón', amount: 1000 },
+      'u1',
+    );
+
+    const pushed = await runSync(db, true);
+
+    const guests = pushed.guests?.created ?? [];
+    expect(guests).toHaveLength(1);
+    expect(guests[0]).toMatchObject({
+      event_id: ev.id,
+      full_name: 'Ana',
+      phone: '+54911',
+      rsvp_status: 'pending',
+      is_deleted: false,
+      last_writer: 'u1',
+    });
+
+    const budget = pushed.budget_items?.created ?? [];
+    expect(budget).toHaveLength(1);
+    expect(budget[0]).toMatchObject({
+      id: item.id,
+      event_id: ev.id,
+      concept: 'Salón',
+      amount: 1000,
+      tax_rate: 0.21,
+      is_deleted: false,
+      last_writer: 'u1',
+    });
+    expect(typeof localToRemote('budget_items', budget[0]).created_at).toBe('string');
+    expect(typeof localToRemote('budget_items', budget[0]).updated_at).toBe('string');
   });
 });

@@ -14,10 +14,10 @@ import type { TNode } from '../../src/logistics/gantt';
 // (offline-first); el syncEngine reconcilia con Supabase.
 
 interface DashboardData {
-  guests: { id: string; rsvp_status: string }[];
+  guests: { id: string; full_name?: string; rsvp_status: string }[];
   providers: { id: string; name: string; status: string; qr_token: string }[];
   gantt: TNode[];
-  budget: { concept: string; amount: number; taxRate?: number }[];
+  budget: { id?: string; concept: string; amount: number; taxRate?: number }[];
   advanceProvider: (id: string) => void;
 }
 
@@ -41,6 +41,12 @@ function DashboardBody({
       </Text>
       <SyncSemaphore />
       <Text style={{ fontFamily: 'monospace' }}>RSVP pendientes: {pending}/{data.guests.length}</Text>
+      <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 12 }}>INVITADOS</Text>
+      {data.guests.map((g) => (
+        <Text key={g.id} style={{ fontFamily: 'monospace' }}>
+          {g.full_name ?? g.id} · {g.rsvp_status}
+        </Text>
+      ))}
       <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 12 }}>
         {delayedId ? 'GANTT — demo: maquillaje +30min' : 'GANTT'}
       </Text>
@@ -67,15 +73,58 @@ const inputStyle = {
   color: '#E6EDF3',
 } as const;
 
-// HITO 12: alta de proveedores y nodos de cronograma desde la UI live.
+// HITO 12/13: alta de invitados, proveedores, nodos y presupuesto desde la UI live.
 // Escribe contra WatermelonDB (offline-first); el syncEngine lo empuja después.
+function LiveBudgetAmountRow({
+  item,
+  onSave,
+  busy,
+}: {
+  item: { id: string; concept: string; amount: number };
+  onSave: (itemId: string, amount: number) => Promise<void>;
+  busy: boolean;
+}) {
+  const [value, setValue] = useState(String(item.amount));
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', marginVertical: 4 }}>
+      <Text style={{ fontFamily: 'monospace', flex: 1 }}>
+        {item.concept} · ${item.amount}
+      </Text>
+      <TextInput
+        placeholder="Monto"
+        value={value}
+        onChangeText={setValue}
+        keyboardType="numeric"
+        style={{ ...inputStyle, flex: 1, marginVertical: 0 }}
+      />
+      <Button
+        title="Guardar"
+        disabled={busy || value.trim() === ''}
+        onPress={() => onSave(item.id, Number(value))}
+      />
+    </View>
+  );
+}
+
 function LiveCreateForms() {
-  const { createProvider, createTimelineNode } = useLiveDB();
+  const {
+    guests,
+    budget,
+    createGuest,
+    createProvider,
+    createTimelineNode,
+    createBudgetItem,
+    setBudgetItemAmount,
+  } = useLiveDB();
+  const [guestName, setGuestName] = useState('');
+  const [guestPhone, setGuestPhone] = useState('');
   const [providerName, setProviderName] = useState('');
   const [category, setCategory] = useState('Catering');
   const [nodeTitle, setNodeTitle] = useState('');
   const [offsetMin, setOffsetMin] = useState('0');
   const [durationMin, setDurationMin] = useState('60');
+  const [concept, setConcept] = useState('');
+  const [amount, setAmount] = useState('');
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -90,6 +139,16 @@ function LiveCreateForms() {
       setBusy(false);
     }
   };
+
+  const addGuest = () =>
+    run(async () => {
+      await createGuest({
+        fullName: guestName,
+        phone: guestPhone.trim() || undefined,
+      });
+      setGuestName('');
+      setGuestPhone('');
+    });
 
   const addProvider = () =>
     run(async () => {
@@ -113,9 +172,43 @@ function LiveCreateForms() {
       setNodeTitle('');
     });
 
+  const addBudgetItem = () =>
+    run(async () => {
+      const parsed = Number(amount);
+      if (!Number.isFinite(parsed)) throw new Error('El monto debe ser un número');
+      await createBudgetItem({ concept, amount: parsed });
+      setConcept('');
+      setAmount('');
+    });
+
+  const saveAmount = (itemId: string, next: number) =>
+    run(async () => {
+      if (!Number.isFinite(next)) throw new Error('El monto debe ser un número');
+      await setBudgetItemAmount(itemId, next);
+    });
+
   return (
     <View style={{ marginTop: 16 }}>
-      <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>ALTA DE PROVEEDOR</Text>
+      <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>ALTA DE INVITADO</Text>
+      <TextInput
+        placeholder="Nombre del invitado"
+        value={guestName}
+        onChangeText={setGuestName}
+        style={inputStyle}
+      />
+      <TextInput
+        placeholder="Teléfono (opcional)"
+        value={guestPhone}
+        onChangeText={setGuestPhone}
+        style={inputStyle}
+      />
+      <Button
+        title={busy ? 'Guardando…' : 'Agregar invitado'}
+        onPress={addGuest}
+        disabled={busy || guestName.trim() === ''}
+      />
+
+      <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>ALTA DE PROVEEDOR</Text>
       <TextInput
         placeholder="Nombre del proveedor"
         value={providerName}
@@ -156,6 +249,38 @@ function LiveCreateForms() {
         disabled={busy || nodeTitle.trim() === ''}
       />
 
+      <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>ALTA DE ÍTEM DE PRESUPUESTO</Text>
+      <TextInput
+        placeholder="Concepto"
+        value={concept}
+        onChangeText={setConcept}
+        style={inputStyle}
+      />
+      <TextInput
+        placeholder="Monto"
+        value={amount}
+        onChangeText={setAmount}
+        keyboardType="numeric"
+        style={inputStyle}
+      />
+      <Button
+        title={busy ? 'Guardando…' : 'Agregar ítem'}
+        onPress={addBudgetItem}
+        disabled={busy || concept.trim() === '' || amount.trim() === ''}
+      />
+
+      {budget.length > 0 ? (
+        <>
+          <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>
+            ACTUALIZAR MONTO
+          </Text>
+          {budget.map((item) => (
+            <LiveBudgetAmountRow key={item.id} item={item} onSave={saveAmount} busy={busy} />
+          ))}
+        </>
+      ) : null}
+
+      <Text style={{ fontFamily: 'monospace', marginTop: 8 }}>Invitados cargados: {guests.length}</Text>
       {formError ? <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>{formError}</Text> : null}
     </View>
   );

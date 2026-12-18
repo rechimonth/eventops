@@ -201,4 +201,80 @@ describe('repositorio live (WatermelonDB)', () => {
       repo.createTimelineNode(db, { eventId: ev.id, title: '   ', startsAt: 1, endsAt: 2 }),
     ).rejects.toThrow(/título/);
   });
+
+  test('createGuest recorta el nombre y rechaza uno vacío', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+
+    const guest = await repo.createGuest(db, { eventId: ev.id, fullName: '  Ana Gómez  ' }, 'u1');
+    expect(guest.fullName).toBe('Ana Gómez');
+    expect(guest.lastWriter).toBe('u1');
+    expect(guest.source).toBe('manual');
+
+    await expect(repo.createGuest(db, { eventId: ev.id, fullName: '   ' })).rejects.toThrow(/nombre/);
+  });
+
+  test('createBudgetItem genera UUID, default de alícuota y campos LWW', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+
+    const item = await repo.createBudgetItem(db, { eventId: ev.id, concept: 'Salón', amount: 500000 }, 'u1');
+    expect(item.id).toMatch(UUID_V4);
+    expect(item.concept).toBe('Salón');
+    expect(item.amount).toBe(500000);
+    expect(item.taxRate).toBeCloseTo(0.21);
+    expect(item.isDeleted).toBe(false);
+    expect(item.lastWriteAt).toBeGreaterThan(0);
+    expect(item.lastWriter).toBe('u1');
+
+    const custom = await repo.createBudgetItem(
+      db,
+      { eventId: ev.id, concept: 'Catering', amount: 900000, taxRate: 0.105 },
+    );
+    expect(custom.taxRate).toBeCloseTo(0.105);
+
+    const rows = await firstEmission<BudgetItemModel>(
+      repo.observeBudget(db, ev.id),
+      (r) => r.length === 2,
+    );
+    expect(rows.map((b) => b.concept).sort()).toEqual(['Catering', 'Salón']);
+  });
+
+  test('createBudgetItem rechaza concepto vacío, monto negativo y alícuota inválida', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+
+    await expect(
+      repo.createBudgetItem(db, { eventId: ev.id, concept: '   ', amount: 10 }),
+    ).rejects.toThrow(/concepto/);
+    await expect(
+      repo.createBudgetItem(db, { eventId: ev.id, concept: 'X', amount: -1 }),
+    ).rejects.toThrow(/monto/i);
+    await expect(
+      repo.createBudgetItem(db, { eventId: ev.id, concept: 'X', amount: 10, taxRate: -0.1 }),
+    ).rejects.toThrow(/alícuota/);
+    await expect(
+      repo.createBudgetItem(db, { eventId: ev.id, concept: 'X', amount: Number.NaN }),
+    ).rejects.toThrow(/monto/i);
+  });
+
+  test('setBudgetItemAmount actualiza monto, LWW y rechaza negativos', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const item = await repo.createBudgetItem(db, { eventId: ev.id, concept: 'Salón', amount: 100 }, 'u1');
+    const before = item.lastWriteAt;
+
+    const updated = await repo.setBudgetItemAmount(db, item.id, 250, 'u2');
+    expect(updated.amount).toBe(250);
+    expect(updated.lastWriteAt).toBeGreaterThanOrEqual(before);
+    expect(updated.lastWriter).toBe('u2');
+
+    await expect(repo.setBudgetItemAmount(db, item.id, -5)).rejects.toThrow(/monto/i);
+
+    const rows = await firstEmission<BudgetItemModel>(
+      repo.observeBudget(db, ev.id),
+      (r) => r.length === 1 && r[0].amount === 250,
+    );
+    expect(rows[0].amount).toBe(250);
+  });
 });

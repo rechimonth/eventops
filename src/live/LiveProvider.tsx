@@ -2,7 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useS
 import type { EventModel } from '../db/models';
 import { database } from '../db/database';
 import * as repo from '../db/repository';
-import type { NewProviderInput, NewTimelineNodeInput } from '../db/repository';
+import type { NewBudgetItemInput, NewGuestInput, NewProviderInput, NewTimelineNodeInput } from '../db/repository';
 import type { TNode } from '../logistics/gantt';
 import { useEventStore } from '../store/useEventStore';
 import { supabase } from '../lib/supabase';
@@ -48,11 +48,19 @@ interface LiveDB {
   confirmRsvp: (guestId: string) => void;
   advanceProvider: (providerId: string) => void;
   createEvent: (name: string, eventDate: Date) => Promise<void>;
+  createGuest: (input: Omit<NewGuestInput, 'eventId'>) => Promise<void>;
   createProvider: (input: Omit<NewProviderInput, 'eventId'>) => Promise<void>;
   createTimelineNode: (input: Omit<NewTimelineNodeInput, 'eventId'>) => Promise<void>;
+  createBudgetItem: (input: Omit<NewBudgetItemInput, 'eventId'>) => Promise<void>;
+  setBudgetItemAmount: (itemId: string, amount: number) => Promise<void>;
 }
 
 const Ctx = createContext<LiveDB | null>(null);
+
+async function currentWriter(): Promise<string | undefined> {
+  const { data } = await supabase.auth.getSession();
+  return data.session?.user?.id;
+}
 
 export function LiveProvider({ children }: { children: React.ReactNode }) {
   const storeEventId = useEventStore((s) => s.eventId);
@@ -156,11 +164,18 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     await repo.createEvent(database, { ownerId, name, eventDate }, ownerId);
   }, []);
 
+  const createGuest = useCallback(
+    async (input: Omit<NewGuestInput, 'eventId'>) => {
+      if (!eventId) throw new Error('Creá un evento antes de agregar invitados');
+      await repo.createGuest(database, { eventId, ...input }, await currentWriter());
+    },
+    [eventId],
+  );
+
   const createProvider = useCallback(
     async (input: Omit<NewProviderInput, 'eventId'>) => {
       if (!eventId) throw new Error('Creá un evento antes de agregar proveedores');
-      const { data } = await supabase.auth.getSession();
-      await repo.createProvider(database, { eventId, ...input }, data.session?.user?.id);
+      await repo.createProvider(database, { eventId, ...input }, await currentWriter());
     },
     [eventId],
   );
@@ -168,11 +183,22 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
   const createTimelineNode = useCallback(
     async (input: Omit<NewTimelineNodeInput, 'eventId'>) => {
       if (!eventId) throw new Error('Creá un evento antes de agregar al cronograma');
-      const { data } = await supabase.auth.getSession();
-      await repo.createTimelineNode(database, { eventId, ...input }, data.session?.user?.id);
+      await repo.createTimelineNode(database, { eventId, ...input }, await currentWriter());
     },
     [eventId],
   );
+
+  const createBudgetItem = useCallback(
+    async (input: Omit<NewBudgetItemInput, 'eventId'>) => {
+      if (!eventId) throw new Error('Creá un evento antes de agregar ítems de presupuesto');
+      await repo.createBudgetItem(database, { eventId, ...input }, await currentWriter());
+    },
+    [eventId],
+  );
+
+  const setBudgetItemAmount = useCallback(async (itemId: string, amount: number) => {
+    await repo.setBudgetItemAmount(database, itemId, amount, await currentWriter());
+  }, []);
 
   const value = useMemo<LiveDB>(
     () => ({
@@ -188,10 +214,13 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       confirmRsvp,
       advanceProvider,
       createEvent,
+      createGuest,
       createProvider,
       createTimelineNode,
+      createBudgetItem,
+      setBudgetItemAmount,
     }),
-    [eventId, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, createProvider, createTimelineNode],
+    [eventId, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, createGuest, createProvider, createTimelineNode, createBudgetItem, setBudgetItemAmount],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

@@ -92,12 +92,14 @@ export interface NewGuestInput {
 }
 
 export async function createGuest(db: Database, input: NewGuestInput, writer?: string): Promise<GuestModel> {
+  const fullName = input.fullName.trim();
+  if (!fullName) throw new Error('El invitado necesita un nombre');
   const guests = db.get<GuestModel>('guests');
   return db.write(async () =>
     guests.create((g) => {
       g._raw.id = newUuid();
       g.eventId = input.eventId;
-      g.fullName = input.fullName;
+      g.fullName = fullName;
       if (input.phone !== undefined) g.phone = input.phone;
       if (input.dietary !== undefined) g.dietary = input.dietary;
       if (input.tableId !== undefined) g.tableId = input.tableId;
@@ -240,16 +242,58 @@ export async function advanceProvider(db: Database, providerId: string): Promise
   );
 }
 
+export interface NewBudgetItemInput {
+  eventId: string;
+  concept: string;
+  amount: number;
+  taxRate?: number;
+}
+
+export async function createBudgetItem(
+  db: Database,
+  input: NewBudgetItemInput,
+  writer?: string,
+): Promise<BudgetItemModel> {
+  const concept = input.concept.trim();
+  if (!concept) throw new Error('El ítem de presupuesto necesita un concepto');
+  if (!Number.isFinite(input.amount) || input.amount < 0) {
+    throw new Error('El monto debe ser un número mayor o igual a cero');
+  }
+  const taxRate = input.taxRate ?? 0.21;
+  if (!Number.isFinite(taxRate) || taxRate < 0) {
+    throw new Error('La alícuota debe ser un número mayor o igual a cero');
+  }
+
+  const items = db.get<BudgetItemModel>('budget_items');
+  return db.write(async () =>
+    items.create((b) => {
+      b._raw.id = newUuid();
+      b.eventId = input.eventId;
+      b.concept = concept;
+      b.amount = input.amount;
+      b.taxRate = taxRate;
+      b.isDeleted = false;
+      b.lastWriteAt = now();
+      if (writer !== undefined) b.lastWriter = writer;
+    }),
+  );
+}
+
 export async function setBudgetItemAmount(
   db: Database,
   itemId: string,
   amount: number,
+  writer?: string,
 ): Promise<BudgetItemModel> {
+  if (!Number.isFinite(amount) || amount < 0) {
+    throw new Error('El monto debe ser un número mayor o igual a cero');
+  }
   const item = await db.get<BudgetItemModel>('budget_items').find(itemId);
   return db.write(async () =>
     item.update((b) => {
       b.amount = amount;
       b.lastWriteAt = now();
+      if (writer !== undefined) b.lastWriter = writer;
     }),
   );
 }
