@@ -95,6 +95,7 @@ await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
 await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
 await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
 await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
+await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 

@@ -74,6 +74,7 @@ admin_psql "$DB_NAME" -f supabase/migrations/0004_uniform_sync_columns.sql >/dev
 admin_psql "$DB_NAME" -f supabase/migrations/0005_timeline_provider_tenant_guard.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0006_server_updated_at.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0007_cursor_indexes.sql >/dev/null
+admin_psql "$DB_NAME" -f supabase/migrations/0008_audit_all_entities.sql >/dev/null
 
 echo "[rls] cargando fixtures (2 inquilinos)"
 admin_psql "$DB_NAME" -f supabase/tests/seed.sql >/dev/null

@@ -101,6 +101,7 @@ await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
 await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
 await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
 await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
+await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
 
 async function as(role, userId, fn) {
   await db.exec('reset role');
@@ -296,14 +297,16 @@ await rejects(
 );
 
 // ---- Audit logs: owner-only reads, trigger writes -------------------------
+const aEvents = (await as('authenticated', A, () => rows('select id from public.events'))).map((r) => r.id);
 const aAudit = await as('authenticated', A, () => rows('select event_id from public.audit_logs'));
 ok(
-  aAudit.length > 0 && aAudit.every((r) => r.event_id === evA1),
+  aAudit.length > 0 && aAudit.every((r) => aEvents.includes(r.event_id)),
   'A only reads audit logs of its own events',
 );
+const bEvents = (await as('authenticated', B, () => rows('select id from public.events'))).map((r) => r.id);
 const bAudit = await as('authenticated', B, () => rows('select event_id from public.audit_logs'));
 ok(
-  bAudit.length > 0 && bAudit.every((r) => r.event_id === evB1),
+  bAudit.length > 0 && bAudit.every((r) => bEvents.includes(r.event_id)),
   'B only reads audit logs of its own events',
 );
 await rejects(
@@ -315,6 +318,50 @@ await rejects(
       ),
     ),
   'A cannot write audit logs directly',
+);
+
+// ---- HITO 10: every entity is audited (INSERT/UPDATE/DELETE) --------------
+async function auditCount(entity, entityId, action) {
+  const r = await db.query(
+    `select count(*)::int as n from public.audit_logs
+     where entity = $1 and entity_id = $2 and action = $3`,
+    [entity, entityId, action],
+  );
+  return r.rows[0].n;
+}
+
+await as('authenticated', A, () => rows('update public.events set name = $1 where id = $2', ['A1 renombrado', evA1]));
+ok((await auditCount('events', evA1, 'UPDATE')) >= 1, 'HITO 10: events UPDATE is audited');
+
+await as('authenticated', A, () => rows('update public.guests set full_name = $1 where id = $2', ['Guest A editado', gA1]));
+ok((await auditCount('guests', gA1, 'UPDATE')) >= 1, 'HITO 10: guests UPDATE is audited');
+
+await as('authenticated', A, () => rows('update public.providers set status = $1 where id = $2', ['confirmed', pA1]));
+ok((await auditCount('providers', pA1, 'UPDATE')) >= 1, 'HITO 10: providers UPDATE is audited');
+
+await as('authenticated', A, () => rows('update public.budget_items set amount = $1 where id = $2', [150, bA1]));
+ok((await auditCount('budget_items', bA1, 'UPDATE')) >= 1, 'HITO 10: budget_items UPDATE is audited');
+
+await as('authenticated', A, () => rows('update public.timeline_nodes set title = $1 where id = $2', ['Timeline A editado', tA1]));
+ok((await auditCount('timeline_nodes', tA1, 'UPDATE')) >= 1, 'HITO 10: timeline_nodes UPDATE is audited');
+
+const tmpProv = randomUUID();
+await as('authenticated', A, () => rows(
+  'insert into public.providers (id, event_id, category, name, qr_token) values ($1,$2,$3,$4,$5)',
+  [tmpProv, evA1, 'music', 'Temp', 'qr-temp'],
+));
+ok((await auditCount('providers', tmpProv, 'INSERT')) === 1, 'HITO 10: provider INSERT is audited');
+await as('authenticated', A, () => rows('delete from public.providers where id = $1', [tmpProv]));
+ok((await auditCount('providers', tmpProv, 'DELETE')) === 1, 'HITO 10: provider DELETE is audited');
+
+const actorRows = await db.query(
+  `select actor from public.audit_logs
+   where entity = 'providers' and entity_id = $1 and action = 'UPDATE'`,
+  [pA1],
+);
+ok(
+  actorRows.rows.length >= 1 && actorRows.rows.every((r) => r.actor === A),
+  'HITO 10: audit actor is the JWT sub',
 );
 
 // ---- service_role keeps full access for the backend RSVP path -------------
@@ -383,12 +430,13 @@ try {
   await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
   await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
 await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
-await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
+  await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
 await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
+await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0007 can be applied twice (idempotent)');
+ok(idempotent, '0003..0008 can be applied twice (idempotent)');
 
 await db.close();
 

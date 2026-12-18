@@ -807,3 +807,87 @@ No se aplicó ninguna migración ni se tocó Supabase; no se modificó
 - `applyRemoteChanges` de WatermelonDB registra un `logError` cuando recrea un
   registro; con este fix ya no se dispara en el camino normal, pero conviene no
   confundirlo con un fallo si apareciera por otra causa.
+
+## Ejecución 2026-12-18 (4) — HITO 10: auditoría uniforme para todas las entidades
+
+### Entorno
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **Continuidad respetada:** `git fetch origin openhands/eventops-sync-hardening`
+  recuperó HITOS 1–9 (`254bdb0`). Se continuó sobre esa rama; no se creó otra.
+  (El intento inicial de esta sesión reimplementó HITO 1 en paralelo; se
+  descartó al detectar la rama remota. Queda preservado localmente en
+  `local-backup/hito1-duplicate`, sin push.)
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- PostgreSQL 17.12 instalado en el contenedor; `test:rls:pg` corre nativo.
+
+### Re-verificación del trabajo recuperado (antes del hito)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **79/79** (10 suites) |
+| `npm run test:rls` (PGlite) | **41/41** |
+| `npm run test:rls:pg` (PostgreSQL 17 real) | PASS |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** |
+| `npm run test:sync:wm` (WatermelonDB real) | **3/3** |
+
+### Defecto real corregido: solo `guests` dejaba auditoría
+
+Hasta 0007, `trg_guest_audit` era el único trigger de auditoría. `providers`,
+`budget_items`, `timeline_nodes` y la raíz `events` no generaban `audit_logs`,
+así que los cambios sobre proveedores, presupuesto, cronograma y el propio
+evento quedaban sin rastro. Estaba documentado como pendiente acotado.
+
+### Fix — `supabase/migrations/0008_audit_all_entities.sql` (nueva, aditiva)
+
+- Generaliza el trigger a `public.log_row_change()`:
+  - `events` usa `id` como `event_id`; las tablas hijas usan `event_id`.
+  - `SECURITY DEFINER` + `search_path = public, pg_temp`: los clientes siguen
+    SIN poder escribir `audit_logs`; solo el trigger escribe.
+  - `actor` = `sub` del JWT (`request.jwt.claims` o `request.jwt.claim.sub`),
+    con `session_user` como último recurso.
+  - No audita borrados en cascada cuando el evento padre ya no existe (evita
+    violar la FK `audit_logs.event_id`).
+- Triggers AFTER INSERT/UPDATE/DELETE en `guests`, `providers`,
+  `budget_items`, `timeline_nodes` y `events` (reemplaza `trg_guest_audit`).
+- Idempotente: re-aplicar 0008 no duplica triggers.
+
+### Pruebas añadidas
+
+- `supabase/tests/rls_isolation.mjs` (PGlite, `npm run test:rls`): **+8** casos.
+  - UPDATE auditado en `events`, `guests`, `providers`, `budget_items`,
+    `timeline_nodes`.
+  - INSERT y DELETE de `providers` auditados.
+  - `actor` de auditoría = `sub` del JWT.
+  - Ajuste de la aserción "A solo ve su auditoría" para derivar los eventos
+    propios dinámicamente (el test crea un evento extra legítimo).
+  - Idempotencia extendida a `0003..0008`.
+- `supabase/tests/rls_isolation.sql` (PostgreSQL real, `npm run test:rls:pg`):
+  verifica INSERT de las cuatro tablas hijas, UPDATE de `events` y DELETE de
+  `providers`, con `actor` correcto.
+- `scripts/test-rls.sh`, `supabase/tests/rls_isolation.mjs` y
+  `supabase/tests/sync_two_users.mjs`: aplican 0008 en orden.
+
+### Evidencia (2026-12-18)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **79/79** |
+| `npm run test:rls` (PGlite) | **49/49** (antes 41; +8) |
+| `npm run test:rls:pg` (PostgreSQL 17 real) | PASS |
+| `npm run test:sync:pg` | **35/35** (sin regresión) |
+| `npm run test:sync:wm` | **3/3** (sin regresión) |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- Cierre exacto de la carrera de commit (cursor lógico `xmin`/snapshot), opcional.
+- Cableado de UI a escritura real: la UI todavía usa mocks; al conectarla, los
+  ids locales deben generarse como UUID para el upsert remoto.
+- `audit_logs` no se sincroniza al cliente (es server-side); si se quiere
+  mostrar en la app, definir política de retención y endpoint de lectura.

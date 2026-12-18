@@ -85,9 +85,13 @@ begin
   raise notice 'A: no puede borrar guest de B OK';
 end $$;
 
--- Escritura legítima sobre lo propio + trigger de auditoría.
+-- Escritura legítima sobre lo propio + trigger de auditoría (HITO 10:
+-- todas las entidades, no solo guests).
 do $$
 declare gid uuid;
+declare pid uuid;
+declare bid uuid;
+declare tid uuid;
 declare n int;
 begin
   update public.guests set dietary = 'vegan' where id = 'a1000000-0000-0000-0000-000000000001';
@@ -98,20 +102,51 @@ begin
   values ('a0000000-0000-0000-0000-000000000001', 'A new guest', 'pending')
   returning id into gid;
 
-  if not exists (select 1 from public.audit_logs where entity_id = gid::text) then
-    raise exception 'A: el trigger de auditoría no escribió para su propio insert';
+  if not exists (select 1 from public.audit_logs
+                 where entity = 'guests' and entity_id = gid::text and action = 'INSERT'
+                   and actor = '11111111-1111-1111-1111-111111111111') then
+    raise exception 'A: el trigger de auditoría no escribió el INSERT de guests';
   end if;
 
   insert into public.providers(event_id, category, name, qr_token, status)
-  values ('a0000000-0000-0000-0000-000000000001', 'music', 'A band', 'qr-a-new', 'pending');
+  values ('a0000000-0000-0000-0000-000000000001', 'music', 'A band', 'qr-a-new', 'pending')
+  returning id into pid;
+  if not exists (select 1 from public.audit_logs
+                 where entity = 'providers' and entity_id = pid::text and action = 'INSERT') then
+    raise exception 'A: el trigger de auditoría no escribió el INSERT de providers';
+  end if;
 
   insert into public.budget_items(event_id, concept, amount)
-  values ('a0000000-0000-0000-0000-000000000001', 'A extra', 50.00);
+  values ('a0000000-0000-0000-0000-000000000001', 'A extra', 50.00)
+  returning id into bid;
+  if not exists (select 1 from public.audit_logs
+                 where entity = 'budget_items' and entity_id = bid::text and action = 'INSERT') then
+    raise exception 'A: el trigger de auditoría no escribió el INSERT de budget_items';
+  end if;
 
   insert into public.timeline_nodes(event_id, title, starts_at, ends_at)
-  values ('a0000000-0000-0000-0000-000000000001', 'A toast', now(), now());
+  values ('a0000000-0000-0000-0000-000000000001', 'A toast', now(), now())
+  returning id into tid;
+  if not exists (select 1 from public.audit_logs
+                 where entity = 'timeline_nodes' and entity_id = tid::text and action = 'INSERT') then
+    raise exception 'A: el trigger de auditoría no escribió el INSERT de timeline_nodes';
+  end if;
 
-  raise notice 'A: escrituras propias + auditoría OK';
+  update public.events set name = 'A Boda editada'
+  where id = 'a0000000-0000-0000-0000-000000000001';
+  if not exists (select 1 from public.audit_logs
+                 where entity = 'events' and entity_id = 'a0000000-0000-0000-0000-000000000001'
+                   and action = 'UPDATE') then
+    raise exception 'A: el trigger de auditoría no escribió el UPDATE de events';
+  end if;
+
+  delete from public.providers where id = pid;
+  if not exists (select 1 from public.audit_logs
+                 where entity = 'providers' and entity_id = pid::text and action = 'DELETE') then
+    raise exception 'A: el trigger de auditoría no escribió el DELETE de providers';
+  end if;
+
+  raise notice 'A: escrituras propias + auditoría uniforme OK';
 end $$;
 
 -- Inserts cruzados a eventos de B: rechazados por RLS en cada tabla hija.
