@@ -1,0 +1,181 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import type { EventModel } from '../db/models';
+import { database } from '../db/database';
+import * as repo from '../db/repository';
+import type { TNode } from '../logistics/gantt';
+import { useEventStore } from '../store/useEventStore';
+import { supabase } from '../lib/supabase';
+
+// HITO 11: proveedor de datos LIVE. Misma forma que MockProvider pero respaldado
+// por WatermelonDB: la UI lee/escribe local (offline-first) y el syncEngine
+// reconcilia con Supabase. Si la DB local no está lista, `error` lo expone en vez
+// de mostrar una pantalla vacía silenciosa.
+
+export interface LiveGuest {
+  id: string;
+  full_name: string;
+  rsvp_status: string;
+  tableId?: string;
+  dietary?: string;
+}
+
+export interface LiveProviderRow {
+  id: string;
+  name: string;
+  status: string;
+  qr_token: string;
+  category: string;
+}
+
+export interface LiveBudgetRow {
+  id: string;
+  concept: string;
+  amount: number;
+  taxRate: number;
+}
+
+interface LiveDB {
+  eventId: string | null;
+  events: EventModel[];
+  guests: LiveGuest[];
+  providers: LiveProviderRow[];
+  gantt: TNode[];
+  budget: LiveBudgetRow[];
+  loading: boolean;
+  error: string | null;
+  assignTable: (guestId: string, tableId: string) => void;
+  confirmRsvp: (guestId: string) => void;
+  advanceProvider: (providerId: string) => void;
+  createEvent: (name: string, eventDate: Date) => Promise<void>;
+}
+
+const Ctx = createContext<LiveDB | null>(null);
+
+export function LiveProvider({ children }: { children: React.ReactNode }) {
+  const storeEventId = useEventStore((s) => s.eventId);
+  const [events, setEvents] = useState<EventModel[]>([]);
+  const [guests, setGuests] = useState<LiveGuest[]>([]);
+  const [providers, setProviders] = useState<LiveProviderRow[]>([]);
+  const [gantt, setGantt] = useState<TNode[]>([]);
+  const [budget, setBudget] = useState<LiveBudgetRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const eventId = storeEventId ?? events[0]?.id ?? null;
+
+  const fail = useCallback((e: unknown) => {
+    setError(e instanceof Error ? e.message : String(e));
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    const sub = repo.observeEvents(database).subscribe({
+      next: (rows) => {
+        setEvents(rows);
+        setLoading(false);
+      },
+      error: fail,
+    });
+    return () => sub.unsubscribe();
+  }, [fail]);
+
+  useEffect(() => {
+    if (!eventId) {
+      setGuests([]);
+      setProviders([]);
+      setGantt([]);
+      setBudget([]);
+      return;
+    }
+    const subs = [
+      repo.observeGuests(database, eventId).subscribe({
+        next: (rows) =>
+          setGuests(rows.map((g) => ({
+            id: g.id,
+            full_name: g.fullName,
+            rsvp_status: g.rsvp,
+            tableId: g.tableId,
+            dietary: g.dietary,
+          }))),
+        error: fail,
+      }),
+      repo.observeProviders(database, eventId).subscribe({
+        next: (rows) =>
+          setProviders(rows.map((p) => ({
+            id: p.id,
+            name: p.name,
+            status: p.status,
+            qr_token: p.qrToken,
+            category: p.category,
+          }))),
+        error: fail,
+      }),
+      repo.observeTimeline(database, eventId).subscribe({
+        next: (rows) =>
+          setGantt(rows.map((n) => ({
+            id: n.id,
+            title: n.title,
+            startsAt: n.startsAt,
+            endsAt: n.endsAt,
+          }))),
+        error: fail,
+      }),
+      repo.observeBudget(database, eventId).subscribe({
+        next: (rows) =>
+          setBudget(rows.map((b) => ({
+            id: b.id,
+            concept: b.concept,
+            amount: b.amount,
+            taxRate: b.taxRate,
+          }))),
+        error: fail,
+      }),
+    ];
+    return () => subs.forEach((s) => s.unsubscribe());
+  }, [eventId, fail]);
+
+  const assignTable = useCallback((guestId: string, tableId: string) => {
+    repo.assignGuestTable(database, guestId, tableId).catch(fail);
+  }, [fail]);
+
+  const confirmRsvp = useCallback((guestId: string) => {
+    repo.confirmGuestRsvp(database, guestId).catch(fail);
+  }, [fail]);
+
+  const advanceProvider = useCallback((providerId: string) => {
+    repo.advanceProvider(database, providerId).catch(fail);
+  }, [fail]);
+
+  const createEvent = useCallback(async (name: string, eventDate: Date) => {
+    const { data } = await supabase.auth.getSession();
+    const ownerId = data.session?.user?.id;
+    if (!ownerId) throw new Error('Sesión requerida para crear un evento');
+    await repo.createEvent(database, { ownerId, name, eventDate }, ownerId);
+  }, []);
+
+  const value = useMemo<LiveDB>(
+    () => ({
+      eventId,
+      events,
+      guests,
+      providers,
+      gantt,
+      budget,
+      loading,
+      error,
+      assignTable,
+      confirmRsvp,
+      advanceProvider,
+      createEvent,
+    }),
+    [eventId, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent],
+  );
+
+  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+}
+
+export function useLiveDB(): LiveDB {
+  const db = useContext(Ctx);
+  if (!db) throw new Error('useLiveDB debe usarse dentro de <LiveProvider>');
+  return db;
+}

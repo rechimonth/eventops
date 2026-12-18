@@ -1,0 +1,127 @@
+import { Database } from '@nozbe/watermelondb';
+import LokiJSAdapter from '@nozbe/watermelondb/adapters/lokijs';
+import { firstValueFrom } from 'rxjs';
+import { filter } from 'rxjs/operators';
+import { schema } from '../src/db/watermelonSchema';
+import {
+  BudgetItemModel,
+  EventModel,
+  GuestModel,
+  ProviderModel,
+  TimelineNodeModel,
+} from '../src/db/models';
+import * as repo from '../src/db/repository';
+import { PROVIDER_FLOW } from '../src/logistics/dispatch';
+
+// Integración con WatermelonDB real (LokiJS). El repositorio recibe `Database`
+// por parámetro, así que se prueba el mismo código que usa la UI en producción.
+// Corre con --forceExit (LokiJS deja un temporizador vivo), igual que syncEngine.wm.
+
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function makeDb(): Database {
+  return new Database({
+    adapter: new LokiJSAdapter({
+      dbName: `repo-${Math.random()}`,
+      schema,
+      useWebWorker: false,
+      useIncrementalIndexedDB: false,
+    }),
+    modelClasses: [EventModel, GuestModel, ProviderModel, BudgetItemModel, TimelineNodeModel],
+  });
+}
+
+function firstEmission<T>(observable: any, accept: (rows: T[]) => boolean): Promise<T[]> {
+  return firstValueFrom(observable.pipe(filter(accept)));
+}
+
+async function seedProvider(db: Database, eventId: string, name = 'Foto Luz'): Promise<ProviderModel> {
+  const providers = db.get<ProviderModel>('providers');
+  return db.write(async () =>
+    providers.create((p) => {
+      p._raw.id = '11111111-1111-4111-8111-111111111111';
+      p.eventId = eventId;
+      p.category = 'Fotografía';
+      p.name = name;
+      p.status = PROVIDER_FLOW[0];
+      p.durationMin = 60;
+      p.qrToken = 'QR-1';
+      p.isDeleted = false;
+      p.lastWriteAt = 1;
+    }),
+  );
+}
+
+describe('repositorio live (WatermelonDB)', () => {
+  test('createEvent genera UUID v4 válido y campos LWW', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    expect(ev.id).toMatch(UUID_V4);
+    expect(ev.ownerId).toBe('u1');
+    expect(ev.mode).toBe('zen');
+    expect(ev.isDeleted).toBe(false);
+    expect(ev.lastWriteAt).toBeGreaterThan(0);
+  });
+
+  test('createGuest usa UUID, rsvp pending y se observa por evento', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const guest = await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana', phone: '+54911' });
+    expect(guest.id).toMatch(UUID_V4);
+    expect(guest.rsvp).toBe('pending');
+    expect(guest.isDeleted).toBe(false);
+
+    const rows = await firstEmission<GuestModel>(repo.observeGuests(db, ev.id), (r) => r.length === 1);
+    expect(rows.map((g) => g.fullName)).toEqual(['Ana']);
+  });
+
+  test('observeGuests filtra por evento (no filtra datos de otro evento)', async () => {
+    const db = makeDb();
+    const ev1 = await repo.createEvent(db, { ownerId: 'u1', name: 'A', eventDate: new Date(1000) });
+    const ev2 = await repo.createEvent(db, { ownerId: 'u1', name: 'B', eventDate: new Date(1000) });
+    await repo.createGuest(db, { eventId: ev1.id, fullName: 'De A' });
+    await repo.createGuest(db, { eventId: ev2.id, fullName: 'De B' });
+
+    const rows = await firstEmission<GuestModel>(repo.observeGuests(db, ev1.id), (r) => r.length === 1);
+    expect(rows.map((g) => g.fullName)).toEqual(['De A']);
+  });
+
+  test('assignGuestTable y confirmGuestRsvp actualizan el registro local', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const guest = await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana' });
+    const before = guest.lastWriteAt;
+
+    const assigned = await repo.assignGuestTable(db, guest.id, 'M1');
+    expect(assigned.tableId).toBe('M1');
+    expect(assigned.lastWriteAt).toBeGreaterThanOrEqual(before);
+
+    const confirmed = await repo.confirmGuestRsvp(db, guest.id);
+    expect(confirmed.rsvp).toBe('confirmed');
+  });
+
+  test('advanceProvider recorre el flujo y se detiene en done', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    let provider = await seedProvider(db, ev.id);
+
+    for (let i = 1; i < PROVIDER_FLOW.length; i++) {
+      provider = await repo.advanceProvider(db, provider.id);
+      expect(provider.status).toBe(PROVIDER_FLOW[i]);
+    }
+    const terminal = await repo.advanceProvider(db, provider.id);
+    expect(terminal.status).toBe('done');
+  });
+
+  test('softDeleteRecord destruye un registro nunca sincronizado', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const guest = await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana' });
+    expect(guest._raw._status).toBe('created');
+
+    await repo.softDeleteRecord(db, 'guests', guest.id);
+
+    const remaining = await db.get<GuestModel>('guests').query().fetch();
+    expect(remaining).toHaveLength(0);
+  });
+});

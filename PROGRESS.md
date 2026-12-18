@@ -891,3 +891,79 @@ No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
   ids locales deben generarse como UUID para el upsert remoto.
 - `audit_logs` no se sincroniza al cliente (es server-side); si se quiere
   mostrar en la app, definir política de retención y endpoint de lectura.
+
+---
+
+## HITO 11 — Capa de datos LIVE (UI ↔ WatermelonDB): COMPLETADO
+
+Ejecución 2026-12-18. El entorno inició correctamente (no fue
+`SKIPPED — Preparing environment`). Se recuperó `openhands/eventops-sync-hardening`
+@ `02e0409` (HITOS 1–10) y se continuó sobre esa rama.
+
+### Defecto real corregido: la UI no tenía capa de datos real
+
+En modo live, `app/(organizer)/dashboard.tsx` solo mostraba
+"Conecta Supabase…": no leía ni escribía nada. Toda la UI operaba contra
+`MockProvider` (estado en memoria). El motor de sync existía pero no tenía
+consumidor. Además, los ids locales no se generaban como UUID, así que un
+`upsert` contra una columna `uuid` de Postgres habría fallado.
+
+### Implementación
+
+- `src/lib/uuid.ts` (nuevo): `newUuid()` RFC 4122 v4 (`crypto.randomUUID` →
+  `getRandomValues` → fallback). Los ids locales ahora son UUID válidos.
+- `src/logistics/dispatch.ts` (nuevo): `PROVIDER_FLOW` + `nextProviderStatus`,
+  extraídos para compartirlos entre mock y live (una sola definición del flujo).
+- `src/db/repository.ts` (nuevo): capa local-first con `Database` inyectado.
+  - Observers: `observeEvents/Guests/Providers/Timeline/Budget`.
+  - Escrituras: `createEvent`, `createGuest`, `assignGuestTable`,
+    `confirmGuestRsvp`, `advanceProvider`, `setBudgetItemAmount`,
+    `softDeleteRecord`.
+  - Toda escritura fija `last_write_at = Date.now()` y `is_deleted = false`;
+    los ids son UUID. El borrado usa tombstone (`markAsDeleted`) para que el
+    sync lo propague como soft delete; un registro nunca sincronizado
+    (`_raw._status === 'created'`) se destruye, porque WatermelonDB no permite
+    `markAsDeleted` en ese estado.
+- `src/live/LiveProvider.tsx` (nuevo): proveedor live con la misma forma que
+  `MockProvider`, suscripto a los observers. Expone `loading`/`error` (no
+  oculta fallos) y `createEvent` (owner = `auth.uid()`).
+- `app/(organizer)/dashboard.tsx`: se extrajo `DashboardBody` compartido; el
+  modo live usa `LiveProvider` (lee/escribe WatermelonDB), con estados de
+  carga/error y alta de evento cuando no hay ninguno. El modo mock conserva su
+  comportamiento (Gantt demo +30min).
+- `src/mocks/MockProvider.tsx`: usa `nextProviderStatus` (sin FLOW duplicado).
+
+### Pruebas añadidas
+
+- `__tests__/dispatch.test.ts` (puro, `test:logic`): avance del flujo, estado
+  terminal y estado desconocido.
+- `__tests__/repository.wm.test.ts` (WatermelonDB real + LokiJS, `test:sync:wm`):
+  - `createEvent`/`createGuest` generan UUID v4 y campos LWW;
+  - `observeGuests` emite y filtra por `event_id`;
+  - `assignGuestTable`/`confirmGuestRsvp` actualizan el registro;
+  - `advanceProvider` recorre el flujo hasta `done`;
+  - `softDeleteRecord` destruye un registro nunca sincronizado.
+
+### Evidencia (2026-12-18)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **82/82** (11 suites; antes 79, +3) |
+| `npm run test:sync:wm` | **9/9** (antes 3; +6) |
+| `npm run test:rls` (PGlite) | **49/49** (sin regresión) |
+| `npm run test:sync:pg` | **35/35** (sin regresión) |
+| `npm run test:rls:pg` | no ejecutado: el contenedor no trae PostgreSQL; no hubo cambios de esquema/migraciones en este hito |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build: `LiveProvider` depende de un dev build
+  con SQLite (Expo Go no incluye WatermelonDB). En web usa LokiJS/IndexedDB.
+- `createProvider`/`createTimelineNode` en el repositorio: la UI live aún no
+  crea proveedores ni nodos (solo los lee y avanza estado). Próximo hito natural.
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- Cierre exacto de la carrera de commit (cursor lógico `xmin`/snapshot), opcional.
+- `audit_logs` no se sincroniza al cliente (es server-side).
