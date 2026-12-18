@@ -89,10 +89,14 @@ const aliveRemote = (id: string): RawRow => ({
   updated_at: 9000,
 });
 
-async function runSync(db: Database, withTombstones: boolean) {
+async function runSync(
+  db: Database,
+  withTombstones: boolean,
+  rowsByTable: Partial<Record<string, RawRow[]>> = { events: [aliveRemote('e1')] },
+) {
   let pushed: Record<string, { created?: RawRow[]; updated?: RawRow[]; deleted?: string[] }> | null =
     null;
-  const pull = await pullAll(db, { events: [aliveRemote('e1')] }, withTombstones);
+  const pull = await pullAll(db, rowsByTable, withTombstones);
   await synchronize({
     database: db,
     pullChanges: async () => pull as never,
@@ -199,5 +203,42 @@ describe('altas de la UI live llegan al push del motor', () => {
     });
     expect(typeof localToRemote('budget_items', budget[0]).created_at).toBe('string');
     expect(typeof localToRemote('budget_items', budget[0]).updated_at).toBe('string');
+  });
+
+  test('el borrado lógico de un invitado ya sincronizado viaja como deleted', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) }, 'u1');
+    const guest = await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana' }, 'u1');
+
+    // Primer sync: la fila creada se empuja y Watermelon la marca 'synced'.
+    const first = await runSync(db, true);
+    expect(first.guests.created ?? []).toHaveLength(1);
+    expect(first.guests.created?.[0].id).toBe(guest.id);
+
+    // Borrado lógico desde la UI live (ya no es 'created': tombstone).
+    await repo.softDeleteRecord(db, 'guests', guest.id);
+    expect(await db.get('guests').query().fetch()).toHaveLength(0);
+    expect(await db.adapter.getDeletedRecords('guests')).toContain(guest.id);
+
+    // El remoto todavía la trae viva y más nueva: el tombstone local debe ganar.
+    const remoteAlive: RawRow = {
+      id: guest.id,
+      event_id: ev.id,
+      full_name: 'Ana (editada en otro dispositivo)',
+      rsvp_status: 'confirmed',
+      is_deleted: false,
+      last_write_at: 9_000_000,
+      updated_at: 9_000_000,
+    };
+    const second = await runSync(db, true, {
+      events: [aliveRemote('e1')],
+      guests: [remoteAlive],
+    });
+
+    // No resucita en local y se propaga como soft delete, nunca como upsert.
+    expect(await db.get('guests').query().fetch()).toHaveLength(0);
+    expect(second.guests.deleted).toContain(guest.id);
+    expect((second.guests.created ?? []).map((r) => r.id)).not.toContain(guest.id);
+    expect((second.guests.updated ?? []).map((r) => r.id)).not.toContain(guest.id);
   });
 });

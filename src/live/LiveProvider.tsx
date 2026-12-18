@@ -2,7 +2,13 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useS
 import type { EventModel } from '../db/models';
 import { database } from '../db/database';
 import * as repo from '../db/repository';
-import type { NewBudgetItemInput, NewGuestInput, NewProviderInput, NewTimelineNodeInput } from '../db/repository';
+import type {
+  DeletableTable,
+  NewBudgetItemInput,
+  NewGuestInput,
+  NewProviderInput,
+  NewTimelineNodeInput,
+} from '../db/repository';
 import type { TNode } from '../logistics/gantt';
 import { useEventStore } from '../store/useEventStore';
 import { supabase } from '../lib/supabase';
@@ -44,15 +50,16 @@ interface LiveDB {
   budget: LiveBudgetRow[];
   loading: boolean;
   error: string | null;
-  assignTable: (guestId: string, tableId: string) => void;
-  confirmRsvp: (guestId: string) => void;
-  advanceProvider: (providerId: string) => void;
+  assignTable: (guestId: string, tableId: string) => Promise<void>;
+  confirmRsvp: (guestId: string) => Promise<void>;
+  advanceProvider: (providerId: string) => Promise<void>;
   createEvent: (name: string, eventDate: Date) => Promise<void>;
   createGuest: (input: Omit<NewGuestInput, 'eventId'>) => Promise<void>;
   createProvider: (input: Omit<NewProviderInput, 'eventId'>) => Promise<void>;
   createTimelineNode: (input: Omit<NewTimelineNodeInput, 'eventId'>) => Promise<void>;
   createBudgetItem: (input: Omit<NewBudgetItemInput, 'eventId'>) => Promise<void>;
   setBudgetItemAmount: (itemId: string, amount: number) => Promise<void>;
+  deleteRecord: (table: DeletableTable, id: string) => Promise<void>;
 }
 
 const Ctx = createContext<LiveDB | null>(null);
@@ -145,17 +152,17 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     return () => subs.forEach((s) => s.unsubscribe());
   }, [eventId, fail]);
 
-  const assignTable = useCallback((guestId: string, tableId: string) => {
-    repo.assignGuestTable(database, guestId, tableId).catch(fail);
-  }, [fail]);
+  const assignTable = useCallback(async (guestId: string, tableId: string) => {
+    await repo.assignGuestTable(database, guestId, tableId, await currentWriter());
+  }, []);
 
-  const confirmRsvp = useCallback((guestId: string) => {
-    repo.confirmGuestRsvp(database, guestId).catch(fail);
-  }, [fail]);
+  const confirmRsvp = useCallback(async (guestId: string) => {
+    await repo.confirmGuestRsvp(database, guestId, await currentWriter());
+  }, []);
 
-  const advanceProvider = useCallback((providerId: string) => {
-    repo.advanceProvider(database, providerId).catch(fail);
-  }, [fail]);
+  const advanceProvider = useCallback(async (providerId: string) => {
+    await repo.advanceProvider(database, providerId, await currentWriter());
+  }, []);
 
   const createEvent = useCallback(async (name: string, eventDate: Date) => {
     const { data } = await supabase.auth.getSession();
@@ -200,6 +207,13 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     await repo.setBudgetItemAmount(database, itemId, amount, await currentWriter());
   }, []);
 
+  // HITO 14: borrado lógico desde la UI live. El repositorio decide tombstone vs
+  // destrucción (registro nunca sincronizado) y el syncEngine propaga el soft
+  // delete; nunca se emite un DELETE remoto.
+  const deleteRecord = useCallback(async (table: DeletableTable, id: string) => {
+    await repo.softDeleteRecord(database, table, id);
+  }, []);
+
   const value = useMemo<LiveDB>(
     () => ({
       eventId,
@@ -219,8 +233,9 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       createTimelineNode,
       createBudgetItem,
       setBudgetItemAmount,
+      deleteRecord,
     }),
-    [eventId, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, createGuest, createProvider, createTimelineNode, createBudgetItem, setBudgetItemAmount],
+    [eventId, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, createGuest, createProvider, createTimelineNode, createBudgetItem, setBudgetItemAmount, deleteRecord],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

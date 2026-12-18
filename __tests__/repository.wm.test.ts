@@ -277,4 +277,64 @@ describe('repositorio live (WatermelonDB)', () => {
     );
     expect(rows[0].amount).toBe(250);
   });
+
+  test('assignGuestTable recorta la mesa, registra writer y rechaza mesa vacía', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const guest = await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana' }, 'u1');
+
+    const assigned = await repo.assignGuestTable(db, guest.id, '  Mesa 3  ', 'u2');
+    expect(assigned.tableId).toBe('Mesa 3');
+    expect(assigned.lastWriter).toBe('u2');
+    expect(assigned.lastWriteAt).toBeGreaterThanOrEqual(guest.lastWriteAt);
+
+    await expect(repo.assignGuestTable(db, guest.id, '   ')).rejects.toThrow(/mesa/i);
+
+    const rows = await firstEmission<GuestModel>(
+      repo.observeGuests(db, ev.id),
+      (r) => r.length === 1 && r[0].tableId === 'Mesa 3',
+    );
+    expect(rows[0].lastWriter).toBe('u2');
+  });
+
+  test('confirmGuestRsvp registra writer y es idempotente', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const guest = await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana' }, 'u1');
+    expect(guest.rsvp).toBe('pending');
+
+    const confirmed = await repo.confirmGuestRsvp(db, guest.id, 'u2');
+    expect(confirmed.rsvp).toBe('confirmed');
+    expect(confirmed.lastWriter).toBe('u2');
+    const stamp = confirmed.lastWriteAt;
+
+    // Segundo toque: no reescribe ni pierde el writer original.
+    const again = await repo.confirmGuestRsvp(db, guest.id, 'u3');
+    expect(again.rsvp).toBe('confirmed');
+    expect(again.lastWriter).toBe('u2');
+    expect(again.lastWriteAt).toBe(stamp);
+  });
+
+  test('advanceProvider registra writer en cada avance', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const provider = await repo.createProvider(db, { eventId: ev.id, name: 'Foto', category: 'Foto' }, 'u1');
+    expect(provider.status).toBe(PROVIDER_FLOW[0]);
+
+    const advanced = await repo.advanceProvider(db, provider.id, 'u2');
+    expect(advanced.status).toBe(PROVIDER_FLOW[1]);
+    expect(advanced.lastWriter).toBe('u2');
+  });
+
+  test('softDeleteRecord destruye un registro nunca sincronizado y es idempotente', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const guest = await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana' }, 'u1');
+
+    // _status === 'created': WatermelonDB no permite tombstone; se destruye.
+    await repo.softDeleteRecord(db, 'guests', guest.id);
+    expect(await db.get('guests').query().fetch()).toHaveLength(0);
+    // Repetir el borrado (doble toque) no falla.
+    await expect(repo.softDeleteRecord(db, 'guests', guest.id)).resolves.toBeUndefined();
+  });
 });

@@ -286,6 +286,149 @@ function LiveCreateForms() {
   );
 }
 
+// HITO 14: gestión de lo ya cargado — asignar mesa, confirmar RSVP y borrar.
+// El borrado es local (tombstone) y el syncEngine lo propaga como soft delete;
+// la UI nunca emite un DELETE remoto.
+function LiveManagePanel() {
+  const { guests, providers, gantt, budget, assignTable, confirmRsvp, deleteRecord } = useLiveDB();
+  const [tables, setTables] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+  const [panelError, setPanelError] = useState<string | null>(null);
+
+  const run = async (key: string, action: () => Promise<void>) => {
+    setPanelError(null);
+    setBusy(key);
+    try {
+      await action();
+    } catch (e) {
+      setPanelError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const setTableInput = (guestId: string, value: string) =>
+    setTables((prev) => ({ ...prev, [guestId]: value }));
+
+  return (
+    <View style={{ marginTop: 16 }}>
+      <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>GESTIÓN DE INVITADOS</Text>
+      {guests.length === 0 ? (
+        <Text style={{ fontFamily: 'monospace' }}>Sin invitados todavía</Text>
+      ) : (
+        guests.map((g) => {
+          const tableValue = tables[g.id] ?? g.tableId ?? '';
+          const confirmed = g.rsvp_status === 'confirmed';
+          return (
+            <View key={g.id} style={{ marginVertical: 6 }}>
+              <Text style={{ fontFamily: 'monospace' }}>
+                {g.full_name} · {g.rsvp_status}
+                {g.tableId ? ` · mesa ${g.tableId}` : ''}
+              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                <TextInput
+                  placeholder="Mesa"
+                  value={tableValue}
+                  onChangeText={(v) => setTableInput(g.id, v)}
+                  style={{ ...inputStyle, flex: 1, marginVertical: 0 }}
+                />
+                <Button
+                  title="Asignar"
+                  disabled={busy !== null || tableValue.trim() === ''}
+                  onPress={() =>
+                    run(`table:${g.id}`, () => assignTable(g.id, tableValue.trim()))
+                  }
+                />
+                <Button
+                  title={confirmed ? 'Confirmado' : 'Confirmar'}
+                  disabled={busy !== null || confirmed}
+                  onPress={() => run(`rsvp:${g.id}`, () => confirmRsvp(g.id))}
+                />
+                <Button
+                  title="Borrar"
+                  disabled={busy !== null}
+                  onPress={() => run(`del:${g.id}`, () => deleteRecord('guests', g.id))}
+                />
+              </View>
+            </View>
+          );
+        })
+      )}
+
+      <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>
+        BAJA DE PROVEEDORES
+      </Text>
+      {providers.length === 0 ? (
+        <Text style={{ fontFamily: 'monospace' }}>Sin proveedores todavía</Text>
+      ) : (
+        providers.map((p) => (
+          <View
+            key={p.id}
+            style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
+          >
+            <Text style={{ fontFamily: 'monospace', flex: 1 }}>
+              {p.name} · {p.category}
+            </Text>
+            <Button
+              title="Borrar"
+              disabled={busy !== null}
+              onPress={() => run(`del:${p.id}`, () => deleteRecord('providers', p.id))}
+            />
+          </View>
+        ))
+      )}
+
+      <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>
+        BAJA DE NODOS (cronograma)
+      </Text>
+      {gantt.length === 0 ? (
+        <Text style={{ fontFamily: 'monospace' }}>Sin nodos todavía</Text>
+      ) : (
+        gantt.map((n) => (
+          <View
+            key={n.id}
+            style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
+          >
+            <Text style={{ fontFamily: 'monospace', flex: 1 }}>{n.title}</Text>
+            <Button
+              title="Borrar"
+              disabled={busy !== null}
+              onPress={() => run(`del:${n.id}`, () => deleteRecord('timeline_nodes', n.id))}
+            />
+          </View>
+        ))
+      )}
+
+      <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>
+        BAJA DE ÍTEMS DE PRESUPUESTO
+      </Text>
+      {budget.length === 0 ? (
+        <Text style={{ fontFamily: 'monospace' }}>Sin ítems todavía</Text>
+      ) : (
+        budget.map((b) => (
+          <View
+            key={b.id}
+            style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
+          >
+            <Text style={{ fontFamily: 'monospace', flex: 1 }}>
+              {b.concept} · ${b.amount}
+            </Text>
+            <Button
+              title="Borrar"
+              disabled={busy !== null}
+              onPress={() => run(`del:${b.id}`, () => deleteRecord('budget_items', b.id))}
+            />
+          </View>
+        ))
+      )}
+
+      {panelError ? (
+        <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>{panelError}</Text>
+      ) : null}
+    </View>
+  );
+}
+
 function DashboardMock() {
   const { guests, providers, gantt, budget, advanceProvider } = useMockDB();
   return <DashboardBody data={{ guests, providers, gantt, budget, advanceProvider }} demo delayedId="makeup" />;
@@ -344,7 +487,12 @@ function DashboardLive() {
     <DashboardBody
       data={{ guests, providers, gantt, budget, advanceProvider }}
       demo={false}
-      actions={<LiveCreateForms />}
+      actions={
+        <>
+          <LiveCreateForms />
+          <LiveManagePanel />
+        </>
+      }
     />
   );
 }

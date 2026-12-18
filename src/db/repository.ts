@@ -116,22 +116,32 @@ export async function assignGuestTable(
   db: Database,
   guestId: string,
   tableId: string,
+  writer?: string,
 ): Promise<GuestModel> {
+  const table = tableId.trim();
+  if (!table) throw new Error('La mesa necesita un identificador');
   const guest = await db.get<GuestModel>('guests').find(guestId);
   return db.write(async () =>
     guest.update((g) => {
-      g.tableId = tableId;
+      g.tableId = table;
       g.lastWriteAt = now();
+      if (writer !== undefined) g.lastWriter = writer;
     }),
   );
 }
 
-export async function confirmGuestRsvp(db: Database, guestId: string): Promise<GuestModel> {
+export async function confirmGuestRsvp(
+  db: Database,
+  guestId: string,
+  writer?: string,
+): Promise<GuestModel> {
   const guest = await db.get<GuestModel>('guests').find(guestId);
+  if (guest.rsvp === 'confirmed') return guest;
   return db.write(async () =>
     guest.update((g) => {
       g.rsvp = 'confirmed';
       g.lastWriteAt = now();
+      if (writer !== undefined) g.lastWriter = writer;
     }),
   );
 }
@@ -230,7 +240,11 @@ export async function createTimelineNode(
   );
 }
 
-export async function advanceProvider(db: Database, providerId: string): Promise<ProviderModel> {
+export async function advanceProvider(
+  db: Database,
+  providerId: string,
+  writer?: string,
+): Promise<ProviderModel> {
   const provider = await db.get<ProviderModel>('providers').find(providerId);
   const next = nextProviderStatus(provider.status);
   if (next === provider.status) return provider;
@@ -238,6 +252,7 @@ export async function advanceProvider(db: Database, providerId: string): Promise
     provider.update((p) => {
       p.status = next;
       p.lastWriteAt = now();
+      if (writer !== undefined) p.lastWriter = writer;
     }),
   );
 }
@@ -298,13 +313,27 @@ export async function setBudgetItemAmount(
   );
 }
 
+/** Tablas que la UI puede borrar con tombstone (no incluye `audit_logs`: es server-side). */
+export type DeletableTable = 'events' | 'guests' | 'providers' | 'budget_items' | 'timeline_nodes';
+
 /**
  * Borrado lógico local. Un registro ya sincronizado se marca como tombstone para
  * que el push lo propague (soft delete). Uno nunca sincronizado se destruye:
  * WatermelonDB no permite `markAsDeleted` sobre `_status === 'created'`.
+ * Idempotente: si el registro ya no existe (o ya es tombstone), no falla.
  */
-export async function softDeleteRecord(db: Database, table: string, id: string): Promise<void> {
-  const record = await db.get<Model>(table).find(id);
+export async function softDeleteRecord(
+  db: Database,
+  table: DeletableTable,
+  id: string,
+): Promise<void> {
+  let record: Model;
+  try {
+    record = await db.get<Model>(table).find(id);
+  } catch {
+    return; // ya no existe: el estado final buscado ya se cumple
+  }
+  if (record._raw._status === 'deleted') return;
   if (record._raw._status === 'created') {
     await db.write(async () => record.destroyPermanently());
     return;

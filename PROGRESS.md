@@ -1109,3 +1109,70 @@ verificación de UI es por `tsc` + la capa de datos real (LokiJS/WatermelonDB).
 - Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
   `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
 - `audit_logs` no se sincroniza al cliente (es server-side).
+
+## HITO 14 — Borrado lógico, mesas y confirmación de RSVP desde la UI live: COMPLETADO
+
+Ejecución 2026-12-18. El entorno inició correctamente (no fue
+`SKIPPED — Preparing environment`). Se recuperó `openhands/eventops-sync-hardening`
+@ `a821249` (HITOS 1–13) y se continuó sobre esa rama; no se creó otra.
+
+### Defecto real corregido: la UI live no podía borrar, asignar mesas ni confirmar
+
+El repositorio ya tenía `softDeleteRecord`, `assignGuestTable` y
+`confirmGuestRsvp`, y `LiveProvider` exponía `assignTable`/`confirmRsvp`, pero la
+pantalla no los usaba: un evento creado desde la app solo podía crecer, nunca
+corregirse. Además, tras el HITO 13 solo `setBudgetItemAmount` registraba
+`last_writer`; `assignGuestTable`, `confirmGuestRsvp` y `advanceProvider` no, así
+que el desempate LWW dependía del reloj solo en esas tres mutaciones.
+
+### Implementación
+
+- `src/db/repository.ts`:
+  - `assignGuestTable(..., writer?)`: recorta y rechaza mesa vacía; registra
+    `last_writer`.
+  - `confirmGuestRsvp(..., writer?)`: idempotente (si ya está `confirmed` no
+    reescribe ni pisa el writer original) y registra `last_writer`.
+  - `advanceProvider(..., writer?)`: registra `last_writer` en cada avance.
+  - `softDeleteRecord(db, table, id)`: `table` ahora es el tipo
+    `DeletableTable` (las 5 tablas sincronizables; `audit_logs` queda fuera por
+    ser server-side), así un typo no apunta a una colección inexistente.
+    Idempotente: si el registro ya no existe o ya es tombstone, no falla.
+- `src/live/LiveProvider.tsx`: `assignTable`/`confirmRsvp`/`advanceProvider`
+  pasan `auth.uid()` como writer y ahora devuelven `Promise<void>` (la UI puede
+  reportar el error). Nuevo `deleteRecord(table, id)`.
+- `app/(organizer)/dashboard.tsx`: `LiveManagePanel` — por invitado: mesa
+  (asignar), confirmar RSVP y borrar; listas de baja para proveedores, nodos de
+  cronograma e ítems de presupuesto. El modo mock queda intacto (el panel vive
+  solo en la rama live).
+
+### Pruebas añadidas
+
+- `__tests__/repository.wm.test.ts` (+4, WatermelonDB real + LokiJS):
+  `assignGuestTable` recorta/valida mesa y registra writer; `confirmGuestRsvp`
+  registra writer y es idempotente; `advanceProvider` registra writer;
+  `softDeleteRecord` destruye un registro nunca sincronizado y repetir el
+  borrado no falla.
+- `__tests__/syncEngine.wm.test.ts` (+1, `synchronize` real): un invitado ya
+  sincronizado, borrado desde la UI, **no resucita** aunque el remoto lo traiga
+  vivo y más nuevo, y viaja al push como `deleted` (nunca como created/updated).
+
+### Evidencia (2026-12-18)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **82/82** (sin regresión) |
+| `npm run test:sync:wm` | **23/23** (antes 18; +5) |
+| `npm run test:rls` (PGlite) | **49/49** (sin regresión) |
+| `npm run test:sync:pg` | **35/35** (sin regresión) |
+| `npm run test:rls:pg` | no ejecutado: el contenedor no trae PostgreSQL; este hito no cambia esquema ni migraciones |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- La UI live aún no edita nodos ni reordena el cronograma (solo alta/baja).
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- `audit_logs` no se sincroniza al cliente (es server-side).
