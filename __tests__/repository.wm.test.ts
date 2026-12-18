@@ -202,6 +202,114 @@ describe('repositorio live (WatermelonDB)', () => {
     ).rejects.toThrow(/título/);
   });
 
+  test('updateTimelineNode edita título y fin sin tocar el inicio, y registra writer', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const node = await repo.createTimelineNode(
+      db,
+      { eventId: ev.id, title: 'Montaje', startsAt: 5000, endsAt: 6000 },
+      'u1',
+    );
+
+    const updated = await repo.updateTimelineNode(
+      db,
+      node.id,
+      { title: '  Montaje general  ', endsAt: 9000 },
+      'u2',
+    );
+
+    expect(updated.title).toBe('Montaje general');
+    expect(updated.startsAt).toBe(5000); // no enviado: se conserva
+    expect(updated.endsAt).toBe(9000);
+    expect(updated.lastWriter).toBe('u2');
+    expect(updated.lastWriteAt).toBeGreaterThanOrEqual(node.lastWriteAt);
+  });
+
+  test('updateTimelineNode rechaza título vacío y rango invertido sin escribir', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const node = await repo.createTimelineNode(
+      db,
+      { eventId: ev.id, title: 'Montaje', startsAt: 5000, endsAt: 6000 },
+      'u1',
+    );
+
+    await expect(repo.updateTimelineNode(db, node.id, { title: '   ' })).rejects.toThrow(/título/);
+    // mover el inicio más allá del fin existente debe fallar
+    await expect(repo.updateTimelineNode(db, node.id, { startsAt: 8000 })).rejects.toThrow(/fin/);
+
+    const fresh = await db.get<TimelineNodeModel>('timeline_nodes').find(node.id);
+    expect(fresh.title).toBe('Montaje');
+    expect(fresh.startsAt).toBe(5000);
+    expect(fresh.endsAt).toBe(6000);
+  });
+
+  test('moveTimelineNode sube y baja la posición y es no-op en los extremos', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const a = await repo.createTimelineNode(db, { eventId: ev.id, title: 'A', startsAt: 1, endsAt: 2 }, 'u1');
+    const b = await repo.createTimelineNode(db, { eventId: ev.id, title: 'B', startsAt: 1, endsAt: 2 }, 'u1');
+    const c = await repo.createTimelineNode(db, { eventId: ev.id, title: 'C', startsAt: 1, endsAt: 2 }, 'u1');
+
+    const titles = async () =>
+      (
+        await firstEmission<TimelineNodeModel>(repo.observeTimeline(db, ev.id), (r) => r.length === 3)
+      ).map((n) => n.title);
+
+    expect(await titles()).toEqual(['A', 'B', 'C']);
+
+    await repo.moveTimelineNode(db, c.id, 'up', 'u2');
+    expect(await titles()).toEqual(['A', 'C', 'B']);
+    const movedC = await db.get<TimelineNodeModel>('timeline_nodes').find(c.id);
+    expect(movedC.lastWriter).toBe('u2');
+
+    // Ahora B quedó último: subirlo devuelve el orden original.
+    await repo.moveTimelineNode(db, b.id, 'up', 'u2');
+    expect(await titles()).toEqual(['A', 'B', 'C']);
+
+    // Extremos: no reescriben (el sort_order del primero sigue en 0 y sin writer nuevo)
+    const beforeFirst = await db.get<TimelineNodeModel>('timeline_nodes').find(a.id);
+    await repo.moveTimelineNode(db, a.id, 'up', 'u3');
+    await repo.moveTimelineNode(db, c.id, 'down', 'u3');
+    expect(await titles()).toEqual(['A', 'B', 'C']);
+    const afterFirst = await db.get<TimelineNodeModel>('timeline_nodes').find(a.id);
+    expect(afterFirst.sortOrder).toBe(0);
+    expect(afterFirst.lastWriteAt).toBe(beforeFirst.lastWriteAt);
+  });
+
+  test('moveTimelineNode normaliza sort_order duplicado en vez de perder el orden', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const a = await repo.createTimelineNode(
+      db,
+      { eventId: ev.id, title: 'A', startsAt: 1, endsAt: 2, sortOrder: 0 },
+      'u1',
+    );
+    const b = await repo.createTimelineNode(
+      db,
+      { eventId: ev.id, title: 'B', startsAt: 1, endsAt: 2, sortOrder: 0 },
+      'u1',
+    );
+
+    const before = await firstEmission<TimelineNodeModel>(
+      repo.observeTimeline(db, ev.id),
+      (r) => r.length === 2,
+    );
+    // Con sort_order empatado el orden previo lo decide el desempate estable:
+    // se mueve el segundo visible, no un id concreto, para no depender del azar.
+    const second = before[1];
+
+    await repo.moveTimelineNode(db, second.id, 'up', 'u2');
+
+    const rows = await firstEmission<TimelineNodeModel>(
+      repo.observeTimeline(db, ev.id),
+      (r) => r.length === 2,
+    );
+    expect(rows.map((n) => n.id)).toEqual([second.id, before[0].id]);
+    expect(rows.map((n) => n.sortOrder)).toEqual([0, 1]);
+    expect(a.id).not.toBe(b.id);
+  });
+
   test('createGuest recorta el nombre y rechaza uno vacío', async () => {
     const db = makeDb();
     const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });

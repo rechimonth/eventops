@@ -1,5 +1,6 @@
 import { Database, Model, Q } from '@nozbe/watermelondb';
 import type { Observable } from 'rxjs';
+import { map } from 'rxjs/operators';
 import { newUuid } from '../lib/uuid';
 import { nextProviderStatus, PROVIDER_FLOW, type ProviderStatus } from '../logistics/dispatch';
 import {
@@ -42,10 +43,14 @@ export function observeProviders(db: Database, eventId: string): Observable<Prov
 }
 
 export function observeTimeline(db: Database, eventId: string): Observable<TimelineNodeModel[]> {
+  // `Q.sortBy('sort_order')` no desempata: con sort_order repetido el orden
+  // depende del adaptador. Se ordena en JS con el mismo criterio que usa
+  // `moveTimelineNode`, así la UI y el reordenamiento ven la misma secuencia.
   return db
     .get<TimelineNodeModel>('timeline_nodes')
-    .query(Q.where('event_id', eventId), Q.where('is_deleted', false), Q.sortBy('sort_order'))
-    .observe();
+    .query(Q.where('event_id', eventId), Q.where('is_deleted', false))
+    .observe()
+    .pipe(map(orderTimeline));
 }
 
 export function observeBudget(db: Database, eventId: string): Observable<BudgetItemModel[]> {
@@ -237,6 +242,107 @@ export async function createTimelineNode(
       n.lastWriteAt = now();
       if (writer !== undefined) n.lastWriter = writer;
     }),
+  );
+}
+
+export interface UpdateTimelineNodeInput {
+  title?: string;
+  startsAt?: number;
+  endsAt?: number;
+  /** `null` desvincula el proveedor; `undefined` deja el valor actual. */
+  providerId?: string | null;
+}
+
+/**
+ * Edita un nodo del cronograma. Solo se validan los campos enviados, contra los
+ * valores ya guardados, para que un cambio parcial (p. ej. solo el título) no
+ * rompa un rango horario que sigue siendo válido.
+ */
+export async function updateTimelineNode(
+  db: Database,
+  nodeId: string,
+  input: UpdateTimelineNodeInput,
+  writer?: string,
+): Promise<TimelineNodeModel> {
+  const node = await db.get<TimelineNodeModel>('timeline_nodes').find(nodeId);
+
+  const title = input.title === undefined ? node.title : input.title.trim();
+  if (!title) throw new Error('El nodo necesita un título');
+
+  const startsAt = input.startsAt ?? node.startsAt;
+  const endsAt = input.endsAt ?? node.endsAt;
+  if (!Number.isFinite(startsAt) || !Number.isFinite(endsAt)) {
+    throw new Error('El nodo necesita fechas válidas');
+  }
+  if (endsAt < startsAt) {
+    throw new Error('La hora de fin no puede ser anterior a la de inicio');
+  }
+
+  return db.write(async () =>
+    node.update((n) => {
+      n.title = title;
+      n.startsAt = startsAt;
+      n.endsAt = endsAt;
+      if (input.providerId !== undefined) n.providerId = input.providerId ?? undefined;
+      n.lastWriteAt = now();
+      if (writer !== undefined) n.lastWriter = writer;
+    }),
+  );
+}
+
+/**
+ * Mueve un nodo una posición arriba/abajo dentro de su evento. Reordena el array
+ * completo y reescribe `sort_order = índice` solo en los nodos que cambiaron de
+ * posición (en el caso normal, dos), para no generar churn de sync innecesario.
+ * En los extremos es no-op: devuelve el nodo sin escribir.
+ */
+export async function moveTimelineNode(
+  db: Database,
+  nodeId: string,
+  direction: 'up' | 'down',
+  writer?: string,
+): Promise<TimelineNodeModel> {
+  const node = await db.get<TimelineNodeModel>('timeline_nodes').find(nodeId);
+  const siblings = await db
+    .get<TimelineNodeModel>('timeline_nodes')
+    .query(Q.where('event_id', node.eventId), Q.where('is_deleted', false))
+    .fetch();
+  const ordered = orderTimeline(siblings);
+
+  const from = ordered.findIndex((n) => n.id === nodeId);
+  const to = direction === 'up' ? from - 1 : from + 1;
+  if (from === -1 || to < 0 || to >= ordered.length) return node;
+
+  const reordered = [...ordered];
+  [reordered[from], reordered[to]] = [reordered[to], reordered[from]];
+
+  const moved = reordered
+    .map((n, index) => ({ node: n, index }))
+    .filter(({ node: n, index }) => n.sortOrder !== index);
+  if (moved.length === 0) return node;
+
+  const at = now();
+  await db.write(async () =>
+    Promise.all(
+      moved.map(({ node: n, index }) =>
+        n.update((row) => {
+          row.sortOrder = index;
+          row.lastWriteAt = at;
+          if (writer !== undefined) row.lastWriter = writer;
+        }),
+      ),
+    ),
+  );
+  return node;
+}
+
+/** Orden estable: `sort_order`, y ante empates `created_at` y luego `id`. */
+function orderTimeline(nodes: TimelineNodeModel[]): TimelineNodeModel[] {
+  return [...nodes].sort(
+    (a, b) =>
+      a.sortOrder - b.sortOrder ||
+      a.createdAt.getTime() - b.createdAt.getTime() ||
+      a.id.localeCompare(b.id),
   );
 }
 

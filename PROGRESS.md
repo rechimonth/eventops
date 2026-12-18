@@ -1176,3 +1176,79 @@ No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
 - Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
   `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
 - `audit_logs` no se sincroniza al cliente (es server-side).
+
+## HITO 15 — Edición y reordenamiento de nodos del cronograma desde la UI live: COMPLETADO
+
+Ejecución 2026-12-18. El entorno inició correctamente (no fue
+`SKIPPED — Preparing environment`). Se recuperó `openhands/eventops-sync-hardening`
+@ `98bf6e2` (HITOS 1–14) y se continuó sobre esa misma rama; no se creó otra ni se
+tocó `main`. `node_modules` faltaba en el clon: se instaló una sola vez con
+`npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps`.
+
+### Defecto real corregido: el cronograma no se podía corregir
+
+Hasta el HITO 14 la UI live solo permitía **crear** y **borrar** nodos: un nodo
+con título mal escrito, duración equivocada o fuera de orden quedaba inmóvil, y la
+única salida era borrarlo y volver a crearlo (perdiendo su identidad/sync).
+
+Además, `observeTimeline` ordenaba con `Q.sortBy('sort_order')`, que **no
+desempata**: con `sort_order` repetido el orden dependía del adaptador. La UI
+podía mostrar una secuencia distinta a la que usaba cualquier reordenamiento.
+
+### Implementación
+
+- `src/db/repository.ts`:
+  - `updateTimelineNode(db, nodeId, input, writer?)` (nuevo): edición **parcial**.
+    Solo valida los campos enviados contra los valores ya guardados (título no
+    vacío tras `trim`, fechas finitas, `endsAt >= startsAt`), de modo que cambiar
+    solo el título no rompe un rango válido. Registra `last_write_at` y
+    `last_writer`. `providerId: null` desvincula.
+  - `moveTimelineNode(db, nodeId, 'up' | 'down', writer?)` (nuevo): reordena el
+    array del evento y reescribe `sort_order = índice` **solo** en los nodos que
+    cambiaron de posición (en el caso normal, dos), para no generar churn de sync.
+    Es no-op en los extremos (no escribe ni pisa `last_write_at`). Normaliza
+    `sort_order` duplicado en lugar de perder el orden.
+  - `orderTimeline(...)` (nuevo, interno): orden estable `sort_order` →
+    `created_at` → `id`.
+  - `observeTimeline` ahora ordena en JS con **ese mismo** criterio (`pipe(map(...))`)
+    en vez de `Q.sortBy`, así la UI y el reordenamiento ven idéntica secuencia
+    aunque haya `sort_order` repetido.
+- `src/live/LiveProvider.tsx`: `updateTimelineNode` y `moveTimelineNode` en el
+  contexto `LiveDB`, con `auth.uid()` como writer (igual que el resto de mutaciones).
+- `app/(organizer)/dashboard.tsx`: `LiveTimelineNodeRow` — edición inline de
+  título y duración (min), guardar, subir/bajar y borrar por nodo. El inicio se
+  conserva al editar la duración; los botones de borde se deshabilitan en los
+  extremos. El modo mock queda intacto (el panel vive solo en la rama live).
+
+### Pruebas añadidas
+
+- `__tests__/repository.wm.test.ts` (+5, WatermelonDB real + LokiJS):
+  - `updateTimelineNode` edita título y fin sin tocar el inicio y registra writer.
+  - `updateTimelineNode` rechaza título vacío y rango invertido **sin escribir**.
+  - `moveTimelineNode` sube/baja la posición, registra writer y es no-op en los
+    extremos (no reescribe `last_write_at`).
+  - `moveTimelineNode` normaliza `sort_order` duplicado a `0..n-1`.
+- `__tests__/syncEngine.wm.test.ts` (+1, `synchronize` real): un nodo editado
+  tras el primer sync viaja al `pushChanges` como **updated** (con el nuevo
+  título/fin y `last_writer`), nunca como `created`.
+
+### Evidencia (2026-12-18)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **82/82** (sin regresión) |
+| `npm run test:sync:wm` | **28/28** (antes 23; +5) |
+| `npm run test:rls` (PGlite) | **49/49** (sin regresión) |
+| `npm run test:rls:pg` / `test:sync:pg` | no ejecutados: el contenedor no trae PostgreSQL y este hito no cambia esquema ni migraciones |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- La UI live aún no edita invitados/proveedores/ítems de presupuesto más allá de
+  mesa/RSVP/monto (no hay edición de nombre ni de categoría).
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- `audit_logs` no se sincroniza al cliente (es server-side).

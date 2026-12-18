@@ -241,4 +241,40 @@ describe('altas de la UI live llegan al push del motor', () => {
     expect((second.guests.created ?? []).map((r) => r.id)).not.toContain(guest.id);
     expect((second.guests.updated ?? []).map((r) => r.id)).not.toContain(guest.id);
   });
+
+  test('un nodo editado se empuja como updated, nunca como created', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) }, 'u1');
+    const node = await repo.createTimelineNode(
+      db,
+      { eventId: ev.id, title: 'Montaje', startsAt: 1000, endsAt: 2000 },
+      'u1',
+    );
+
+    // Primer sync: el nodo nace como created y queda 'synced' en local.
+    const first = await runSync(db, true);
+    expect((first.timeline_nodes?.created ?? []).map((r) => r.id)).toContain(node.id);
+
+    await repo.updateTimelineNode(
+      db,
+      node.id,
+      { title: 'Montaje general', endsAt: 3000 },
+      'u2',
+    );
+
+    const second = await runSync(db, true);
+    const updated = second.timeline_nodes?.updated ?? [];
+    expect(updated.map((r) => r.id)).toContain(node.id);
+    expect(updated[0]).toMatchObject({
+      id: node.id,
+      event_id: ev.id,
+      title: 'Montaje general',
+      starts_at: 1000,
+      ends_at: 3000,
+      last_writer: 'u2',
+      is_deleted: false,
+    });
+    // La edición no debe reenviarse como alta.
+    expect((second.timeline_nodes?.created ?? []).map((r) => r.id)).not.toContain(node.id);
+  });
 });

@@ -8,6 +8,7 @@ import type {
   NewGuestInput,
   NewProviderInput,
   NewTimelineNodeInput,
+  UpdateTimelineNodeInput,
 } from '../db/repository';
 import type { TNode } from '../logistics/gantt';
 import { useEventStore } from '../store/useEventStore';
@@ -57,6 +58,8 @@ interface LiveDB {
   createGuest: (input: Omit<NewGuestInput, 'eventId'>) => Promise<void>;
   createProvider: (input: Omit<NewProviderInput, 'eventId'>) => Promise<void>;
   createTimelineNode: (input: Omit<NewTimelineNodeInput, 'eventId'>) => Promise<void>;
+  updateTimelineNode: (nodeId: string, input: UpdateTimelineNodeInput) => Promise<void>;
+  moveTimelineNode: (nodeId: string, direction: 'up' | 'down') => Promise<void>;
   createBudgetItem: (input: Omit<NewBudgetItemInput, 'eventId'>) => Promise<void>;
   setBudgetItemAmount: (itemId: string, amount: number) => Promise<void>;
   deleteRecord: (table: DeletableTable, id: string) => Promise<void>;
@@ -195,6 +198,17 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     [eventId],
   );
 
+  const updateTimelineNode = useCallback(
+    async (nodeId: string, input: UpdateTimelineNodeInput) => {
+      await repo.updateTimelineNode(database, nodeId, input, await currentWriter());
+    },
+    [],
+  );
+
+  const moveTimelineNode = useCallback(async (nodeId: string, direction: 'up' | 'down') => {
+    await repo.moveTimelineNode(database, nodeId, direction, await currentWriter());
+  }, []);
+
   const createBudgetItem = useCallback(
     async (input: Omit<NewBudgetItemInput, 'eventId'>) => {
       if (!eventId) throw new Error('Creá un evento antes de agregar ítems de presupuesto');
@@ -231,11 +245,13 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       createGuest,
       createProvider,
       createTimelineNode,
+      updateTimelineNode,
+      moveTimelineNode,
       createBudgetItem,
       setBudgetItemAmount,
       deleteRecord,
     }),
-    [eventId, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, createGuest, createProvider, createTimelineNode, createBudgetItem, setBudgetItemAmount, deleteRecord],
+    [eventId, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, createGuest, createProvider, createTimelineNode, updateTimelineNode, moveTimelineNode, createBudgetItem, setBudgetItemAmount, deleteRecord],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

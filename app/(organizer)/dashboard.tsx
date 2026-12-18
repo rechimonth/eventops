@@ -286,11 +286,90 @@ function LiveCreateForms() {
   );
 }
 
+// HITO 15: edición y reordenamiento de nodos del cronograma. Antes la UI solo
+// podía crear y borrar: un nodo mal cargado quedaba inmóvil. Guarda título y
+// duración (minutos) conservando el inicio, y permite subir/bajar la posición.
+function LiveTimelineNodeRow({
+  node,
+  isFirst,
+  isLast,
+  onSave,
+  onMove,
+  onDelete,
+  busy,
+}: {
+  node: { id: string; title: string; startsAt: number; endsAt: number };
+  isFirst: boolean;
+  isLast: boolean;
+  onSave: (nodeId: string, input: { title: string; endsAt: number }) => Promise<void>;
+  onMove: (nodeId: string, direction: 'up' | 'down') => Promise<void>;
+  onDelete: (nodeId: string) => Promise<void>;
+  busy: boolean;
+}) {
+  const [title, setTitle] = useState(node.title);
+  const [durationMin, setDurationMin] = useState(
+    String(Math.max(1, Math.round((node.endsAt - node.startsAt) / 60000))),
+  );
+  const duration = Number(durationMin);
+  const canSave =
+    title.trim() !== '' && Number.isFinite(duration) && duration > 0;
+
+  return (
+    <View style={{ marginVertical: 6 }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <TextInput
+          placeholder="Título"
+          value={title}
+          onChangeText={setTitle}
+          style={{ ...inputStyle, flex: 2, marginVertical: 0 }}
+        />
+        <TextInput
+          placeholder="Duración (min)"
+          value={durationMin}
+          onChangeText={setDurationMin}
+          keyboardType="numeric"
+          style={{ ...inputStyle, flex: 1, marginVertical: 0 }}
+        />
+        <Button
+          title="Guardar"
+          disabled={busy || !canSave}
+          onPress={() =>
+            onSave(node.id, { title: title.trim(), endsAt: node.startsAt + duration * 60000 })
+          }
+        />
+      </View>
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <Button
+          title="↑"
+          disabled={busy || isFirst}
+          onPress={() => onMove(node.id, 'up')}
+        />
+        <Button
+          title="↓"
+          disabled={busy || isLast}
+          onPress={() => onMove(node.id, 'down')}
+        />
+        <Button title="Borrar" disabled={busy} onPress={() => onDelete(node.id)} />
+      </View>
+    </View>
+  );
+}
+
 // HITO 14: gestión de lo ya cargado — asignar mesa, confirmar RSVP y borrar.
 // El borrado es local (tombstone) y el syncEngine lo propaga como soft delete;
 // la UI nunca emite un DELETE remoto.
 function LiveManagePanel() {
-  const { guests, providers, gantt, budget, assignTable, confirmRsvp, deleteRecord } = useLiveDB();
+  const {
+    guests,
+    providers,
+    gantt,
+    budget,
+    assignTable,
+    confirmRsvp,
+    updateTimelineNode,
+    moveTimelineNode,
+    deleteRecord,
+  } = useLiveDB();
   const [tables, setTables] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
@@ -379,23 +458,22 @@ function LiveManagePanel() {
       )}
 
       <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>
-        BAJA DE NODOS (cronograma)
+        CRONOGRAMA (editar / reordenar / borrar)
       </Text>
       {gantt.length === 0 ? (
         <Text style={{ fontFamily: 'monospace' }}>Sin nodos todavía</Text>
       ) : (
-        gantt.map((n) => (
-          <View
+        gantt.map((n, index) => (
+          <LiveTimelineNodeRow
             key={n.id}
-            style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
-          >
-            <Text style={{ fontFamily: 'monospace', flex: 1 }}>{n.title}</Text>
-            <Button
-              title="Borrar"
-              disabled={busy !== null}
-              onPress={() => run(`del:${n.id}`, () => deleteRecord('timeline_nodes', n.id))}
-            />
-          </View>
+            node={{ id: n.id, title: n.title, startsAt: n.startsAt, endsAt: n.endsAt }}
+            isFirst={index === 0}
+            isLast={index === gantt.length - 1}
+            busy={busy !== null}
+            onSave={(id, input) => run(`edit:${id}`, () => updateTimelineNode(id, input))}
+            onMove={(id, direction) => run(`move:${id}`, () => moveTimelineNode(id, direction))}
+            onDelete={(id) => run(`del:${id}`, () => deleteRecord('timeline_nodes', id))}
+          />
         ))
       )}
 
