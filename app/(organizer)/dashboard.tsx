@@ -21,7 +21,17 @@ interface DashboardData {
   advanceProvider: (id: string) => void;
 }
 
-function DashboardBody({ data, demo, delayedId }: { data: DashboardData; demo: boolean; delayedId?: string }) {
+function DashboardBody({
+  data,
+  demo,
+  delayedId,
+  actions,
+}: {
+  data: DashboardData;
+  demo: boolean;
+  delayedId?: string;
+  actions?: React.ReactNode;
+}) {
   const mode = useEventStore((s) => s.mode);
   const pending = data.guests.filter((g) => g.rsvp_status === 'pending').length;
   return (
@@ -44,7 +54,110 @@ function DashboardBody({ data, demo, delayedId }: { data: DashboardData; demo: b
       ))}
       <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 12 }}>PRESUPUESTO</Text>
       <BudgetBoard items={data.budget} />
+      {actions}
     </ScrollView>
+  );
+}
+
+const inputStyle = {
+  borderWidth: 1,
+  borderColor: '#334',
+  padding: 8,
+  marginVertical: 4,
+  color: '#E6EDF3',
+} as const;
+
+// HITO 12: alta de proveedores y nodos de cronograma desde la UI live.
+// Escribe contra WatermelonDB (offline-first); el syncEngine lo empuja después.
+function LiveCreateForms() {
+  const { createProvider, createTimelineNode } = useLiveDB();
+  const [providerName, setProviderName] = useState('');
+  const [category, setCategory] = useState('Catering');
+  const [nodeTitle, setNodeTitle] = useState('');
+  const [offsetMin, setOffsetMin] = useState('0');
+  const [durationMin, setDurationMin] = useState('60');
+  const [busy, setBusy] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const run = async (action: () => Promise<void>) => {
+    setFormError(null);
+    setBusy(true);
+    try {
+      await action();
+    } catch (e) {
+      setFormError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const addProvider = () =>
+    run(async () => {
+      await createProvider({ name: providerName, category });
+      setProviderName('');
+    });
+
+  const addNode = () =>
+    run(async () => {
+      const offset = Number(offsetMin);
+      const duration = Number(durationMin);
+      if (!Number.isFinite(offset) || !Number.isFinite(duration) || duration <= 0) {
+        throw new Error('Inicio y duración deben ser números de minutos (duración > 0)');
+      }
+      const start = Date.now() + offset * 60_000;
+      await createTimelineNode({
+        title: nodeTitle,
+        startsAt: start,
+        endsAt: start + duration * 60_000,
+      });
+      setNodeTitle('');
+    });
+
+  return (
+    <View style={{ marginTop: 16 }}>
+      <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>ALTA DE PROVEEDOR</Text>
+      <TextInput
+        placeholder="Nombre del proveedor"
+        value={providerName}
+        onChangeText={setProviderName}
+        style={inputStyle}
+      />
+      <TextInput placeholder="Categoría" value={category} onChangeText={setCategory} style={inputStyle} />
+      <Button
+        title={busy ? 'Guardando…' : 'Agregar proveedor'}
+        onPress={addProvider}
+        disabled={busy || providerName.trim() === ''}
+      />
+
+      <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>ALTA DE NODO (cronograma)</Text>
+      <TextInput
+        placeholder="Título del nodo"
+        value={nodeTitle}
+        onChangeText={setNodeTitle}
+        style={inputStyle}
+      />
+      <TextInput
+        placeholder="Inicio (min desde ahora)"
+        value={offsetMin}
+        onChangeText={setOffsetMin}
+        keyboardType="numeric"
+        style={inputStyle}
+      />
+      <TextInput
+        placeholder="Duración (min)"
+        value={durationMin}
+        onChangeText={setDurationMin}
+        keyboardType="numeric"
+        style={inputStyle}
+      />
+      <Button
+        title={busy ? 'Guardando…' : 'Agregar nodo'}
+        onPress={addNode}
+        disabled={busy || nodeTitle.trim() === ''}
+      />
+
+      {formError ? <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>{formError}</Text> : null}
+    </View>
   );
 }
 
@@ -102,7 +215,13 @@ function DashboardLive() {
       </View>
     );
   }
-  return <DashboardBody data={{ guests, providers, gantt, budget, advanceProvider }} demo={false} />;
+  return (
+    <DashboardBody
+      data={{ guests, providers, gantt, budget, advanceProvider }}
+      demo={false}
+      actions={<LiveCreateForms />}
+    />
+  );
 }
 
 export default function Dashboard() {

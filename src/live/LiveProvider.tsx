@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useS
 import type { EventModel } from '../db/models';
 import { database } from '../db/database';
 import * as repo from '../db/repository';
+import type { NewProviderInput, NewTimelineNodeInput } from '../db/repository';
 import type { TNode } from '../logistics/gantt';
 import { useEventStore } from '../store/useEventStore';
 import { supabase } from '../lib/supabase';
@@ -47,6 +48,8 @@ interface LiveDB {
   confirmRsvp: (guestId: string) => void;
   advanceProvider: (providerId: string) => void;
   createEvent: (name: string, eventDate: Date) => Promise<void>;
+  createProvider: (input: Omit<NewProviderInput, 'eventId'>) => Promise<void>;
+  createTimelineNode: (input: Omit<NewTimelineNodeInput, 'eventId'>) => Promise<void>;
 }
 
 const Ctx = createContext<LiveDB | null>(null);
@@ -153,6 +156,24 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     await repo.createEvent(database, { ownerId, name, eventDate }, ownerId);
   }, []);
 
+  const createProvider = useCallback(
+    async (input: Omit<NewProviderInput, 'eventId'>) => {
+      if (!eventId) throw new Error('Creá un evento antes de agregar proveedores');
+      const { data } = await supabase.auth.getSession();
+      await repo.createProvider(database, { eventId, ...input }, data.session?.user?.id);
+    },
+    [eventId],
+  );
+
+  const createTimelineNode = useCallback(
+    async (input: Omit<NewTimelineNodeInput, 'eventId'>) => {
+      if (!eventId) throw new Error('Creá un evento antes de agregar al cronograma');
+      const { data } = await supabase.auth.getSession();
+      await repo.createTimelineNode(database, { eventId, ...input }, data.session?.user?.id);
+    },
+    [eventId],
+  );
+
   const value = useMemo<LiveDB>(
     () => ({
       eventId,
@@ -167,8 +188,10 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       confirmRsvp,
       advanceProvider,
       createEvent,
+      createProvider,
+      createTimelineNode,
     }),
-    [eventId, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent],
+    [eventId, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, createProvider, createTimelineNode],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

@@ -1,6 +1,6 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-16
+Actualizado: 2026-12-18
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
@@ -963,6 +963,76 @@ No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
   con SQLite (Expo Go no incluye WatermelonDB). En web usa LokiJS/IndexedDB.
 - `createProvider`/`createTimelineNode` en el repositorio: la UI live aún no
   crea proveedores ni nodos (solo los lee y avanza estado). Próximo hito natural.
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- Cierre exacto de la carrera de commit (cursor lógico `xmin`/snapshot), opcional.
+- `audit_logs` no se sincroniza al cliente (es server-side).
+
+---
+
+## HITO 12 — Alta de proveedores y nodos de cronograma desde la UI live: COMPLETADO
+
+Ejecución 2026-12-18. El entorno inició correctamente (no fue
+`SKIPPED — Preparing environment`). Se recuperó `openhands/eventops-sync-hardening`
+@ `e0979b1` (HITOS 1–11) y se continuó sobre esa rama; no se creó otra.
+
+### Defecto real corregido: la UI live no podía crear proveedores ni cronograma
+
+El repositorio solo exponía lectura (`observeProviders`/`observeTimeline`) y
+`advanceProvider`. `LiveProvider` no tenía forma de dar de alta un proveedor ni
+un nodo de cronograma, así que el flujo live quedaba incompleto: un evento nuevo
+nunca podía poblarse desde la app (había que insertar por fuera). Además,
+`providers.qr_token` es `unique not null` en Supabase: cualquier alta debía
+generar un token único o el upsert habría fallado.
+
+### Implementación
+
+- `src/db/repository.ts`:
+  - `createProvider(db, input, writer?)`: id UUID v4, `status` inicial del flujo
+    (`pending`), `duration_min` default 60, `qr_token = QR-<uuid>` único,
+    `is_deleted = false`, `last_write_at`/`last_writer` (LWW). Valida nombre y
+    categoría no vacíos.
+  - `createTimelineNode(db, input, writer?)`: id UUID v4, `sort_order`
+    incremental por evento (máximo + 1) para no reordenar al insertar,
+    `provider_id` opcional, campos LWW. Valida título y rango
+    (`ends_at >= starts_at`).
+- `src/live/LiveProvider.tsx`: expone `createProvider`/`createTimelineNode`,
+  ligados al `eventId` activo y con `last_writer = auth.uid()`; falla con mensaje
+  claro si no hay evento.
+- `app/(organizer)/dashboard.tsx`: `DashboardBody` acepta `actions`; en modo live
+  se agrega `LiveCreateForms` (alta de proveedor y de nodo con inicio relativo
+  en minutos + duración). El modo mock queda intacto.
+
+### Pruebas añadidas
+
+- `__tests__/repository.wm.test.ts` (WatermelonDB real + LokiJS, `test:sync:wm`):
+  - `createProvider` genera UUID v4, `qr_token` no vacío y distinto entre
+    proveedores, status `pending`, `duration_min` 60, campos LWW y se observa por
+    evento.
+  - `createProvider` rechaza nombre/categoría vacíos.
+  - `createTimelineNode` asigna `sort_order` 0 y 1, enlaza `provider_id` y
+    `observeTimeline` respeta el orden de inserción (no el horario).
+  - `createTimelineNode` rechaza rango inválido y título vacío.
+
+### Evidencia (2026-12-18)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **82/82** (sin regresión) |
+| `npm run test:sync:wm` | **13/13** (antes 9; +4) |
+| `npm run test:rls` (PGlite) | **49/49** (sin regresión) |
+| `npm run test:sync:pg` | **35/35** (sin regresión) |
+| `npm run test:rls:pg` | no ejecutado: el contenedor no trae PostgreSQL; este hito no cambia esquema ni migraciones |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build: `LiveProvider` depende de un dev build
+  con SQLite (Expo Go no incluye WatermelonDB). En web usa LokiJS/IndexedDB.
+- La UI live aún no crea invitados ni ítems de presupuesto (sí proveedores y
+  cronograma). `createGuest`/`setBudgetItemAmount` ya existen en el repositorio.
 - Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
   `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
 - Cierre exacto de la carrera de commit (cursor lógico `xmin`/snapshot), opcional.

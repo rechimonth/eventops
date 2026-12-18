@@ -124,4 +124,81 @@ describe('repositorio live (WatermelonDB)', () => {
     const remaining = await db.get<GuestModel>('guests').query().fetch();
     expect(remaining).toHaveLength(0);
   });
+
+  test('createProvider genera UUID, qr_token único y defaults LWW', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+
+    const a = await repo.createProvider(db, { eventId: ev.id, name: 'Foto Luz', category: 'Fotografía' }, 'u1');
+    const b = await repo.createProvider(db, { eventId: ev.id, name: 'Sonido', category: 'Audio' }, 'u1');
+
+    expect(a.id).toMatch(UUID_V4);
+    expect(a.qrToken).toBeTruthy();
+    expect(a.qrToken).not.toBe(b.qrToken);
+    expect(a.status).toBe(PROVIDER_FLOW[0]);
+    expect(a.durationMin).toBe(60);
+    expect(a.isDeleted).toBe(false);
+    expect(a.lastWriteAt).toBeGreaterThan(0);
+    expect(a.lastWriter).toBe('u1');
+
+    const rows = await firstEmission<ProviderModel>(
+      repo.observeProviders(db, ev.id),
+      (r) => r.length === 2,
+    );
+    expect(rows.map((p) => p.name).sort()).toEqual(['Foto Luz', 'Sonido']);
+  });
+
+  test('createProvider rechaza nombre o categoría vacíos', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+
+    await expect(
+      repo.createProvider(db, { eventId: ev.id, name: '   ', category: 'Audio' }),
+    ).rejects.toThrow(/nombre/);
+    await expect(
+      repo.createProvider(db, { eventId: ev.id, name: 'DJ', category: '   ' }),
+    ).rejects.toThrow(/categoría/);
+  });
+
+  test('createTimelineNode asigna sort_order incremental y se observa en ese orden', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const provider = await seedProvider(db, ev.id);
+
+    const first = await repo.createTimelineNode(
+      db,
+      { eventId: ev.id, title: 'Montaje', startsAt: 5000, endsAt: 6000, providerId: provider.id },
+      'u1',
+    );
+    const second = await repo.createTimelineNode(
+      db,
+      { eventId: ev.id, title: 'Ceremonia', startsAt: 1000, endsAt: 2000 },
+      'u1',
+    );
+
+    expect(first.id).toMatch(UUID_V4);
+    expect(first.sortOrder).toBe(0);
+    expect(second.sortOrder).toBe(1);
+    expect(first.providerId).toBe(provider.id);
+    expect(first.lastWriter).toBe('u1');
+
+    const rows = await firstEmission<TimelineNodeModel>(
+      repo.observeTimeline(db, ev.id),
+      (r) => r.length === 2,
+    );
+    // Orden por sort_order (inserción), no por hora de inicio.
+    expect(rows.map((n) => n.title)).toEqual(['Montaje', 'Ceremonia']);
+  });
+
+  test('createTimelineNode rechaza rango inválido y título vacío', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+
+    await expect(
+      repo.createTimelineNode(db, { eventId: ev.id, title: 'X', startsAt: 2000, endsAt: 1000 }),
+    ).rejects.toThrow(/fin/);
+    await expect(
+      repo.createTimelineNode(db, { eventId: ev.id, title: '   ', startsAt: 1, endsAt: 2 }),
+    ).rejects.toThrow(/título/);
+  });
 });

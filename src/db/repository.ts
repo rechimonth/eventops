@@ -1,7 +1,7 @@
 import { Database, Model, Q } from '@nozbe/watermelondb';
 import type { Observable } from 'rxjs';
 import { newUuid } from '../lib/uuid';
-import { nextProviderStatus } from '../logistics/dispatch';
+import { nextProviderStatus, PROVIDER_FLOW, type ProviderStatus } from '../logistics/dispatch';
 import {
   BudgetItemModel,
   EventModel,
@@ -130,6 +130,100 @@ export async function confirmGuestRsvp(db: Database, guestId: string): Promise<G
     guest.update((g) => {
       g.rsvp = 'confirmed';
       g.lastWriteAt = now();
+    }),
+  );
+}
+
+export interface NewProviderInput {
+  eventId: string;
+  name: string;
+  category: string;
+  phone?: string;
+  status?: ProviderStatus;
+  scheduledAt?: number;
+  durationMin?: number;
+  dependsOn?: string;
+  qrToken?: string;
+}
+
+const DEFAULT_PROVIDER_DURATION_MIN = 60;
+
+export async function createProvider(
+  db: Database,
+  input: NewProviderInput,
+  writer?: string,
+): Promise<ProviderModel> {
+  const name = input.name.trim();
+  if (!name) throw new Error('El proveedor necesita un nombre');
+  const category = input.category.trim();
+  if (!category) throw new Error('El proveedor necesita una categoría');
+
+  const providers = db.get<ProviderModel>('providers');
+  return db.write(async () =>
+    providers.create((p) => {
+      p._raw.id = newUuid();
+      p.eventId = input.eventId;
+      p.category = category;
+      p.name = name;
+      if (input.phone !== undefined) p.phone = input.phone;
+      p.status = input.status ?? PROVIDER_FLOW[0];
+      if (input.scheduledAt !== undefined) p.scheduledAt = input.scheduledAt;
+      p.durationMin = input.durationMin ?? DEFAULT_PROVIDER_DURATION_MIN;
+      if (input.dependsOn !== undefined) p.dependsOn = input.dependsOn;
+      p.qrToken = input.qrToken ?? `QR-${newUuid()}`;
+      p.isDeleted = false;
+      p.lastWriteAt = now();
+      if (writer !== undefined) p.lastWriter = writer;
+    }),
+  );
+}
+
+export interface NewTimelineNodeInput {
+  eventId: string;
+  title: string;
+  startsAt: number;
+  endsAt: number;
+  providerId?: string;
+  sortOrder?: number;
+}
+
+/** Siguiente `sort_order` del evento (máximo actual + 1), para no reordenar al insertar. */
+async function nextSortOrder(db: Database, eventId: string): Promise<number> {
+  const rows = await db
+    .get<TimelineNodeModel>('timeline_nodes')
+    .query(Q.where('event_id', eventId))
+    .fetch();
+  return rows.reduce((max, node) => Math.max(max, node.sortOrder), -1) + 1;
+}
+
+export async function createTimelineNode(
+  db: Database,
+  input: NewTimelineNodeInput,
+  writer?: string,
+): Promise<TimelineNodeModel> {
+  const title = input.title.trim();
+  if (!title) throw new Error('El nodo necesita un título');
+  if (!Number.isFinite(input.startsAt) || !Number.isFinite(input.endsAt)) {
+    throw new Error('El nodo necesita fechas válidas');
+  }
+  if (input.endsAt < input.startsAt) {
+    throw new Error('La hora de fin no puede ser anterior a la de inicio');
+  }
+
+  const sortOrder = input.sortOrder ?? (await nextSortOrder(db, input.eventId));
+  const nodes = db.get<TimelineNodeModel>('timeline_nodes');
+  return db.write(async () =>
+    nodes.create((n) => {
+      n._raw.id = newUuid();
+      n.eventId = input.eventId;
+      if (input.providerId !== undefined) n.providerId = input.providerId;
+      n.title = title;
+      n.startsAt = input.startsAt;
+      n.endsAt = input.endsAt;
+      n.sortOrder = sortOrder;
+      n.isDeleted = false;
+      n.lastWriteAt = now();
+      if (writer !== undefined) n.lastWriter = writer;
     }),
   );
 }
