@@ -94,12 +94,21 @@ function parseDateInput(value: string): Date | null {
   return date;
 }
 
+function parseCoordinateInput(value: string): number | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : Number.NaN;
+}
+
 function LiveEventEditor() {
   const { eventId, events, updateEvent } = useLiveDB();
   const event = events.find((e) => e.id === eventId);
   const [name, setName] = useState(event?.name ?? '');
   const [dateText, setDateText] = useState(event ? formatDateInput(event.eventDate) : '');
   const [venue, setVenue] = useState(event?.venue ?? '');
+  const [latText, setLatText] = useState(event?.venueLat != null ? String(event.venueLat) : '');
+  const [lngText, setLngText] = useState(event?.venueLng != null ? String(event.venueLng) : '');
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -114,9 +123,25 @@ function LiveEventEditor() {
       setFormError('Fecha inválida: usá AAAA-MM-DD');
       return;
     }
+    const venueLat = parseCoordinateInput(latText);
+    const venueLng = parseCoordinateInput(lngText);
+    if (Number.isNaN(venueLat) || Number.isNaN(venueLng)) {
+      setFormError('Coordenadas inválidas: usá números decimales');
+      return;
+    }
+    if ((venueLat === null) !== (venueLng === null)) {
+      setFormError('Latitud y longitud deben informarse juntas (o ambas vacías)');
+      return;
+    }
     setSaving(true);
     try {
-      await updateEvent(event.id, { name: name.trim(), eventDate, venue: venue.trim() || null });
+      await updateEvent(event.id, {
+        name: name.trim(),
+        eventDate,
+        venue: venue.trim() || null,
+        venueLat,
+        venueLng,
+      });
       setSaved(true);
     } catch (e) {
       setFormError(e instanceof Error ? e.message : String(e));
@@ -153,6 +178,26 @@ function LiveEventEditor() {
           setVenue(value);
           setSaved(false);
         }}
+        style={inputStyle}
+      />
+      <TextInput
+        placeholder="Latitud (ej. -34.9011)"
+        value={latText}
+        onChangeText={(value) => {
+          setLatText(value);
+          setSaved(false);
+        }}
+        keyboardType="numbers-and-punctuation"
+        style={inputStyle}
+      />
+      <TextInput
+        placeholder="Longitud (ej. -56.1645)"
+        value={lngText}
+        onChangeText={(value) => {
+          setLngText(value);
+          setSaved(false);
+        }}
+        keyboardType="numbers-and-punctuation"
         style={inputStyle}
       />
       <Button title={saving ? 'Guardando…' : 'Guardar evento'} onPress={onSave} disabled={saving} />

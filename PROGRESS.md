@@ -1464,4 +1464,67 @@ No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
   `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
 - El backend `/rsvp` no fija `last_writer` (el trigger 0006 sí actualiza
   `updated_at`, así que el pull lo ve); es un detalle, no un hueco funcional.
-- `venue_lat`/`venue_lng` siguen sin edición desde la UI.
+
+## HITO 19 — Coordenadas del venue de punta a punta: COMPLETADO
+
+### Contexto
+
+`venue_lat`/`venue_lng` existían en `schema.sql`, en `watermelonSchema`
+(v4), en `models.ts` y en `sync/mapping.ts`, pero **nadie las escribía**:
+`createEvent`/`updateEvent` no las aceptaban y el editor del evento en la UI
+live no tenía campos. El dato viajaba bien si venía del servidor, pero no
+había forma de producirlo desde la app.
+
+### Implementación
+
+- `src/db/repository.ts`:
+  - `NewEventInput` y `UpdateEventInput` aceptan `venueLat`/`venueLng`
+    (`null` limpia, `undefined` conserva).
+  - Validación como **par resultante**: latitud ∈ [-90, 90], longitud ∈
+    [-180, 180], ambas finitas. Una sola coordenada sobre un evento que no
+    tenía el par es un error (`… deben informarse juntas`); sobre un evento
+    que ya tenía el par, editar un eje es válido y conserva el otro.
+  - Todo se valida **antes** de `db.write`, así un valor inválido no deja el
+    registro a medio escribir ni mueve `last_write_at`/`last_writer`.
+  - Limpiar cuando ya estaba vacío es no-op, no error.
+- `app/(organizer)/dashboard.tsx` (`LiveEventEditor`): dos `TextInput`
+  (latitud/longitud) con `numbers-and-punctuation`, parseo decimal, vacío =
+  `null`, y errores de formato/pareja mostrados en el formulario antes de
+  llamar al repositorio.
+- Sin cambios de esquema ni de migraciones: las columnas ya existían y el
+  push/pull ya las mapeaba (`NUMBER_COLUMNS`).
+
+### Pruebas añadidas
+
+- `__tests__/repository.wm.test.ts` (+3, WatermelonDB real + LokiJS):
+  - `createEvent` guarda el par; `updateEvent` lo mueve y lo limpia con
+    `null`, conservando venue/nombre y registrando writer.
+  - rechazo de lat > 90, lng < -180, `NaN` e `Infinity` **sin escribir**
+    (`last_writer`/`last_write_at` intactos).
+  - exigencia de par completo sin coordenadas previas, edición de un solo eje
+    cuando el otro ya existe, no-op al limpiar lo vacío y limpieza del par.
+- `__tests__/syncEngine.wm.test.ts` (+1): el par viaja en el `updated` del
+  push y la limpieza se empuja como `venue_lat: null`/`venue_lng: null`.
+
+### Evidencia (2026-12-19)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **85/85** (sin regresión) |
+| `npm run test:sync:wm` | **46/46** (antes 42; +4) |
+| `npm run test:rls` (PGlite) | **56/56** (sin regresión) |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** (sin regresión) |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0009` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- El backend `/rsvp` no fija `last_writer`; el trigger 0006 actualiza
+  `updated_at`, así que el pull lo ve.
+- El par lat/lng se edita como texto decimal; un selector de mapa queda fuera
+  de alcance (no hay dependencia de mapas en el proyecto).

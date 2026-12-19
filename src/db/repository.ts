@@ -67,10 +67,13 @@ export interface NewEventInput {
   eventDate: Date;
   mode?: 'zen' | 'mission' | 'kiosk';
   venue?: string;
+  venueLat?: number;
+  venueLng?: number;
   guestCount?: number;
 }
 
 export async function createEvent(db: Database, input: NewEventInput, writer?: string): Promise<EventModel> {
+  const coords = resolveVenueCoords({}, { venueLat: input.venueLat, venueLng: input.venueLng });
   const events = db.get<EventModel>('events');
   return db.write(async () =>
     events.create((e) => {
@@ -79,6 +82,7 @@ export async function createEvent(db: Database, input: NewEventInput, writer?: s
       e.name = input.name;
       e.eventDate = input.eventDate;
       if (input.venue !== undefined) e.venue = input.venue;
+      applyVenueCoords(e, coords);
       e.mode = input.mode ?? 'zen';
       e.guestCount = input.guestCount ?? 0;
       e.isDeleted = false;
@@ -93,6 +97,9 @@ export interface UpdateEventInput {
   eventDate?: Date;
   /** `null` limpia el venue; `undefined` deja el valor actual. */
   venue?: string | null;
+  /** `null` limpia las coordenadas; `undefined` deja el valor actual. */
+  venueLat?: number | null;
+  venueLng?: number | null;
 }
 
 /**
@@ -116,11 +123,17 @@ export async function updateEvent(
     throw new Error('El evento necesita una fecha válida');
   }
 
+  const coords = resolveVenueCoords(
+    { lat: event.venueLat, lng: event.venueLng },
+    { venueLat: input.venueLat, venueLng: input.venueLng },
+  );
+
   return db.write(async () =>
     event.update((e) => {
       e.name = name;
       e.eventDate = eventDate;
       if (input.venue !== undefined) e.venue = normalizeOptionalText(input.venue);
+      applyVenueCoords(e, coords);
       e.lastWriteAt = now();
       if (writer !== undefined) e.lastWriter = writer;
     }),
@@ -200,6 +213,51 @@ function normalizeOptionalText(value: string | null): string | undefined {
   if (value === null) return undefined;
   const trimmed = value.trim();
   return trimmed ? trimmed : undefined;
+}
+
+// HITO 19: coordenadas del venue. Se validan como par: una latitud sin longitud
+// (o al revés) no describe un punto y dejaría el evento en un estado ambiguo.
+const COORD_LIMITS = { lat: 90, lng: 180 } as const;
+
+interface VenueCoords {
+  lat: number | null;
+  lng: number | null;
+}
+
+function validateCoordinate(value: number, label: string, limit: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`${label} inválida`);
+  }
+  if (value < -limit || value > limit) {
+    throw new Error(`${label} fuera de rango (-${limit}..${limit})`);
+  }
+  return value;
+}
+
+/**
+ * Combina los valores actuales con los del input. `null` explícito limpia;
+ * `undefined` conserva. Devuelve el par final o lanza si queda a medias o fuera
+ * de rango, de modo que un cambio inválido no se escriba nunca.
+ */
+function resolveVenueCoords(
+  current: { lat?: number; lng?: number },
+  input: { venueLat?: number | null; venueLng?: number | null },
+): VenueCoords {
+  const lat = input.venueLat === undefined ? current.lat ?? null : input.venueLat;
+  const lng = input.venueLng === undefined ? current.lng ?? null : input.venueLng;
+  if ((lat === null) !== (lng === null)) {
+    throw new Error('Latitud y longitud deben informarse juntas (o ambas vacías)');
+  }
+  if (lat === null || lng === null) return { lat: null, lng: null };
+  return {
+    lat: validateCoordinate(lat, 'Latitud', COORD_LIMITS.lat),
+    lng: validateCoordinate(lng, 'Longitud', COORD_LIMITS.lng),
+  };
+}
+
+function applyVenueCoords(event: EventModel, coords: VenueCoords): void {
+  event.venueLat = coords.lat ?? undefined;
+  event.venueLng = coords.lng ?? undefined;
 }
 
 export interface UpdateGuestInput {

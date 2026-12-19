@@ -351,6 +351,29 @@ describe('altas de la UI live llegan al push del motor', () => {
     expect((second.events?.created ?? []).map((r) => r.id)).not.toContain(ev.id);
   });
 
+  test('las coordenadas del venue viajan en el push y se limpian como null', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(
+      db,
+      { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) },
+      'u1',
+    );
+    const first = await runSync(db, true);
+    expect((first.events?.created ?? []).map((r) => r.id)).toContain(ev.id);
+
+    await repo.updateEvent(db, ev.id, { venueLat: -34.9011, venueLng: -56.1645 }, 'u2');
+    const pushed = await runSync(db, true);
+    const updated = (pushed.events?.updated ?? []).find((r) => r.id === ev.id);
+    expect(updated).toEqual(
+      expect.objectContaining({ id: ev.id, venue_lat: -34.9011, venue_lng: -56.1645 }),
+    );
+
+    await repo.updateEvent(db, ev.id, { venueLat: null, venueLng: null }, 'u2');
+    const cleared = await runSync(db, true);
+    const after = (cleared.events?.updated ?? []).find((r) => r.id === ev.id);
+    expect(after).toEqual(expect.objectContaining({ id: ev.id, venue_lat: null, venue_lng: null }));
+  });
+
   test('el invite_slug del invitado viaja en el push', async () => {
     const db = makeDb();
     const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) }, 'u1');

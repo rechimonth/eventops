@@ -110,6 +110,96 @@ describe('repositorio live (WatermelonDB)', () => {
     expect(cleared.venue).toBeNull();
   });
 
+  test('createEvent guarda coordenadas del venue y updateEvent las edita y limpia', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(
+      db,
+      {
+        ownerId: 'u1',
+        name: 'Boda',
+        eventDate: new Date(1000),
+        venue: 'Estancia',
+        venueLat: -34.9011,
+        venueLng: -56.1645,
+      },
+      'u1',
+    );
+    expect(ev.venueLat).toBe(-34.9011);
+    expect(ev.venueLng).toBe(-56.1645);
+
+    const moved = await repo.updateEvent(db, ev.id, { venueLat: 40.4168, venueLng: -3.7038 }, 'u2');
+    expect(moved.venueLat).toBe(40.4168);
+    expect(moved.venueLng).toBe(-3.7038);
+    expect(moved.venue).toBe('Estancia');
+    expect(moved.lastWriter).toBe('u2');
+
+    const cleared = await repo.updateEvent(db, ev.id, { venueLat: null, venueLng: null }, 'u3');
+    expect(cleared.venueLat).toBeNull();
+    expect(cleared.venueLng).toBeNull();
+    expect(cleared.venue).toBe('Estancia');
+  });
+
+  test('updateEvent rechaza coordenadas fuera de rango o inválidas sin escribir', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(
+      db,
+      { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000), venueLat: 10, venueLng: 20 },
+      'u1',
+    );
+
+    await expect(
+      repo.updateEvent(db, ev.id, { venueLat: 91, venueLng: 20 }, 'u2'),
+    ).rejects.toThrow('Latitud fuera de rango');
+    await expect(
+      repo.updateEvent(db, ev.id, { venueLat: 10, venueLng: -181 }, 'u2'),
+    ).rejects.toThrow('Longitud fuera de rango');
+    await expect(
+      repo.updateEvent(db, ev.id, { venueLat: Number.NaN, venueLng: 20 }, 'u2'),
+    ).rejects.toThrow('Latitud inválida');
+    await expect(
+      repo.updateEvent(db, ev.id, { venueLat: 10, venueLng: Number.POSITIVE_INFINITY }, 'u2'),
+    ).rejects.toThrow('Longitud inválida');
+
+    const stored = await db.get<EventModel>('events').find(ev.id);
+    expect(stored.venueLat).toBe(10);
+    expect(stored.venueLng).toBe(20);
+    expect(stored.lastWriter).toBe('u1');
+    expect(stored.lastWriteAt).toBe(ev.lastWriteAt);
+  });
+
+  test('updateEvent exige un par completo y permite editar un solo eje si el otro ya existe', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(
+      db,
+      { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) },
+      'u1',
+    );
+
+    // Sin coordenadas previas, media coordenada es ambigua.
+    await expect(repo.updateEvent(db, ev.id, { venueLat: 30 }, 'u2')).rejects.toThrow('juntas');
+    await expect(repo.updateEvent(db, ev.id, { venueLng: 30 }, 'u2')).rejects.toThrow('juntas');
+
+    // Limpiar lo que ya está vacío es no-op, no un error.
+    const noop = await repo.updateEvent(db, ev.id, { venueLat: null }, 'u2');
+    expect(noop.venueLat).toBeNull();
+    expect(noop.venueLng).toBeNull();
+
+    const paired = await repo.updateEvent(db, ev.id, { venueLat: 10, venueLng: 20 }, 'u2');
+    expect(paired.venueLat).toBe(10);
+    expect(paired.venueLng).toBe(20);
+
+    // Con el par ya guardado, un solo eje se actualiza y el otro se conserva.
+    const latOnly = await repo.updateEvent(db, ev.id, { venueLat: 11 }, 'u3');
+    expect(latOnly.venueLat).toBe(11);
+    expect(latOnly.venueLng).toBe(20);
+
+    // Y limpiar exige limpiar ambos.
+    await expect(repo.updateEvent(db, ev.id, { venueLat: null }, 'u3')).rejects.toThrow('juntas');
+    const cleared = await repo.updateEvent(db, ev.id, { venueLat: null, venueLng: null }, 'u3');
+    expect(cleared.venueLat).toBeNull();
+    expect(cleared.venueLng).toBeNull();
+  });
+
   test('updateEvent rechaza nombre vacío o fecha inválida sin escribir', async () => {
     const db = makeDb();
     const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) }, 'u1');
