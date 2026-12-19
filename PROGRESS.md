@@ -1528,3 +1528,103 @@ No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
   `updated_at`, así que el pull lo ve.
 - El par lat/lng se edita como texto decimal; un selector de mapa queda fuera
   de alcance (no hay dependencia de mapas en el proyecto).
+
+## HITO 20 — Colaboradores por evento (base del modelo de organizaciones): COMPLETADO
+
+### Contexto
+
+Hasta 0009 el único acceso posible era el del propietario (`events.owner_id`).
+El modelo de organizaciones quedaba explícitamente pendiente ("no implementar
+hasta definir el modelo de membresías"). Esta ejecución define ese modelo y lo
+implementa con RLS verificable, sin abrir el aislamiento ya probado en 0003.
+
+### Modelo de roles
+
+- `owner` — implícito en `events.owner_id`. Control total.
+- `manager` — colaborador con escritura sobre datos operativos
+  (`guests`/`providers`/`budget_items`/`timeline_nodes`) y lectura del evento y
+  su auditoría. **No** edita el evento raíz, **no** lo borra y **no** gestiona
+  la plantilla (evita escalada y transferencia de propiedad).
+- `staff` — colaborador de solo lectura.
+
+`event_members` es plano de control: no se sincroniza con WatermelonDB. Un
+colaborador ya recibe el evento compartido por el pull normal porque las
+políticas nuevas amplían el SELECT; no hace falta tabla sincronizada.
+
+### Implementación
+
+- `supabase/migrations/0010_event_members.sql` (nueva, aditiva e idempotente):
+  - tabla `event_members(event_id, user_id, role, created_at)` con PK
+    `(event_id, user_id)`, FK `on delete cascade` y `CHECK role in
+    ('manager','staff')`; índice por `user_id`.
+  - helpers `SECURITY DEFINER` con `search_path` fijo:
+    `is_event_owner(ev)` y `event_role(ev)` → `'owner'|'manager'|'staff'|null`.
+    Al ejecutarse como dueño de las tablas evitan la recursión de políticas
+    (la política de `events` consulta `event_role`, que consulta
+    `event_members`).
+  - políticas de `event_members`: ver plantilla si `event_role(event_id) is not
+    null`; añadir/editar/quitar solo el propietario; un miembro puede salir por
+    sí mismo; INSERT/UPDATE exigen `user_id <> auth.uid()` (nadie se inserta ni
+    se asciende a sí mismo).
+  - `events`: se añade SELECT para cualquier rol; INSERT/UPDATE/DELETE siguen
+    siendo exclusivos del propietario.
+  - tablas hijas: SELECT para cualquier rol, INSERT/UPDATE/DELETE para
+    `owner`/`manager`, con `USING` + `WITH CHECK` (no se puede mover una fila a
+    un evento donde no se colabora).
+  - **`timeline_nodes` se trata aparte**: una política permisiva nueva se
+    combina con OR y habría saltado el guard de tenencia de `provider_id` de
+    0005. La política nueva repite explícitamente que el `provider_id` debe
+    pertenecer a un evento con rol de escritura. (Regresión detectada y
+    corregida por la propia suite antes de cerrar el hito.)
+  - `audit_logs`: SELECT para cualquier rol del evento; sin política de INSERT
+    (la auditoría sigue escribiéndose solo por triggers).
+  - privilegios: `anon` revocado; `authenticated` con CRUD bajo RLS;
+    `service_role` total; helpers sin EXECUTE para `PUBLIC`/`anon`.
+- `src/lib/team.ts` (nuevo, puro): `EventRole`/`MemberRole`,
+  `isMemberRole`, `isEventRole`, `canReadEvent`, `canWriteEventData`,
+  `canManageEvent`, `canLeaveEvent`. Refleja exactamente las políticas para que
+  la UI deshabilite acciones sin duplicar reglas.
+
+### Pruebas añadidas
+
+- `__tests__/team.test.ts` (nuevo, 6): valida el modelo de roles y los
+  predicados de permiso.
+- `supabase/tests/rls_isolation.mjs` (+23, PGlite con roles/claims reales):
+  manager/staff leen solo el evento compartido; manager escribe hijos pero no
+  el evento raíz; staff no escribe ni borra; no se puede mover una fila a un
+  evento ajeno; nadie se autoañade/autoasciende; el propietario gestiona la
+  plantilla (alta, cambio de rol, baja); la plantilla y la auditoría solo son
+  visibles para miembros; `anon` no lee `event_members`; 0003..0010 idempotentes.
+- `supabase/tests/rls_isolation.sql` + `seed.sql` (+5 bloques, PostgreSQL 17
+  nativo como `rls_tester` no superusuario): mismo aislamiento y RBAC con
+  `SET ROLE` real, incluido el guard de `provider_id` bajo rol `manager`.
+- `supabase/tests/sync_two_users.mjs` (+5, código real de `pushPull`): un
+  manager hace pull del evento y sus invitados, empuja una edición de invitado,
+  no puede cambiar el evento raíz ni escribir en otro inquilino.
+
+### Evidencia (2026-12-19)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **91/91** (antes 85; +6) |
+| `npm run test:rls` (PGlite) | **79/79** (antes 56; +23) |
+| `npm run test:sync:pg` (PGlite + código real) | **40/40** (antes 35; +5) |
+| `npm run test:sync:wm` (WatermelonDB real) | **46/46** (sin regresión) |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** (0003..0010, rol no superusuario) |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0010` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- UI de gestión de colaboradores (invitar/quitar/rol): el modelo y las RLS ya
+  existen; falta la pantalla del organizador. No se añadió en este hito para no
+  mezclar capas.
+- `event_members` no se sincroniza offline: es plano de control. Si se quiere
+  gestionar la plantilla sin conexión, habría que versionar el esquema
+  Watermelon y añadirla a `SYNC_TABLES`.
+- El backend `/rsvp` no fija `last_writer`; el trigger 0006 actualiza
+  `updated_at`, así que el pull lo ve.

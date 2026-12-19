@@ -30,3 +30,11 @@ insert into public.timeline_nodes (id, event_id, title, starts_at, ends_at, sort
 values
   ('a4000000-0000-0000-0000-000000000001', 'a0000000-0000-0000-0000-000000000001', 'A ceremony', '2027-01-01T18:00:00Z', '2027-01-01T19:00:00Z', 0),
   ('b4000000-0000-0000-0000-000000000001', 'b0000000-0000-0000-0000-000000000001', 'B ceremony', '2027-03-01T18:00:00Z', '2027-03-01T19:00:00Z', 0);
+
+-- HITO 20: colaboradores. C = manager de A Boda, D = staff de A Boda,
+-- E = manager de B Boda. Se insertan como superusuario (bypass RLS de setup).
+insert into public.event_members (event_id, user_id, role)
+values
+  ('a0000000-0000-0000-0000-000000000001', '33333333-3333-3333-3333-333333333333', 'manager'),
+  ('a0000000-0000-0000-0000-000000000001', '44444444-4444-4444-4444-444444444444', 'staff'),
+  ('b0000000-0000-0000-0000-000000000001', '55555555-5555-5555-5555-555555555555', 'manager');

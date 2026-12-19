@@ -327,6 +327,162 @@ begin
 end $$;
 
 -- ===========================================================================
+-- HITO 20: colaboradores por evento
+-- ===========================================================================
+
+-- El propietario A gestiona la plantilla del evento.
+reset role;
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"11111111-1111-1111-1111-111111111111","role":"authenticated"}';
+
+do $$
+declare n int;
+begin
+  insert into public.event_members(event_id, user_id, role)
+  values ('a0000000-0000-0000-0000-000000000001',
+          '66666666-6666-6666-6666-666666666666', 'staff');
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'A owner: no pudo añadir miembro'; end if;
+
+  update public.event_members set role = 'manager'
+   where event_id = 'a0000000-0000-0000-0000-000000000001'
+     and user_id = '66666666-6666-6666-6666-666666666666';
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'A owner: no pudo cambiar el rol del miembro'; end if;
+
+  delete from public.event_members
+   where event_id = 'a0000000-0000-0000-0000-000000000001'
+     and user_id = '66666666-6666-6666-6666-666666666666';
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'A owner: no pudo quitar al miembro'; end if;
+
+  raise notice 'A owner: gestión de la plantilla OK';
+end $$;
+
+do $$
+begin
+  begin
+    insert into public.event_members(event_id, user_id, role)
+    values ('a0000000-0000-0000-0000-000000000001',
+            '11111111-1111-1111-1111-111111111111', 'staff');
+    raise exception 'A owner pudo insertarse como miembro';
+  exception when insufficient_privilege then
+    raise notice 'A owner: no puede insertarse como miembro OK';
+  end;
+end $$;
+
+-- Manager C: lee y escribe datos operativos del evento compartido, pero no el
+-- evento raíz ni la plantilla.
+reset role;
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"33333333-3333-3333-3333-333333333333","role":"authenticated"}';
+
+do $$
+declare n int;
+begin
+  select count(*) into n from public.events;
+  if n <> 1 then raise exception 'C manager: esperaba 1 evento, vio %', n; end if;
+
+  select count(*) into n from public.events where id = 'a0000000-0000-0000-0000-000000000002';
+  if n <> 0 then raise exception 'C manager: fuga de A Corporativo'; end if;
+
+  select count(*) into n from public.events where id = 'b0000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'C manager: fuga del evento de B'; end if;
+
+  select count(*) into n from public.guests
+   where event_id = 'a0000000-0000-0000-0000-000000000001';
+  if n < 1 then raise exception 'C manager: no ve guests del evento compartido'; end if;
+
+  update public.guests set full_name = 'C edit'
+   where id = 'a1000000-0000-0000-0000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'C manager: no pudo editar un guest'; end if;
+
+  update public.events set name = 'C hack'
+   where id = 'a0000000-0000-0000-0000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 0 then raise exception 'C manager: editó el evento raíz'; end if;
+
+  select count(*) into n from public.audit_logs
+   where event_id = 'b0000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'C manager: fuga de auditoría de B'; end if;
+
+  raise notice 'C manager: lectura/escritura operativa OK';
+end $$;
+
+do $$
+begin
+  begin
+    insert into public.event_members(event_id, user_id, role)
+    values ('a0000000-0000-0000-0000-000000000001',
+            '77777777-7777-7777-7777-777777777777', 'staff');
+    raise exception 'C manager pudo añadir un miembro';
+  exception when insufficient_privilege then
+    raise notice 'C manager: no puede añadir miembros OK';
+  end;
+
+  begin
+    insert into public.timeline_nodes(event_id, provider_id, title, starts_at, ends_at)
+    values ('a0000000-0000-0000-0000-000000000001',
+            'b2000000-0000-0000-0000-000000000001', 'C evil', now(), now());
+    raise exception 'C manager colgó un timeline_node del provider de B';
+  exception when insufficient_privilege then
+    raise notice 'C manager: no puede usar el provider de B OK';
+  end;
+end $$;
+
+-- Staff D: solo lectura.
+reset role;
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"44444444-4444-4444-4444-444444444444","role":"authenticated"}';
+
+do $$
+declare n int;
+begin
+  select count(*) into n from public.events;
+  if n <> 1 then raise exception 'D staff: esperaba 1 evento, vio %', n; end if;
+
+  update public.guests set full_name = 'D hack'
+   where id = 'a1000000-0000-0000-0000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 0 then raise exception 'D staff: pudo editar un guest'; end if;
+
+  begin
+    insert into public.guests(event_id, full_name, rsvp_status)
+    values ('a0000000-0000-0000-0000-000000000001', 'D new', 'pending');
+    raise exception 'D staff pudo insertar un guest';
+  exception when insufficient_privilege then
+    raise notice 'D staff: insert de guest denegado OK';
+  end;
+
+  select count(*) into n from public.event_members;
+  if n < 2 then raise exception 'D staff: no ve la plantilla (% filas)', n; end if;
+
+  raise notice 'D staff: solo lectura OK';
+end $$;
+
+-- Manager E (evento de B) no ve nada de A.
+reset role;
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"55555555-5555-5555-5555-555555555555","role":"authenticated"}';
+
+do $$
+declare n int;
+begin
+  select count(*) into n from public.events;
+  if n <> 1 then raise exception 'E manager: esperaba 1 evento, vio %', n; end if;
+
+  select count(*) into n from public.events where id = 'a0000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'E manager: fuga de A Boda'; end if;
+
+  select count(*) into n from public.event_members
+   where event_id = 'a0000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'E manager: fuga de la plantilla de A'; end if;
+
+  raise notice 'E manager: aislamiento entre eventos compartidos OK';
+end $$;
+
+-- ===========================================================================
 -- Sin autenticación (anon)
 -- ===========================================================================
 reset role;
@@ -347,6 +503,13 @@ begin
     raise exception 'anon pudo leer guests';
   exception when insufficient_privilege then
     raise notice 'anon: lectura de guests denegada OK';
+  end;
+
+  begin
+    perform count(*) from public.event_members;
+    raise exception 'anon pudo leer event_members';
+  exception when insufficient_privilege then
+    raise notice 'anon: lectura de event_members denegada OK';
   end;
 
   begin

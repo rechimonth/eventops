@@ -121,6 +121,9 @@ await db.query(
 );
 await db.exec(readSql('supabase/migrations/0009_invite_slug_capability.sql'));
 
+// HITO 20: colaboradores por evento.
+await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
+
 async function as(role, userId, fn) {
   await db.exec('reset role');
   const claims = userId ? JSON.stringify({ sub: userId, role }) : '';
@@ -491,6 +494,153 @@ await rejects(
   '0009 rejects a non-URL-safe invite_slug',
 );
 
+// ---- HITO 20: colaboradores por evento -----------------------------------
+// C = manager de evA1; D = staff de evA1; E = manager de evB1.
+const C = randomUUID();
+const D = randomUUID();
+const E = randomUUID();
+const F = randomUUID();
+await db.query(
+  `insert into public.event_members (event_id, user_id, role) values
+     ($1, $2, 'manager'), ($1, $3, 'staff'), ($4, $5, 'manager')`,
+  [evA1, C, D, evB1, E],
+);
+
+// Lectura: un manager/staff ve el evento compartido y sus hijos, nada más.
+ok(
+  sameSet((await as('authenticated', C, () => rows('select id from public.events'))).map((r) => r.id), [evA1]),
+  'manager C only reads the event it collaborates on',
+);
+ok(
+  sameSet((await as('authenticated', C, () => rows('select id from public.guests'))).map((r) => r.id), [gA1]),
+  'manager C reads the guests of the shared event',
+);
+ok(
+  sameSet((await as('authenticated', D, () => rows('select id from public.events'))).map((r) => r.id), [evA1]),
+  'staff D reads the shared event',
+);
+ok(
+  sameSet((await as('authenticated', E, () => rows('select id from public.events'))).map((r) => r.id), [evB1]),
+  'manager E only reads its own shared event (B)',
+);
+ok(
+  (await as('authenticated', E, () => rows('select id from public.events where id = $1', [evA1]))).length === 0,
+  'manager E cannot read A\'s event',
+);
+
+// Escritura: manager sí, staff no.
+ok(
+  (await as('authenticated', C, () =>
+    rows('update public.guests set full_name = $1 where id = $2 returning id', ['Guest A (edited)', gA1]),
+  )).length === 1,
+  'manager C can update a guest of the shared event',
+);
+ok(
+  (await as('authenticated', D, () =>
+    rows('update public.guests set full_name = $1 where id = $2 returning id', ['staff hack', gA1]),
+  )).length === 0,
+  'staff D cannot update a guest of the shared event',
+);
+await rejects(
+  () =>
+    as('authenticated', D, () =>
+      rows(`insert into public.guests (event_id, full_name, invite_slug) values ($1, 'staff', 'staff-1')`, [evA1]),
+    ),
+  'staff D cannot insert guests in the shared event',
+);
+ok(
+  (await as('authenticated', D, () => rows('delete from public.guests where id = $1 returning id', [gA1]))).length === 0,
+  'staff D cannot delete a guest of the shared event',
+);
+
+// El evento raíz sigue siendo exclusivo del propietario.
+ok(
+  (await as('authenticated', C, () =>
+    rows('update public.events set name = $1 where id = $2 returning id', ['manager hack', evA1]),
+  )).length === 0,
+  'manager C cannot edit the root event',
+);
+ok(
+  (await as('authenticated', C, () => rows('delete from public.events where id = $1 returning id', [evA1]))).length === 0,
+  'manager C cannot delete the root event',
+);
+
+// Un colaborador no puede mover un registro a un evento donde no colabora.
+await rejects(
+  () =>
+    as('authenticated', C, () =>
+      rows('update public.guests set event_id = $1 where id = $2', [evA2, gA1]),
+    ),
+  'manager C cannot move a guest into an event it does not collaborate on',
+);
+
+// Gestión de la plantilla: solo el propietario.
+await rejects(
+  () =>
+    as('authenticated', C, () =>
+      rows(`insert into public.event_members (event_id, user_id, role) values ($1, $2, 'staff')`, [evA1, F]),
+    ),
+  'manager C cannot add members',
+);
+await rejects(
+  () =>
+    as('authenticated', C, () =>
+      rows(`insert into public.event_members (event_id, user_id, role) values ($1, $2, 'manager')`, [evA2, C]),
+    ),
+  'manager C cannot add itself to an event it does not own',
+);
+await rejects(
+  () =>
+    as('authenticated', A, () =>
+      rows(`insert into public.event_members (event_id, user_id, role) values ($1, $2, 'staff')`, [evA1, A]),
+    ),
+  'owner cannot insert itself as a member (owner is implicit)',
+);
+ok(
+  (await as('authenticated', A, () =>
+    rows(`insert into public.event_members (event_id, user_id, role) values ($1, $2, 'staff') returning role`, [evA1, F]),
+  ))[0]?.role === 'staff',
+  'owner A can add a member',
+);
+ok(
+  (await as('authenticated', A, () =>
+    rows(`update public.event_members set role = 'manager' where event_id = $1 and user_id = $2 returning role`, [evA1, F]),
+  ))[0]?.role === 'manager',
+  'owner A can change a member role',
+);
+ok(
+  (await as('authenticated', A, () =>
+    rows('delete from public.event_members where event_id = $1 and user_id = $2 returning user_id', [evA1, F]),
+  )).length === 1,
+  'owner A can remove a member',
+);
+
+// La plantilla es visible para los miembros del evento, no para terceros.
+ok(
+  sameSet((await as('authenticated', D, () => rows('select distinct event_id from public.event_members'))).map((r) => r.event_id), [evA1]),
+  'staff D sees the roster of its shared event only',
+);
+ok(
+  (await as('authenticated', E, () => rows('select event_id from public.event_members where event_id = $1', [evA1]))).length === 0,
+  'manager E cannot read A\'s roster',
+);
+
+// Auditoría: los colaboradores ven la de su evento.
+ok(
+  (await as('authenticated', C, () => rows('select id from public.audit_logs where event_id = $1', [evA1]))).length >= 1,
+  'manager C reads the audit trail of the shared event',
+);
+ok(
+  (await as('authenticated', C, () => rows('select id from public.audit_logs where event_id = $1', [evB1]))).length === 0,
+  'manager C cannot read another tenant\'s audit trail',
+);
+
+// anon sigue sin acceso a la plantilla.
+await rejects(
+  () => as('anon', null, () => rows('select * from public.event_members')),
+  'anon cannot read event_members',
+);
+
 let idempotent = true;
 try {
   await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
@@ -500,10 +650,11 @@ await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.s
 await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
 await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0009_invite_slug_capability.sql'));
+  await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0009 can be applied twice (idempotent)');
+ok(idempotent, '0003..0010 can be applied twice (idempotent)');
 
 await db.close();
 

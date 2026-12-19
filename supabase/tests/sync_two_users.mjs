@@ -98,6 +98,9 @@ await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
 await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
 await db.exec(readSql('supabase/migrations/0009_invite_slug_capability.sql'));
 
+// HITO 20: membresías por evento.
+await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
+
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
 async function as(role, userId, fn) {
@@ -448,6 +451,64 @@ const windowLate = await pushPull(pgClient(A), 'guests', [], { since: cursor });
 ok(
   windowLate.pulled.some((r) => r.id === lateId),
   'overlap window recovers the late-committed row',
+);
+
+// ---- HITO 20: colaboración por sync ---------------------------------------
+const M = randomUUID();
+const gShared = randomUUID();
+await db.query(
+  `insert into public.event_members (event_id, user_id, role) values ($1, $2, 'manager')`,
+  [evA, M],
+);
+await db.query(
+  `insert into public.guests (id, event_id, full_name, last_write_at, updated_at)
+   values ($1, $2, 'Shared guest', $3, $3)`,
+  [gShared, evA, T6],
+);
+
+const pullM = await pushPull(pgClient(M), 'events', [], {});
+ok(ids(pullM.pulled).join() === evA, 'manager M pulls the shared event');
+
+const pullMG = await pushPull(pgClient(M), 'guests', [], {});
+ok(
+  pullMG.pulled.some((r) => r.id === gShared),
+  'manager M pulls the guests of the shared event',
+);
+
+const pushM = await pushPull(
+  pgClient(M),
+  'guests',
+  [localGuest(gShared, evA, 'Shared guest (M)', T6)],
+  { now: T6, writer: M },
+);
+const sharedAfter = await rows('select full_name from public.guests where id = $1', [gShared]);
+ok(
+  pushM.pushed === 1 && sharedAfter[0].full_name === 'Shared guest (M)',
+  'manager M can push a guest update of the shared event',
+);
+
+try {
+  await pushPull(
+    pgClient(M),
+    'events',
+    [{ id: evA, name: 'M hack', last_write_at: ms(T6) }],
+    { now: T6, writer: M },
+  );
+} catch {
+  // El rechazo (RLS) es el resultado esperado; se valida por el efecto abajo.
+}
+const evAfter = await rows('select name from public.events where id = $1', [evA]);
+ok(evAfter[0].name !== 'M hack', 'manager M cannot change the root event via sync');
+
+await rejects(
+  () =>
+    pushPull(
+      pgClient(M),
+      'guests',
+      [localGuest(randomUUID(), evB, 'M evil', T6)],
+      { now: T6, writer: M },
+    ),
+  "manager M cannot push into another tenant's event",
 );
 
 // ---- Unauthenticated clients cannot sync ----------------------------------
