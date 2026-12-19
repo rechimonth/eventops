@@ -1327,3 +1327,67 @@ No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
   `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
 - `audit_logs` no se sincroniza al cliente (es server-side).
 - La UI live aún no edita nombre/fecha/venue del evento raíz.
+
+## HITO 17 — Edición del evento raíz desde la UI live: COMPLETADO
+
+### Contexto
+
+Tras el HITO 16 la UI live permitía crear y editar invitados, proveedores,
+ítems de presupuesto y nodos del cronograma, pero el **evento raíz** seguía sin
+poder editarse: nombre, fecha y venue solo se fijaban al crearlo. Era el último
+hueco de CRUD básico en la capa live.
+
+### Implementación
+
+- `src/db/repository.ts`:
+  - `updateEvent(db, eventId, input, writer?)` (nuevo): edición **parcial** de
+    `name`, `eventDate` y `venue`. Solo valida los campos enviados contra los
+    valores guardados; `venue` acepta `null` para limpiar.
+  - No toca `ownerId`, `mode` ni `guestCount` (no son parte de esta edición).
+  - Rechaza nombre vacío y fechas inválidas (`Invalid Date`) **antes** de
+    escribir; registra `last_write_at = Date.now()` y `last_writer`.
+- `src/live/LiveProvider.tsx`: `updateEvent(eventId, input)` en el contexto
+  `LiveDB`, con `auth.uid()` como writer.
+- `app/(organizer)/dashboard.tsx`: `LiveEventEditor` en el panel live —
+  nombre, fecha (`AAAA-MM-DD`) y venue (vacío limpia). La fecha se interpreta
+  como **local a mediodía** (`new Date(y, m-1, d, 12)`) para no correrse de día
+  por zona horaria. El editor se monta con `key={eventId}` y solo en modo live;
+  el modo mock queda intacto.
+
+No hubo cambios de esquema, migraciones ni `functions/server.ts`: `name`,
+`event_date` y `venue` ya existían en `watermelonSchema` (v4), en
+`src/sync/mapping.ts` y en Supabase.
+
+### Pruebas añadidas
+
+- `__tests__/repository.wm.test.ts` (+3, WatermelonDB real + LokiJS):
+  - `updateEvent` edita nombre/fecha/venue, conserva `ownerId`/`mode`/`guestCount`
+    y registra el writer.
+  - edición parcial conserva nombre/fecha; `venue: null` limpia el campo.
+  - rechaza nombre vacío y fecha inválida **sin escribir** (nombre, fecha,
+    `lastWriter` y `lastWriteAt` intactos).
+- `__tests__/syncEngine.wm.test.ts` (+1, `synchronize` real): un evento editado
+  tras el primer sync viaja al `pushChanges` como **updated** con
+  `name`/`event_date`/`venue` nuevos y `last_writer`, nunca como `created`.
+
+### Evidencia (2026-12-19)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **82/82** (sin regresión) |
+| `npm run test:sync:wm` | **39/39** (antes 35; +4) |
+| `npm run test:rls` (PGlite) | **49/49** (sin regresión) |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** (sin regresión) |
+| `npm run test:rls:pg` | no ejecutado: el contenedor no trae PostgreSQL y este hito no cambia esquema ni migraciones |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- `audit_logs` no se sincroniza al cliente (es server-side).
+- `venue_lat`/`venue_lng` siguen sin edición desde la UI (solo el texto del
+  venue).

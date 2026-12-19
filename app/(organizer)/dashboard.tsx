@@ -73,6 +73,95 @@ const inputStyle = {
   color: '#E6EDF3',
 } as const;
 
+// HITO 17: edición del evento raíz (nombre, fecha y venue) desde la UI live.
+// `eventDate` viaja como fecha local a mediodía para no correrse de día por zona.
+function formatDateInput(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function parseDateInput(value: string): Date | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!match) return null;
+  const [, year, month, day] = match;
+  const y = Number(year);
+  const m = Number(month);
+  const d = Number(day);
+  const date = new Date(y, m - 1, d, 12);
+  if (date.getFullYear() !== y || date.getMonth() !== m - 1 || date.getDate() !== d) return null;
+  return date;
+}
+
+function LiveEventEditor() {
+  const { eventId, events, updateEvent } = useLiveDB();
+  const event = events.find((e) => e.id === eventId);
+  const [name, setName] = useState(event?.name ?? '');
+  const [dateText, setDateText] = useState(event ? formatDateInput(event.eventDate) : '');
+  const [venue, setVenue] = useState(event?.venue ?? '');
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  if (!event) return null;
+
+  const onSave = async () => {
+    setFormError(null);
+    setSaved(false);
+    const eventDate = parseDateInput(dateText);
+    if (!eventDate) {
+      setFormError('Fecha inválida: usá AAAA-MM-DD');
+      return;
+    }
+    setSaving(true);
+    try {
+      await updateEvent(event.id, { name: name.trim(), eventDate, venue: venue.trim() || null });
+      setSaved(true);
+    } catch (e) {
+      setFormError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <View style={{ marginTop: 16 }}>
+      <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>EVENTO</Text>
+      <TextInput
+        placeholder="Nombre del evento"
+        value={name}
+        onChangeText={(value) => {
+          setName(value);
+          setSaved(false);
+        }}
+        style={inputStyle}
+      />
+      <TextInput
+        placeholder="Fecha (AAAA-MM-DD)"
+        value={dateText}
+        onChangeText={(value) => {
+          setDateText(value);
+          setSaved(false);
+        }}
+        style={inputStyle}
+      />
+      <TextInput
+        placeholder="Venue (vacío para limpiar)"
+        value={venue}
+        onChangeText={(value) => {
+          setVenue(value);
+          setSaved(false);
+        }}
+        style={inputStyle}
+      />
+      <Button title={saving ? 'Guardando…' : 'Guardar evento'} onPress={onSave} disabled={saving} />
+      {saved ? <Text style={{ fontFamily: 'monospace', color: '#3FB950' }}>Evento actualizado</Text> : null}
+      {formError ? <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>{formError}</Text> : null}
+    </View>
+  );
+}
+
 // HITO 12/13: alta de invitados, proveedores, nodos y presupuesto desde la UI live.
 // Escribe contra WatermelonDB (offline-first); el syncEngine lo empuja después.
 function LiveBudgetAmountRow({
@@ -697,6 +786,7 @@ function DashboardLive() {
       demo={false}
       actions={
         <>
+          <LiveEventEditor key={eventId} />
           <LiveCreateForms />
           <LiveManagePanel />
         </>

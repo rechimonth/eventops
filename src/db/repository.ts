@@ -87,6 +87,45 @@ export async function createEvent(db: Database, input: NewEventInput, writer?: s
   );
 }
 
+export interface UpdateEventInput {
+  name?: string;
+  eventDate?: Date;
+  /** `null` limpia el venue; `undefined` deja el valor actual. */
+  venue?: string | null;
+}
+
+/**
+ * Edita el evento raíz. Solo valida los campos enviados contra los valores ya
+ * guardados, así un cambio parcial (p. ej. solo el venue) no exige reenviar
+ * nombre y fecha. `ownerId`, `mode` y `guestCount` no se tocan desde acá.
+ */
+export async function updateEvent(
+  db: Database,
+  eventId: string,
+  input: UpdateEventInput,
+  writer?: string,
+): Promise<EventModel> {
+  const event = await db.get<EventModel>('events').find(eventId);
+
+  const name = input.name === undefined ? event.name : input.name.trim();
+  if (!name) throw new Error('El evento necesita un nombre');
+
+  const eventDate = input.eventDate ?? event.eventDate;
+  if (!(eventDate instanceof Date) || Number.isNaN(eventDate.getTime())) {
+    throw new Error('El evento necesita una fecha válida');
+  }
+
+  return db.write(async () =>
+    event.update((e) => {
+      e.name = name;
+      e.eventDate = eventDate;
+      if (input.venue !== undefined) e.venue = normalizeOptionalText(input.venue);
+      e.lastWriteAt = now();
+      if (writer !== undefined) e.lastWriter = writer;
+    }),
+  );
+}
+
 export interface NewGuestInput {
   eventId: string;
   fullName: string;

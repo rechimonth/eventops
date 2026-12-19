@@ -63,6 +63,69 @@ describe('repositorio live (WatermelonDB)', () => {
     expect(ev.lastWriteAt).toBeGreaterThan(0);
   });
 
+  test('updateEvent edita nombre, fecha y venue y registra el writer', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(
+      db,
+      { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000), venue: 'Salón viejo', guestCount: 80 },
+      'u1',
+    );
+    const newDate = new Date(2027, 4, 15, 12);
+
+    const updated = await repo.updateEvent(
+      db,
+      ev.id,
+      { name: '  Boda de Ana  ', eventDate: newDate, venue: '  Estancia La Paz  ' },
+      'u2',
+    );
+
+    expect(updated.id).toBe(ev.id);
+    expect(updated.name).toBe('Boda de Ana');
+    expect(updated.eventDate.getTime()).toBe(newDate.getTime());
+    expect(updated.venue).toBe('Estancia La Paz');
+    // Campos que no forman parte de la edición quedan intactos.
+    expect(updated.ownerId).toBe('u1');
+    expect(updated.mode).toBe('zen');
+    expect(updated.guestCount).toBe(80);
+    expect(updated.lastWriter).toBe('u2');
+    expect(updated.lastWriteAt).toBeGreaterThan(0);
+  });
+
+  test('updateEvent parcial no pisa nombre/fecha y limpia venue con null', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(
+      db,
+      { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000), venue: 'Salón' },
+      'u1',
+    );
+
+    const renamed = await repo.updateEvent(db, ev.id, { name: 'Boda 2027' }, 'u2');
+    expect(renamed.name).toBe('Boda 2027');
+    expect(renamed.eventDate.getTime()).toBe(1000);
+    expect(renamed.venue).toBe('Salón');
+
+    const cleared = await repo.updateEvent(db, ev.id, { venue: null }, 'u2');
+    expect(cleared.name).toBe('Boda 2027');
+    expect(cleared.eventDate.getTime()).toBe(1000);
+    expect(cleared.venue).toBeNull();
+  });
+
+  test('updateEvent rechaza nombre vacío o fecha inválida sin escribir', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) }, 'u1');
+
+    await expect(repo.updateEvent(db, ev.id, { name: '   ' }, 'u2')).rejects.toThrow('nombre');
+    await expect(
+      repo.updateEvent(db, ev.id, { eventDate: new Date(Number.NaN) }, 'u2'),
+    ).rejects.toThrow('fecha');
+
+    const stored = await db.get<EventModel>('events').find(ev.id);
+    expect(stored.name).toBe('Boda');
+    expect(stored.eventDate.getTime()).toBe(1000);
+    expect(stored.lastWriter).toBe('u1');
+    expect(stored.lastWriteAt).toBe(ev.lastWriteAt);
+  });
+
   test('createGuest usa UUID, rsvp pending y se observa por evento', async () => {
     const db = makeDb();
     const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });

@@ -316,4 +316,38 @@ describe('altas de la UI live llegan al push del motor', () => {
       expect((second[table]?.created ?? []).map((r) => r.id)).toEqual([]);
     }
   });
+
+  test('evento raíz editado se empuja como updated con nombre, fecha y venue nuevos', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(
+      db,
+      { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) },
+      'u1',
+    );
+
+    const first = await runSync(db, true);
+    expect((first.events?.created ?? []).map((r) => r.id)).toContain(ev.id);
+
+    const newDate = new Date(2027, 4, 15, 12);
+    await repo.updateEvent(
+      db,
+      ev.id,
+      { name: 'Boda 2027', eventDate: newDate, venue: 'Estancia La Paz' },
+      'u2',
+    );
+
+    const second = await runSync(db, true);
+
+    expect(second.events?.updated ?? []).toEqual([
+      expect.objectContaining({
+        id: ev.id,
+        name: 'Boda 2027',
+        event_date: newDate.getTime(),
+        venue: 'Estancia La Paz',
+        last_writer: 'u2',
+        is_deleted: false,
+      }),
+    ]);
+    expect((second.events?.created ?? []).map((r) => r.id)).not.toContain(ev.id);
+  });
 });
