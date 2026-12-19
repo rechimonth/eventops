@@ -630,4 +630,34 @@ describe('repositorio live (WatermelonDB)', () => {
     // Repetir el borrado (doble toque) no falla.
     await expect(repo.softDeleteRecord(db, 'guests', guest.id)).resolves.toBeUndefined();
   });
+
+  test('createGuest genera un invite_slug aleatorio, único y no derivado del nombre', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const a = await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana' });
+    const b = await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana' });
+
+    expect(a.inviteSlug).toMatch(/^[0-9a-f]{32}$/);
+    expect(b.inviteSlug).toMatch(/^[0-9a-f]{32}$/);
+    expect(a.inviteSlug).not.toBe(b.inviteSlug);
+    // El alfabeto hex no contiene 'n': si el slug se derivara de "Ana",
+    // aparecería; además debe ser más largo que cualquier slug por nombre.
+    expect(a.inviteSlug).not.toContain('ana');
+  });
+
+  test('createGuest respeta un invite_slug explícito válido y rechaza uno inválido sin escribir', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const guest = await repo.createGuest(db, {
+      eventId: ev.id,
+      fullName: 'Ana',
+      inviteSlug: 'slug-explicito-1',
+    });
+    expect(guest.inviteSlug).toBe('slug-explicito-1');
+
+    await expect(
+      repo.createGuest(db, { eventId: ev.id, fullName: 'Beto', inviteSlug: 'bad slug' }),
+    ).rejects.toThrow(/invite_slug/);
+    expect(await db.get('guests').query().fetch()).toHaveLength(1);
+  });
 });

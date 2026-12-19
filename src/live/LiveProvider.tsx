@@ -30,6 +30,7 @@ export interface LiveGuest {
   rsvp_status: string;
   tableId?: string;
   dietary?: string;
+  inviteSlug?: string;
 }
 
 export interface LiveProviderRow {
@@ -128,6 +129,7 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
             rsvp_status: g.rsvp,
             tableId: g.tableId,
             dietary: g.dietary,
+            inviteSlug: g.inviteSlug,
           }))),
         error: fail,
       }),

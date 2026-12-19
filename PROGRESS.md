@@ -1391,3 +1391,77 @@ No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
 - `audit_logs` no se sincroniza al cliente (es server-side).
 - `venue_lat`/`venue_lng` siguen sin edición desde la UI (solo el texto del
   venue).
+
+## HITO 18 — RSVP público con capability slug real: COMPLETADO
+
+### Contexto
+
+`POST /rsvp` identifica al invitado por `invite_slug` (nunca por teléfono) y el
+backend lo trata como una **capability**: quien conoce el slug puede confirmar.
+Pero hasta el HITO 17 ningún invitado creado desde la UI tenía slug:
+
+- `repository.createGuest` no lo generaba (columna opcional y nula);
+- el único helper existente, `inviteSlug(fullName)`, derivaba el slug del nombre
+  (`ana-perez`), o sea era **adivinable** y colisionaba entre homónimos; además
+  no se usaba en ningún lado;
+- no había backfill ni restricción de formato en la base.
+
+Resultado: el RSVP público no podía funcionar para ningún invitado real.
+
+### Implementación
+
+- `src/lib/inviteSlug.ts` (nuevo, puro): `generateInviteSlug()` = 128 bits en
+  hex (32 chars, URL-safe) con `crypto.getRandomValues`; `isValidInviteSlug()`
+  con el mismo formato que valida el backend (`^[A-Za-z0-9_-]{8,64}$`).
+- `src/db/repository.ts`: `createGuest` genera el slug en el dispositivo (existe
+  aunque todavía no haya sincronizado) y acepta `inviteSlug` explícito solo si
+  cumple el formato; uno inválido se rechaza **antes** de escribir.
+- `src/contacts/inviteDistributor.ts`: se elimina `inviteSlug(fullName)` (no se
+  usaba y era adivinable).
+- `src/live/LiveProvider.tsx` + `app/(organizer)/dashboard.tsx`: `LiveGuest`
+  expone `inviteSlug` y la fila live muestra el enlace `RSVP público: /<slug>`.
+- `supabase/migrations/0009_invite_slug_capability.sql` (nueva, aditiva e
+  idempotente):
+  - backfill de slugs nulos/vacíos o fuera de formato con `gen_random_uuid()`
+    (128 bits, sin extensión extra);
+  - dedupe defensivo por si un esquema antiguo no tenía UNIQUE;
+  - `DEFAULT` para que un insert que omita el slug reciba uno (clientes viejos
+    o SQL directo siguen funcionando);
+  - índice único + `CHECK` de formato + `NOT NULL`.
+
+No se tocó `functions/server.ts`, `schema.sql` ni migraciones históricas.
+
+### Pruebas añadidas
+
+- `__tests__/inviteSlug.test.ts` (nuevo, 3): formato 128-bit, 5000 generaciones
+  sin colisión, validación 8..64 URL-safe.
+- `__tests__/repository.wm.test.ts` (+2, WatermelonDB real + LokiJS): dos
+  invitados homónimos reciben slugs distintos y no derivados del nombre; un
+  slug explícito válido se respeta y uno inválido se rechaza sin escribir.
+- `__tests__/syncEngine.wm.test.ts` (+1): el `invite_slug` viaja en el push.
+- `supabase/tests/rls_isolation.mjs` (+7, PGlite con roles reales): filas
+  previas a 0009 con slug nulo/corto se backfillean a 128-bit único; el
+  `DEFAULT` llena un insert sin slug; se rechazan duplicado, `null` explícito y
+  formato no URL-safe; 0003..0009 siguen siendo idempotentes.
+
+### Evidencia (2026-12-19)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **85/85** (antes 82; +3) |
+| `npm run test:sync:wm` | **42/42** (antes 39; +3) |
+| `npm run test:rls` (PGlite) | **56/56** (antes 49; +7) |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** (sin regresión) |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** (0009 aplicada antes de `seed.sql`, que omite el slug y usa el DEFAULT) |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0009` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- El backend `/rsvp` no fija `last_writer` (el trigger 0006 sí actualiza
+  `updated_at`, así que el pull lo ve); es un detalle, no un hueco funcional.
+- `venue_lat`/`venue_lng` siguen sin edición desde la UI.

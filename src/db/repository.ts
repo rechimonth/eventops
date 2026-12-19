@@ -2,6 +2,7 @@ import { Database, Model, Q } from '@nozbe/watermelondb';
 import type { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
 import { newUuid } from '../lib/uuid';
+import { generateInviteSlug, isValidInviteSlug } from '../lib/inviteSlug';
 import { nextProviderStatus, PROVIDER_FLOW, type ProviderStatus } from '../logistics/dispatch';
 import {
   BudgetItemModel,
@@ -133,17 +134,21 @@ export interface NewGuestInput {
   dietary?: string;
   tableId?: string;
   source?: 'contacts' | 'manual' | 'whatsapp';
+  inviteSlug?: string;
 }
 
 export async function createGuest(db: Database, input: NewGuestInput, writer?: string): Promise<GuestModel> {
   const fullName = input.fullName.trim();
   if (!fullName) throw new Error('El invitado necesita un nombre');
+  const inviteSlug = input.inviteSlug ?? generateInviteSlug();
+  if (!isValidInviteSlug(inviteSlug)) throw new Error('invite_slug inválido');
   const guests = db.get<GuestModel>('guests');
   return db.write(async () =>
     guests.create((g) => {
       g._raw.id = newUuid();
       g.eventId = input.eventId;
       g.fullName = fullName;
+      g.inviteSlug = inviteSlug;
       if (input.phone !== undefined) g.phone = input.phone;
       if (input.dietary !== undefined) g.dietary = input.dietary;
       if (input.tableId !== undefined) g.tableId = input.tableId;

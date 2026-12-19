@@ -103,6 +103,24 @@ await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
 await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
 await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
 
+// HITO 18: filas previas a 0009 con slug nulo y con slug corto, para probar el
+// backfill de la migración (no solo el DEFAULT).
+const legacyOwner = randomUUID();
+const legacyEvent = randomUUID();
+const legacyNullGuest = randomUUID();
+const legacyShortGuest = randomUUID();
+await db.query(
+  `insert into public.events (id, owner_id, name, event_date) values ($1, $2, 'Legacy', now())`,
+  [legacyEvent, legacyOwner],
+);
+await db.query(
+  `insert into public.guests (id, event_id, full_name, invite_slug) values
+     ($1, $3, 'Legacy null', null),
+     ($2, $3, 'Legacy short', 'ana')`,
+  [legacyNullGuest, legacyShortGuest, legacyEvent],
+);
+await db.exec(readSql('supabase/migrations/0009_invite_slug_capability.sql'));
+
 async function as(role, userId, fn) {
   await db.exec('reset role');
   const claims = userId ? JSON.stringify({ sub: userId, role }) : '';
@@ -425,6 +443,54 @@ ok(
   'update ignores a client-supplied past updated_at',
 );
 
+// HITO 18: capability slug del RSVP público (0009).
+const legacySlugs = await rows(
+  'select invite_slug from public.guests where event_id = $1 order by full_name',
+  [legacyEvent],
+);
+ok(legacySlugs.length === 2, '0009 keeps both legacy guests');
+ok(
+  legacySlugs.every((r) => /^[0-9a-f]{32}$/.test(r.invite_slug)),
+  '0009 backfills null and short invite_slug with 128-bit hex',
+);
+ok(
+  new Set(legacySlugs.map((r) => r.invite_slug)).size === 2,
+  '0009 backfilled invite_slug values are unique',
+);
+
+const defaulted = await rows(
+  `insert into public.guests (event_id, full_name) values ($1, 'Default slug') returning invite_slug`,
+  [legacyEvent],
+);
+ok(
+  /^[0-9a-f]{32}$/.test(defaulted[0].invite_slug),
+  '0009 fills invite_slug by default when the insert omits it',
+);
+await rejects(
+  () =>
+    db.query(
+      `insert into public.guests (event_id, full_name, invite_slug) values ($1, 'Dup', 'slug-a-1')`,
+      [legacyEvent],
+    ),
+  '0009 rejects a duplicate invite_slug',
+);
+await rejects(
+  () =>
+    db.query(
+      `insert into public.guests (event_id, full_name, invite_slug) values ($1, 'Null', null)`,
+      [legacyEvent],
+    ),
+  '0009 rejects an explicit null invite_slug',
+);
+await rejects(
+  () =>
+    db.query(
+      `insert into public.guests (event_id, full_name, invite_slug) values ($1, 'Bad', 'bad slug')`,
+      [legacyEvent],
+    ),
+  '0009 rejects a non-URL-safe invite_slug',
+);
+
 let idempotent = true;
 try {
   await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
@@ -433,10 +499,11 @@ await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.s
   await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
 await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
 await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
+  await db.exec(readSql('supabase/migrations/0009_invite_slug_capability.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0008 can be applied twice (idempotent)');
+ok(idempotent, '0003..0009 can be applied twice (idempotent)');
 
 await db.close();
 

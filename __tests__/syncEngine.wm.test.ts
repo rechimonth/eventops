@@ -350,4 +350,17 @@ describe('altas de la UI live llegan al push del motor', () => {
     ]);
     expect((second.events?.created ?? []).map((r) => r.id)).not.toContain(ev.id);
   });
+
+  test('el invite_slug del invitado viaja en el push', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) }, 'u1');
+    const guest = await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana' }, 'u1');
+
+    const pushed = await runSync(db, true);
+    const created = (pushed.guests.created ?? []).find((r) => r.id === guest.id);
+
+    expect(created).toBeDefined();
+    expect(created?.invite_slug).toBe(guest.inviteSlug);
+    expect(created?.invite_slug).toMatch(/^[0-9a-f]{32}$/);
+  });
 });

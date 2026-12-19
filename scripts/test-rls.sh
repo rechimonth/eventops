@@ -75,6 +75,7 @@ admin_psql "$DB_NAME" -f supabase/migrations/0005_timeline_provider_tenant_guard
 admin_psql "$DB_NAME" -f supabase/migrations/0006_server_updated_at.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0007_cursor_indexes.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0008_audit_all_entities.sql >/dev/null
+admin_psql "$DB_NAME" -f supabase/migrations/0009_invite_slug_capability.sql >/dev/null
 
 echo "[rls] cargando fixtures (2 inquilinos)"
 admin_psql "$DB_NAME" -f supabase/tests/seed.sql >/dev/null

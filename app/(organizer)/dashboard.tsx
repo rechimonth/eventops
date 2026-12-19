@@ -475,6 +475,11 @@ function LiveGuestRow({
         {guest.full_name} · {guest.rsvp_status}
         {guest.tableId ? ` · mesa ${guest.tableId}` : ''}
       </Text>
+      {guest.inviteSlug ? (
+        <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#555' }}>
+          RSVP público: /{guest.inviteSlug}
+        </Text>
+      ) : null}
       <View style={{ flexDirection: 'row', alignItems: 'center' }}>
         <TextInput
           placeholder="Nombre"
