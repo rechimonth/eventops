@@ -277,4 +277,43 @@ describe('altas de la UI live llegan al push del motor', () => {
     // La edición no debe reenviarse como alta.
     expect((second.timeline_nodes?.created ?? []).map((r) => r.id)).not.toContain(node.id);
   });
+
+  test('invitado, proveedor e ítem editados se empujan como updated', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) }, 'u1');
+    const guest = await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana', phone: '+54911' }, 'u1');
+    const provider = await repo.createProvider(
+      db,
+      { eventId: ev.id, name: 'Foto Luz', category: 'Fotografía' },
+      'u1',
+    );
+    const item = await repo.createBudgetItem(db, { eventId: ev.id, concept: 'Salón', amount: 100 }, 'u1');
+
+    // Primer sync: nacen como created y quedan 'synced' en local.
+    const first = await runSync(db, true);
+    expect((first.guests?.created ?? []).map((r) => r.id)).toContain(guest.id);
+    expect((first.providers?.created ?? []).map((r) => r.id)).toContain(provider.id);
+    expect((first.budget_items?.created ?? []).map((r) => r.id)).toContain(item.id);
+
+    await repo.updateGuest(db, guest.id, { fullName: 'Ana Gómez', phone: '+54922' }, 'u2');
+    await repo.updateProvider(db, provider.id, { name: 'Foto Norte', category: 'Foto' }, 'u2');
+    await repo.updateBudgetItem(db, item.id, { concept: 'Salón principal', taxRate: 0.105 }, 'u2');
+
+    const second = await runSync(db, true);
+
+    expect(second.guests?.updated ?? []).toEqual([
+      expect.objectContaining({ id: guest.id, full_name: 'Ana Gómez', phone: '+54922', last_writer: 'u2' }),
+    ]);
+    expect(second.providers?.updated ?? []).toEqual([
+      expect.objectContaining({ id: provider.id, name: 'Foto Norte', category: 'Foto', last_writer: 'u2' }),
+    ]);
+    expect(second.budget_items?.updated ?? []).toEqual([
+      expect.objectContaining({ id: item.id, concept: 'Salón principal', amount: 100, tax_rate: 0.105, last_writer: 'u2' }),
+    ]);
+
+    // Ninguna edición se reenvía como alta.
+    for (const table of ['guests', 'providers', 'budget_items'] as const) {
+      expect((second[table]?.created ?? []).map((r) => r.id)).toEqual([]);
+    }
+  });
 });

@@ -151,6 +151,47 @@ export async function confirmGuestRsvp(
   );
 }
 
+/** Texto opcional: `null` limpia el campo, `''`/espacios también; `undefined` no lo toca. */
+function normalizeOptionalText(value: string | null): string | undefined {
+  if (value === null) return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+export interface UpdateGuestInput {
+  fullName?: string;
+  /** `null` limpia el teléfono; `undefined` deja el valor actual. */
+  phone?: string | null;
+  /** `null` limpia la restricción dietaria; `undefined` deja el valor actual. */
+  dietary?: string | null;
+}
+
+/**
+ * Edita un invitado ya cargado. Solo se validan los campos enviados, así que un
+ * cambio parcial (p. ej. solo el teléfono) no exige reenviar el nombre ni pisa
+ * mesa/RSVP. Registra el reloj LWW y el writer.
+ */
+export async function updateGuest(
+  db: Database,
+  guestId: string,
+  input: UpdateGuestInput,
+  writer?: string,
+): Promise<GuestModel> {
+  const guest = await db.get<GuestModel>('guests').find(guestId);
+  const fullName = input.fullName === undefined ? guest.fullName : input.fullName.trim();
+  if (!fullName) throw new Error('El invitado necesita un nombre');
+
+  return db.write(async () =>
+    guest.update((g) => {
+      g.fullName = fullName;
+      if (input.phone !== undefined) g.phone = normalizeOptionalText(input.phone);
+      if (input.dietary !== undefined) g.dietary = normalizeOptionalText(input.dietary);
+      g.lastWriteAt = now();
+      if (writer !== undefined) g.lastWriter = writer;
+    }),
+  );
+}
+
 export interface NewProviderInput {
   eventId: string;
   name: string;
@@ -189,6 +230,41 @@ export async function createProvider(
       if (input.dependsOn !== undefined) p.dependsOn = input.dependsOn;
       p.qrToken = input.qrToken ?? `QR-${newUuid()}`;
       p.isDeleted = false;
+      p.lastWriteAt = now();
+      if (writer !== undefined) p.lastWriter = writer;
+    }),
+  );
+}
+
+export interface UpdateProviderInput {
+  name?: string;
+  category?: string;
+  /** `null` limpia el teléfono; `undefined` deja el valor actual. */
+  phone?: string | null;
+}
+
+/**
+ * Edita un proveedor ya cargado (nombre, categoría, teléfono). No toca estado de
+ * despacho, agenda, dependencias ni QR: esos se gobiernan por sus propias
+ * operaciones. Parcial y con reloj LWW + writer.
+ */
+export async function updateProvider(
+  db: Database,
+  providerId: string,
+  input: UpdateProviderInput,
+  writer?: string,
+): Promise<ProviderModel> {
+  const provider = await db.get<ProviderModel>('providers').find(providerId);
+  const name = input.name === undefined ? provider.name : input.name.trim();
+  if (!name) throw new Error('El proveedor necesita un nombre');
+  const category = input.category === undefined ? provider.category : input.category.trim();
+  if (!category) throw new Error('El proveedor necesita una categoría');
+
+  return db.write(async () =>
+    provider.update((p) => {
+      p.name = name;
+      p.category = category;
+      if (input.phone !== undefined) p.phone = normalizeOptionalText(input.phone);
       p.lastWriteAt = now();
       if (writer !== undefined) p.lastWriter = writer;
     }),
@@ -400,23 +476,52 @@ export async function createBudgetItem(
   );
 }
 
+export interface UpdateBudgetItemInput {
+  concept?: string;
+  amount?: number;
+  taxRate?: number;
+}
+
+/**
+ * Edita un ítem de presupuesto (concepto, monto, alícuota) de forma parcial. Los
+ * campos no enviados conservan su valor; todos los enviados se validan.
+ */
+export async function updateBudgetItem(
+  db: Database,
+  itemId: string,
+  input: UpdateBudgetItemInput,
+  writer?: string,
+): Promise<BudgetItemModel> {
+  const item = await db.get<BudgetItemModel>('budget_items').find(itemId);
+  const concept = input.concept === undefined ? item.concept : input.concept.trim();
+  if (!concept) throw new Error('El ítem de presupuesto necesita un concepto');
+  const amount = input.amount ?? item.amount;
+  if (!Number.isFinite(amount) || amount < 0) {
+    throw new Error('El monto debe ser un número mayor o igual a cero');
+  }
+  const taxRate = input.taxRate ?? item.taxRate;
+  if (!Number.isFinite(taxRate) || taxRate < 0) {
+    throw new Error('La alícuota debe ser un número mayor o igual a cero');
+  }
+
+  return db.write(async () =>
+    item.update((b) => {
+      b.concept = concept;
+      b.amount = amount;
+      b.taxRate = taxRate;
+      b.lastWriteAt = now();
+      if (writer !== undefined) b.lastWriter = writer;
+    }),
+  );
+}
+
 export async function setBudgetItemAmount(
   db: Database,
   itemId: string,
   amount: number,
   writer?: string,
 ): Promise<BudgetItemModel> {
-  if (!Number.isFinite(amount) || amount < 0) {
-    throw new Error('El monto debe ser un número mayor o igual a cero');
-  }
-  const item = await db.get<BudgetItemModel>('budget_items').find(itemId);
-  return db.write(async () =>
-    item.update((b) => {
-      b.amount = amount;
-      b.lastWriteAt = now();
-      if (writer !== undefined) b.lastWriter = writer;
-    }),
-  );
+  return updateBudgetItem(db, itemId, { amount }, writer);
 }
 
 /** Tablas que la UI puede borrar con tombstone (no incluye `audit_logs`: es server-side). */

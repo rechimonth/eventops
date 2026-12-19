@@ -3,7 +3,7 @@ import { View, Text, ScrollView, Button, TextInput } from 'react-native';
 import { useEventStore } from '../../src/store/useEventStore';
 import { isMockMode } from '../../src/lib/env';
 import { MockProvider, useMockDB } from '../../src/mocks/MockProvider';
-import { LiveProvider, useLiveDB } from '../../src/live/LiveProvider';
+import { LiveProvider, useLiveDB, type LiveBudgetRow, type LiveGuest, type LiveProviderRow } from '../../src/live/LiveProvider';
 import { GanttChart } from '../../src/components/GanttChart';
 import { BudgetBoard } from '../../src/components/BudgetBoard';
 import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
@@ -355,6 +355,166 @@ function LiveTimelineNodeRow({
   );
 }
 
+// HITO 16: edición de registros ya cargados (invitado, proveedor, ítem de
+// presupuesto). Cada fila guarda solo los campos editados; el resto (mesa, RSVP,
+// estado de despacho, monto) conserva su valor.
+function LiveGuestRow({
+  guest,
+  tableValue,
+  onChangeTable,
+  onSave,
+  onAssign,
+  onConfirm,
+  onDelete,
+  busy,
+}: {
+  guest: LiveGuest;
+  tableValue: string;
+  onChangeTable: (value: string) => void;
+  onSave: (input: { fullName: string; phone: string | null }) => Promise<void>;
+  onAssign: () => Promise<void>;
+  onConfirm: () => Promise<void>;
+  onDelete: () => Promise<void>;
+  busy: boolean;
+}) {
+  const [fullName, setFullName] = useState(guest.full_name);
+  const [phone, setPhone] = useState(guest.phone ?? '');
+  const confirmed = guest.rsvp_status === 'confirmed';
+  return (
+    <View style={{ marginVertical: 6 }}>
+      <Text style={{ fontFamily: 'monospace' }}>
+        {guest.full_name} · {guest.rsvp_status}
+        {guest.tableId ? ` · mesa ${guest.tableId}` : ''}
+      </Text>
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <TextInput
+          placeholder="Nombre"
+          value={fullName}
+          onChangeText={setFullName}
+          style={{ ...inputStyle, flex: 2, marginVertical: 0 }}
+        />
+        <TextInput
+          placeholder="Teléfono"
+          value={phone}
+          onChangeText={setPhone}
+          style={{ ...inputStyle, flex: 2, marginVertical: 0 }}
+        />
+        <Button
+          title="Guardar"
+          disabled={busy || fullName.trim() === ''}
+          onPress={() => onSave({ fullName: fullName.trim(), phone: phone.trim() || null })}
+        />
+      </View>
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <TextInput
+          placeholder="Mesa"
+          value={tableValue}
+          onChangeText={onChangeTable}
+          style={{ ...inputStyle, flex: 1, marginVertical: 0 }}
+        />
+        <Button title="Asignar" disabled={busy || tableValue.trim() === ''} onPress={onAssign} />
+        <Button title={confirmed ? 'Confirmado' : 'Confirmar'} disabled={busy || confirmed} onPress={onConfirm} />
+        <Button title="Borrar" disabled={busy} onPress={onDelete} />
+      </View>
+    </View>
+  );
+}
+
+function LiveProviderEditRow({
+  provider,
+  onSave,
+  onDelete,
+  busy,
+}: {
+  provider: LiveProviderRow;
+  onSave: (input: { name: string; category: string; phone: string | null }) => Promise<void>;
+  onDelete: () => Promise<void>;
+  busy: boolean;
+}) {
+  const [name, setName] = useState(provider.name);
+  const [category, setCategory] = useState(provider.category);
+  const [phone, setPhone] = useState(provider.phone ?? '');
+  const canSave = name.trim() !== '' && category.trim() !== '';
+  return (
+    <View style={{ marginVertical: 6 }}>
+      <Text style={{ fontFamily: 'monospace' }}>
+        {provider.name} · {provider.category} · {provider.status}
+      </Text>
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <TextInput
+          placeholder="Nombre"
+          value={name}
+          onChangeText={setName}
+          style={{ ...inputStyle, flex: 2, marginVertical: 0 }}
+        />
+        <TextInput
+          placeholder="Categoría"
+          value={category}
+          onChangeText={setCategory}
+          style={{ ...inputStyle, flex: 2, marginVertical: 0 }}
+        />
+        <TextInput
+          placeholder="Teléfono"
+          value={phone}
+          onChangeText={setPhone}
+          style={{ ...inputStyle, flex: 2, marginVertical: 0 }}
+        />
+        <Button
+          title="Guardar"
+          disabled={busy || !canSave}
+          onPress={() => onSave({ name: name.trim(), category: category.trim(), phone: phone.trim() || null })}
+        />
+        <Button title="Borrar" disabled={busy} onPress={onDelete} />
+      </View>
+    </View>
+  );
+}
+
+function LiveBudgetEditRow({
+  item,
+  onSave,
+  onDelete,
+  busy,
+}: {
+  item: LiveBudgetRow;
+  onSave: (input: { concept: string; taxRate: number }) => Promise<void>;
+  onDelete: () => Promise<void>;
+  busy: boolean;
+}) {
+  const [concept, setConcept] = useState(item.concept);
+  const [taxPercent, setTaxPercent] = useState(String(Math.round(item.taxRate * 1000) / 10));
+  const taxRate = Number(taxPercent) / 100;
+  const canSave = concept.trim() !== '' && Number.isFinite(taxRate) && taxRate >= 0;
+  return (
+    <View style={{ marginVertical: 6 }}>
+      <Text style={{ fontFamily: 'monospace' }}>
+        {item.concept} · ${item.amount}
+      </Text>
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <TextInput
+          placeholder="Concepto"
+          value={concept}
+          onChangeText={setConcept}
+          style={{ ...inputStyle, flex: 2, marginVertical: 0 }}
+        />
+        <TextInput
+          placeholder="IVA %"
+          value={taxPercent}
+          onChangeText={setTaxPercent}
+          keyboardType="numeric"
+          style={{ ...inputStyle, flex: 1, marginVertical: 0 }}
+        />
+        <Button
+          title="Guardar"
+          disabled={busy || !canSave}
+          onPress={() => onSave({ concept: concept.trim(), taxRate })}
+        />
+        <Button title="Borrar" disabled={busy} onPress={onDelete} />
+      </View>
+    </View>
+  );
+}
+
 // HITO 14: gestión de lo ya cargado — asignar mesa, confirmar RSVP y borrar.
 // El borrado es local (tombstone) y el syncEngine lo propaga como soft delete;
 // la UI nunca emite un DELETE remoto.
@@ -366,6 +526,9 @@ function LiveManagePanel() {
     budget,
     assignTable,
     confirmRsvp,
+    updateGuest,
+    updateProvider,
+    updateBudgetItem,
     updateTimelineNode,
     moveTimelineNode,
     deleteRecord,
@@ -397,63 +560,36 @@ function LiveManagePanel() {
       ) : (
         guests.map((g) => {
           const tableValue = tables[g.id] ?? g.tableId ?? '';
-          const confirmed = g.rsvp_status === 'confirmed';
           return (
-            <View key={g.id} style={{ marginVertical: 6 }}>
-              <Text style={{ fontFamily: 'monospace' }}>
-                {g.full_name} · {g.rsvp_status}
-                {g.tableId ? ` · mesa ${g.tableId}` : ''}
-              </Text>
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                <TextInput
-                  placeholder="Mesa"
-                  value={tableValue}
-                  onChangeText={(v) => setTableInput(g.id, v)}
-                  style={{ ...inputStyle, flex: 1, marginVertical: 0 }}
-                />
-                <Button
-                  title="Asignar"
-                  disabled={busy !== null || tableValue.trim() === ''}
-                  onPress={() =>
-                    run(`table:${g.id}`, () => assignTable(g.id, tableValue.trim()))
-                  }
-                />
-                <Button
-                  title={confirmed ? 'Confirmado' : 'Confirmar'}
-                  disabled={busy !== null || confirmed}
-                  onPress={() => run(`rsvp:${g.id}`, () => confirmRsvp(g.id))}
-                />
-                <Button
-                  title="Borrar"
-                  disabled={busy !== null}
-                  onPress={() => run(`del:${g.id}`, () => deleteRecord('guests', g.id))}
-                />
-              </View>
-            </View>
+            <LiveGuestRow
+              key={g.id}
+              guest={g}
+              tableValue={tableValue}
+              onChangeTable={(v) => setTableInput(g.id, v)}
+              onSave={(input) => run(`edit-guest:${g.id}`, () => updateGuest(g.id, input))}
+              onAssign={() => run(`table:${g.id}`, () => assignTable(g.id, tableValue.trim()))}
+              onConfirm={() => run(`rsvp:${g.id}`, () => confirmRsvp(g.id))}
+              onDelete={() => run(`del:${g.id}`, () => deleteRecord('guests', g.id))}
+              busy={busy !== null}
+            />
           );
         })
       )}
 
       <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>
-        BAJA DE PROVEEDORES
+        EDICIÓN DE PROVEEDORES
       </Text>
       {providers.length === 0 ? (
         <Text style={{ fontFamily: 'monospace' }}>Sin proveedores todavía</Text>
       ) : (
         providers.map((p) => (
-          <View
+          <LiveProviderEditRow
             key={p.id}
-            style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
-          >
-            <Text style={{ fontFamily: 'monospace', flex: 1 }}>
-              {p.name} · {p.category}
-            </Text>
-            <Button
-              title="Borrar"
-              disabled={busy !== null}
-              onPress={() => run(`del:${p.id}`, () => deleteRecord('providers', p.id))}
-            />
-          </View>
+            provider={p}
+            onSave={(input) => run(`edit-provider:${p.id}`, () => updateProvider(p.id, input))}
+            onDelete={() => run(`del:${p.id}`, () => deleteRecord('providers', p.id))}
+            busy={busy !== null}
+          />
         ))
       )}
 
@@ -478,25 +614,19 @@ function LiveManagePanel() {
       )}
 
       <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>
-        BAJA DE ÍTEMS DE PRESUPUESTO
+        EDICIÓN DE ÍTEMS DE PRESUPUESTO
       </Text>
       {budget.length === 0 ? (
         <Text style={{ fontFamily: 'monospace' }}>Sin ítems todavía</Text>
       ) : (
         budget.map((b) => (
-          <View
+          <LiveBudgetEditRow
             key={b.id}
-            style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
-          >
-            <Text style={{ fontFamily: 'monospace', flex: 1 }}>
-              {b.concept} · ${b.amount}
-            </Text>
-            <Button
-              title="Borrar"
-              disabled={busy !== null}
-              onPress={() => run(`del:${b.id}`, () => deleteRecord('budget_items', b.id))}
-            />
-          </View>
+            item={b}
+            onSave={(input) => run(`edit-budget:${b.id}`, () => updateBudgetItem(b.id, input))}
+            onDelete={() => run(`del:${b.id}`, () => deleteRecord('budget_items', b.id))}
+            busy={busy !== null}
+          />
         ))
       )}
 

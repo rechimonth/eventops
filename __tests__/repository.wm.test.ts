@@ -386,6 +386,128 @@ describe('repositorio live (WatermelonDB)', () => {
     expect(rows[0].amount).toBe(250);
   });
 
+  test('updateGuest edita nombre y teléfono sin tocar mesa/RSVP y registra writer', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const guest = await repo.createGuest(
+      db,
+      { eventId: ev.id, fullName: 'Ana', phone: '+54911', tableId: 'M1' },
+      'u1',
+    );
+    await repo.confirmGuestRsvp(db, guest.id, 'u1');
+
+    const updated = await repo.updateGuest(
+      db,
+      guest.id,
+      { fullName: '  Ana Gómez  ', phone: '+54922' },
+      'u2',
+    );
+
+    expect(updated.fullName).toBe('Ana Gómez');
+    expect(updated.phone).toBe('+54922');
+    expect(updated.tableId).toBe('M1'); // no enviado: se conserva
+    expect(updated.rsvp).toBe('confirmed');
+    expect(updated.lastWriter).toBe('u2');
+    expect(updated.lastWriteAt).toBeGreaterThanOrEqual(guest.lastWriteAt);
+  });
+
+  test('updateGuest limpia teléfono/dietaria con null y rechaza nombre vacío sin escribir', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const guest = await repo.createGuest(
+      db,
+      { eventId: ev.id, fullName: 'Ana', phone: '+54911', dietary: 'Vegana' },
+    );
+
+    const cleared = await repo.updateGuest(db, guest.id, { phone: null, dietary: null });
+    expect(cleared.phone).toBeNull();
+    expect(cleared.dietary).toBeNull();
+
+    await expect(repo.updateGuest(db, guest.id, { fullName: '   ' })).rejects.toThrow(/nombre/);
+
+    const fresh = await db.get<GuestModel>('guests').find(guest.id);
+    expect(fresh.fullName).toBe('Ana');
+  });
+
+  test('updateProvider edita nombre, categoría y teléfono sin tocar estado/QR y registra writer', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const provider = await repo.createProvider(
+      db,
+      { eventId: ev.id, name: 'Foto Luz', category: 'Fotografía' },
+      'u1',
+    );
+
+    const updated = await repo.updateProvider(
+      db,
+      provider.id,
+      { name: '  Foto Norte  ', category: 'Foto', phone: '+54911' },
+      'u2',
+    );
+
+    expect(updated.name).toBe('Foto Norte');
+    expect(updated.category).toBe('Foto');
+    expect(updated.phone).toBe('+54911');
+    expect(updated.status).toBe(provider.status); // no enviado: se conserva
+    expect(updated.qrToken).toBe(provider.qrToken);
+    expect(updated.lastWriter).toBe('u2');
+    expect(updated.lastWriteAt).toBeGreaterThanOrEqual(provider.lastWriteAt);
+  });
+
+  test('updateProvider rechaza nombre o categoría vacíos sin escribir', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const provider = await repo.createProvider(
+      db,
+      { eventId: ev.id, name: 'Foto Luz', category: 'Fotografía' },
+    );
+
+    await expect(repo.updateProvider(db, provider.id, { name: '   ' })).rejects.toThrow(/nombre/);
+    await expect(repo.updateProvider(db, provider.id, { category: '' })).rejects.toThrow(/categoría/);
+
+    const fresh = await db.get<ProviderModel>('providers').find(provider.id);
+    expect(fresh.name).toBe('Foto Luz');
+    expect(fresh.category).toBe('Fotografía');
+  });
+
+  test('updateBudgetItem edita concepto y alícuota sin tocar el monto y registra writer', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const item = await repo.createBudgetItem(
+      db,
+      { eventId: ev.id, concept: 'Salón', amount: 100 },
+      'u1',
+    );
+
+    const updated = await repo.updateBudgetItem(
+      db,
+      item.id,
+      { concept: '  Salón principal  ', taxRate: 0.105 },
+      'u2',
+    );
+
+    expect(updated.concept).toBe('Salón principal');
+    expect(updated.amount).toBe(100); // no enviado: se conserva
+    expect(updated.taxRate).toBeCloseTo(0.105);
+    expect(updated.lastWriter).toBe('u2');
+    expect(updated.lastWriteAt).toBeGreaterThanOrEqual(item.lastWriteAt);
+  });
+
+  test('updateBudgetItem rechaza concepto vacío, monto y alícuota inválidos sin escribir', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const item = await repo.createBudgetItem(db, { eventId: ev.id, concept: 'Salón', amount: 100 });
+
+    await expect(repo.updateBudgetItem(db, item.id, { concept: '   ' })).rejects.toThrow(/concepto/);
+    await expect(repo.updateBudgetItem(db, item.id, { amount: -1 })).rejects.toThrow(/monto/i);
+    await expect(repo.updateBudgetItem(db, item.id, { taxRate: -0.1 })).rejects.toThrow(/alícuota/);
+
+    const fresh = await db.get<BudgetItemModel>('budget_items').find(item.id);
+    expect(fresh.concept).toBe('Salón');
+    expect(fresh.amount).toBe(100);
+    expect(fresh.taxRate).toBeCloseTo(0.21);
+  });
+
   test('assignGuestTable recorta la mesa, registra writer y rechaza mesa vacía', async () => {
     const db = makeDb();
     const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });

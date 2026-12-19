@@ -1,6 +1,6 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-18
+Actualizado: 2026-12-19
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
@@ -1252,3 +1252,78 @@ No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
 - Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
   `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
 - `audit_logs` no se sincroniza al cliente (es server-side).
+
+## HITO 16 — Edición de invitados, proveedores e ítems de presupuesto desde la UI live: COMPLETADO
+
+Ejecución 2026-12-19. El entorno inició correctamente (no fue
+`SKIPPED — Preparing environment`). Se recuperó `openhands/eventops-sync-hardening`
+@ `b5e4462` (HITOS 1–15) y se continuó sobre esa misma rama; no se creó otra ni se
+tocó `main`. `node_modules` faltaba en el clon: se instaló una sola vez con
+`npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps`.
+
+### Defecto real corregido: los registros existentes no se podían corregir
+
+Hasta el HITO 15 la UI live permitía crear y borrar invitados, proveedores e
+ítems de presupuesto, y ajustar mesa/RSVP/monto. Un nombre mal escrito, un
+teléfono equivocado, una categoría incorrecta o una alícuota mal cargada
+obligaban a borrar y recrear el registro (perdiendo su identidad y su historial
+de sync). La edición de texto sólo existía para los nodos del cronograma.
+
+### Implementación
+
+- `src/db/repository.ts`:
+  - `updateGuest(db, guestId, input, writer?)` (nuevo): edición **parcial** de
+    `fullName`, `phone`, `dietary`. Sólo valida los campos enviados; `phone`/
+    `dietary` aceptan `null` para limpiar. No toca mesa, RSVP ni `source`.
+  - `updateProvider(db, providerId, input, writer?)` (nuevo): edición parcial de
+    `name`, `category`, `phone`. No toca estado de despacho, agenda,
+    dependencias ni `qr_token`.
+  - `updateBudgetItem(db, itemId, input, writer?)` (nuevo): edición parcial de
+    `concept`, `amount`, `taxRate`.
+  - `setBudgetItemAmount` ahora delega en `updateBudgetItem` (una sola ruta de
+    validación/escritura, mismo comportamiento).
+  - Helper `normalizeOptionalText`: `null`/vacío limpia; `undefined` no toca.
+  - Todas registran `last_write_at = Date.now()` y `last_writer`.
+- `src/live/LiveProvider.tsx`: `updateGuest`, `updateProvider`,
+  `updateBudgetItem` en el contexto `LiveDB`, con `auth.uid()` como writer. Los
+  tipos `LiveGuest`/`LiveProviderRow` ahora exponen `phone`.
+- `app/(organizer)/dashboard.tsx`: filas editables en el panel live —
+  `LiveGuestRow` (nombre + teléfono + mesa/RSVP/borrar), `LiveProviderEditRow`
+  (nombre + categoría + teléfono + borrar) y `LiveBudgetEditRow` (concepto +
+  IVA % + borrar). El modo mock queda intacto.
+
+No hubo cambios de esquema, migraciones ni `functions/server.ts`: todos los
+campos ya existían en `watermelonSchema` (v4), en `mapping.ts` y en Supabase.
+
+### Pruebas añadidas
+
+- `__tests__/repository.wm.test.ts` (+6, WatermelonDB real + LokiJS):
+  - `updateGuest` edita nombre/teléfono y conserva mesa/RSVP, registra writer.
+  - `updateGuest` limpia teléfono/dietaria con `null` y rechaza nombre vacío sin escribir.
+  - `updateProvider` edita nombre/categoría/teléfono y conserva estado/QR, registra writer.
+  - `updateProvider` rechaza nombre/categoría vacíos sin escribir.
+  - `updateBudgetItem` edita concepto/alícuota y conserva el monto, registra writer.
+  - `updateBudgetItem` rechaza concepto vacío, monto y alícuota inválidos sin escribir.
+- `__tests__/syncEngine.wm.test.ts` (+1, `synchronize` real): invitado,
+  proveedor e ítem editados tras el primer sync viajan al `pushChanges` como
+  **updated** (con los nuevos valores y `last_writer`), nunca como `created`.
+
+### Evidencia (2026-12-19)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **82/82** (sin regresión) |
+| `npm run test:sync:wm` | **35/35** (antes 28; +7) |
+| `npm run test:rls` (PGlite) | **49/49** (sin regresión) |
+| `npm run test:rls:pg` / `test:sync:pg` | no ejecutados: el contenedor no trae PostgreSQL y este hito no cambia esquema ni migraciones |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- `audit_logs` no se sincroniza al cliente (es server-side).
+- La UI live aún no edita nombre/fecha/venue del evento raíz.
