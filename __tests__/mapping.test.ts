@@ -87,6 +87,23 @@ describe('localToRemote (Watermelon -> Supabase)', () => {
     expect(remote).not.toHaveProperty('extra');
   });
 
+  test('el reloj de push no pisa last_write_at (reloj LWW de edición)', () => {
+    const pushIso = '2024-06-01T00:00:00.000Z';
+    const remote = localToRemote(
+      'guests',
+      { id: 'g1', full_name: 'Ana', last_write_at: MS },
+      { now: pushIso },
+    );
+    expect(remote.last_write_at).toBe(ISO); // conserva el reloj de edición
+    expect(remote.updated_at).toBe(pushIso); // el cursor sí es del push
+  });
+
+  test('si la fila no trae last_write_at, se usa el reloj de push', () => {
+    const remote = localToRemote('guests', { id: 'g1', full_name: 'Ana' }, { now: ISO });
+    expect(remote.last_write_at).toBe(ISO);
+    expect(remote.updated_at).toBe(ISO);
+  });
+
   test('el soft delete local viaja como is_deleted = true', () => {
     const remote = localToRemote('providers', { id: 'p1', is_deleted: true }, { now: ISO });
     expect(remote.is_deleted).toBe(true);

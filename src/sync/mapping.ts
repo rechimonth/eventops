@@ -109,7 +109,7 @@ export function remoteToLocal(table: SyncTable, row: RawRow): RawRow {
 }
 
 export interface PushClock {
-  now?: string; // ISO string del servidor/cliente para updated_at/last_write_at
+  now?: string; // ISO del push: solo sella `updated_at` (cursor del servidor)
   writer?: string; // auth.uid() para last_writer
 }
 
@@ -128,7 +128,12 @@ export function localToRemote(table: SyncTable, row: RawRow, clock: PushClock = 
   }
   if (clock.now) {
     out.updated_at = clock.now;
-    out.last_write_at = clock.now;
+    // `last_write_at` es el reloj de EDICIÓN (LWW), no el de push: se conserva
+    // el que puso el repositorio al escribir. Pisarlo con el reloj del push
+    // hacía que una edición offline vieja ganara por sincronizar más tarde.
+    if (out.last_write_at === undefined || out.last_write_at === null) {
+      out.last_write_at = clock.now;
+    }
   }
   if (clock.writer !== undefined) out.last_writer = clock.writer;
   return out;

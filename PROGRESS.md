@@ -1687,3 +1687,82 @@ No se aplicaron migraciones; no se tocó `functions/server.ts` ni el backend.
 - El backend `/rsvp` no fija `last_writer`; el trigger 0006 actualiza
   `updated_at`, así que el pull lo ve.
 
+
+## HITO 22 — Last-Write-Wins aplicado en la base: COMPLETADO
+
+### El problema (verificado, no supuesto)
+
+`resolveConflict()` / `pushPull()` (LWW por `last_write_at`) se usaban **solo en
+tests y en `scripts/check-sync.ts`**. El camino real (`fullSync` →
+WatermelonDB `synchronize`) hace `upsert` y el servidor aplicaba en **orden de
+llegada**: una edición offline vieja podía pisar una edición más nueva de otro
+dispositivo. Además, `localToRemote()` pisaba `last_write_at` con el reloj del
+**push**, así que el reloj que decidía el LWW no era el de la edición.
+
+### Archivos
+
+- `supabase/migrations/0011_lww_enforcement.sql` (nuevo, aditivo e idempotente):
+  trigger `BEFORE UPDATE` en las 5 tablas sincronizadas que descarta escrituras
+  con `last_write_at` menor que el almacenado.
+- `src/sync/mapping.ts`: `localToRemote()` conserva el `last_write_at` de la fila
+  (reloj de edición) y usa `clock.now` solo para `updated_at`. Si la fila no
+  trae reloj, cae al del push.
+- `supabase/tests/lww_conflict.mjs` (nuevo, 14 checks, PGlite).
+- `__tests__/mapping.test.ts` (+2) y `__tests__/sync.test.ts` (expectativa
+  corregida: el push ya no pisa el reloj LWW).
+- `package.json` (`test:lww`), `.github/workflows/build.yml` (verify),
+  `scripts/test-rls.sh`, `rls_isolation.mjs` y `sync_two_users.mjs` (0011 en las
+  listas de migraciones, incluida la re-aplicación de idempotencia).
+
+### Reglas del trigger (empate = mismo `last_write_at`)
+
+| Caso | Resultado |
+|---|---|
+| `new < old` | descartar (llegó tarde) |
+| `new = old`, tombstone viejo, fila viva nueva | descartar (no resucita) |
+| `new = old`, tombstone nuevo | aceptar (el borrado gana) |
+| `new = old`, ambas vivas | aceptar (última en llegar) |
+| `new > old` | aceptar (resurrección explícita) |
+| `last_write_at` nulo | cuenta como `epoch` |
+
+`updated_at` sigue siendo autoridad del servidor (0006). El trigger corre
+también para superusuario y `service_role`; el `/rsvp` usa `now()` y gana.
+
+### Evidencia (2026-12-19, PostgreSQL 17 instalado en el entorno)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm run test:lww` | **14/14** (nuevo) |
+| `npm run test:logic` | **107/107** (antes 105; +2 mapping) |
+| `npm run test:rls` (PGlite) | **79/79** |
+| `npm run test:sync:pg` | **40/40** (con 0011 aplicado) |
+| `npm run test:sync:wm` | **46/46** |
+| `npm run test:rls:pg` (PostgreSQL 17 real) | **PASS** (antes no ejecutable: sin PG) |
+| `npx tsc --noEmit` | exit 0 |
+
+### Límites honestos
+
+- LWW es **por fila**, no por campo: el push manda la fila completa.
+- El reloj es del cliente: un dispositivo con el reloj muy adelantado gana
+  siempre. Es el trade-off ya elegido en 0004/0006; corregirlo exige HLC o
+  reloj de servidor por campo.
+- Un empate entre dos escrituras vivas lo gana la última en llegar (no hay
+  desempate por `last_writer`), para no romper la semántica actual del cliente.
+- Una escritura descartada **no** avanza `updated_at`: si el reloj del
+  dispositivo retrocede más que la ventana de solape (5 min), el cliente puede
+  quedarse con su copia local hasta el próximo cambio de esa fila. En el caso
+  normal (offline + edición remota) el pull posterior sí trae la fila remota.
+- El soft delete de `pushChanges` sella `last_write_at` con el reloj del push
+  (Watermelon solo entrega ids en `deleted`, no el reloj del tombstone). Un
+  dispositivo con el reloj atrasado puede ver su borrado rechazado.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- `test:sync:pg` sigue usando PGlite; no hay variante contra PostgreSQL real.
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+- El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).

@@ -70,7 +70,12 @@ flowchart LR
 
 | Comando | Uso |
 |---|---|
-| `npm run test:logic` | Jest: budget + gantt + backoff (corre en CI) |
+| `npm run test:logic` | Jest: lógica pura (budget, gantt, backoff, mapping, LWW, equipo…) |
+| `npm run test:rls` | Aislamiento RLS (PGlite, roles + claims reales) |
+| `npm run test:lww` | Last-Write-Wins aplicado en la base (PGlite) |
+| `npm run test:rls:pg` | RLS sobre PostgreSQL real (clúster temporal o `PGHOST`) |
+| `npm run test:sync:pg` | Sync bidireccional con dos usuarios (PGlite + código real) |
+| `npm run test:sync:wm` | Sync con WatermelonDB real (LokiJS) |
 | `npm run typecheck` | `tsc --noEmit` |
 | `powershell scripts/verify.ps1` | Verificación sin dependencias |
 | `powershell scripts/setup.ps1` | Instalación resiliente |

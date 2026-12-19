@@ -101,6 +101,9 @@ await db.exec(readSql('supabase/migrations/0009_invite_slug_capability.sql'));
 // HITO 20: membresías por evento.
 await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
 
+// HITO 22: LWW aplicado en la base.
+await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
+
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
 async function as(role, userId, fn) {

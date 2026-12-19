@@ -124,6 +124,9 @@ await db.exec(readSql('supabase/migrations/0009_invite_slug_capability.sql'));
 // HITO 20: colaboradores por evento.
 await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
 
+// HITO 22: LWW aplicado en la base.
+await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
+
 async function as(role, userId, fn) {
   await db.exec('reset role');
   const claims = userId ? JSON.stringify({ sub: userId, role }) : '';
@@ -651,10 +654,11 @@ await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
 await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0009_invite_slug_capability.sql'));
   await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
+  await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0010 can be applied twice (idempotent)');
+ok(idempotent, '0003..0011 can be applied twice (idempotent)');
 
 await db.close();
 

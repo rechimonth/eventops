@@ -43,7 +43,8 @@ describe('pushPull bidireccional (LWW)', () => {
     expect(upserts).toHaveLength(1);
     expect(upserts[0].id).toBe('g1');
     expect(upserts[0].updated_at).toBe('2024-02-01T00:00:00.000Z');
-    expect(upserts[0].last_write_at).toBe('2024-02-01T00:00:00.000Z');
+    // El reloj de edición que ganó el LWW es el que se envía; el push no lo pisa.
+    expect(upserts[0].last_write_at).toBe('2024-01-01T00:00:05.000Z');
     expect(upserts[0].last_writer).toBe('u1');
   });
 
