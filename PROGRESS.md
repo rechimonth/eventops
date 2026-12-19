@@ -1628,3 +1628,62 @@ No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
   Watermelon y añadirla a `SYNC_TABLES`.
 - El backend `/rsvp` no fija `last_writer`; el trigger 0006 actualiza
   `updated_at`, así que el pull lo ve.
+
+## HITO 21 — UI de gestión de colaboradores: COMPLETADO
+
+`event_members` y sus RLS ya existían (HITO 20); faltaba la pantalla del
+organizador. Esta entrega es solo cliente: no toca migraciones ni
+`functions/server.ts`.
+
+### Archivos
+
+- `src/lib/members.ts` (nuevo, puro): `EventMember`, `buildMemberPayload`,
+  `parseMemberUserId`, `toEventMember`, `sortMembers`, `isSelf`,
+  `canRemoveMember`, `memberRoleLabel`, `shortUserId`.
+- `src/lib/membersClient.ts` (nuevo): `fetchEventMembers`, `addEventMember`,
+  `setEventMemberRole`, `removeEventMember` contra `event_members` (PostgREST),
+  validando la entrada con `members.ts`.
+- `src/lib/uuid.ts`: nuevo `isUuid` reutilizable.
+- `src/live/LiveMembersPanel.tsx` (nuevo): lista de la plantilla, alta por UUID
+  con rol gestor/staff, cambio de rol, baja y "salir del evento".
+- `app/(organizer)/dashboard.tsx`: monta el panel en modo live.
+- `__tests__/members.test.ts` (nuevo, 14) + `package.json` `test:logic`.
+
+### Decisiones
+
+- `event_members` es plano de control: el panel habla directo con Supabase y
+  requiere conexión. El resto de la app sigue offline-first; no se añadió
+  `event_members` a `SYNC_TABLES` (habría que versionar el esquema Watermelon).
+- El organizador invita por **UUID de usuario** porque los clientes no tienen
+  (ni deben tener) un directorio de `auth.users`. La UI valida el UUID, evita
+  auto-invitación y duplicados antes de llamar a la red.
+- La UI deshabilita acciones según `owner` (comparando `events.owner_id` con la
+  sesión): solo el propietario invita/cambia rol; cualquier miembro puede salir.
+  Las RLS siguen siendo la autoridad final (defensa en profundidad).
+- No se expone el UUID completo en la lista (`shortUserId`).
+
+### Evidencia (2026-12-19)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **105/105** (antes 91; +14) |
+| `npm run test:rls` (PGlite) | **79/79** (sin cambios) |
+| `npm run test:sync:pg` | **40/40** (sin cambios) |
+| `npm run test:sync:wm` | **46/46** (sin cambios) |
+
+No se aplicaron migraciones; no se tocó `functions/server.ts` ni el backend.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0010` a un proyecto Supabase real y reejecutar `test:rls:pg` +
+  `test:sync:pg` allí (prohibido en producción; sin staging disponible aún).
+- Para invitar por email/nombre habría que exponer un directorio de usuarios
+  (edge function con `service_role`) o un flujo de invitación por email; hoy es
+  por UUID.
+- `event_members` no se sincroniza offline: gestionar la plantilla sin conexión
+  exige versionar el esquema Watermelon y añadirla a `SYNC_TABLES`.
+- El backend `/rsvp` no fija `last_writer`; el trigger 0006 actualiza
+  `updated_at`, así que el pull lo ve.
+

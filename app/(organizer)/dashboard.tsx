@@ -4,6 +4,7 @@ import { useEventStore } from '../../src/store/useEventStore';
 import { isMockMode } from '../../src/lib/env';
 import { MockProvider, useMockDB } from '../../src/mocks/MockProvider';
 import { LiveProvider, useLiveDB, type LiveBudgetRow, type LiveGuest, type LiveProviderRow } from '../../src/live/LiveProvider';
+import { LiveMembersPanel } from '../../src/live/LiveMembersPanel';
 import { GanttChart } from '../../src/components/GanttChart';
 import { BudgetBoard } from '../../src/components/BudgetBoard';
 import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
@@ -839,6 +840,7 @@ function DashboardLive() {
           <LiveEventEditor key={eventId} />
           <LiveCreateForms />
           <LiveManagePanel />
+          <LiveMembersPanel key={`members:${eventId}`} />
         </>
       }
     />

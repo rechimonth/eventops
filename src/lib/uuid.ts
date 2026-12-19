@@ -4,6 +4,13 @@
 
 const HEX = '0123456789abcdef';
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Valida el formato canónico de un UUID (cualquier versión), sin distinguir mayúsculas. */
+export function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_RE.test(value.trim());
+}
+
 function fallbackUuid(): string {
   let out = '';
   for (let i = 0; i < 36; i++) {
