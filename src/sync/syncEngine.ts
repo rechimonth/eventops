@@ -11,7 +11,13 @@ import {
   type TableChanges,
 } from './mapping';
 import { buildTablePull } from './pullPlan';
-import { nextWatermark, pullSinceMs } from './cursor';
+import { pullSinceMs } from './cursor';
+import {
+  cappedMaxUpdatedAtMs,
+  makePullPageSource,
+  pullTablePaged,
+  type PullTableQuery,
+} from './pullPager';
 import {
   classifySyncError,
   statusForFailure,
@@ -54,28 +60,30 @@ export async function fullSync(
     await synchronize({
       database,
       pullChanges: async ({ lastPulledAt }): Promise<SyncPullResult> => {
+        const pullStartedAtMs = Date.now();
         const sinceMs = lastPulledAt ?? 0;
         // HITO 8: ventana de solape. `updated_at = now()` no garantiza orden de
         // commit; releer `cursor - overlap` recupera filas que commiteó tarde.
         const windowStartMs = pullSinceMs(sinceMs);
-        const sinceIso = new Date(windowStartMs).toISOString();
         const changes: Record<string, TableChanges> = {};
         let watermark = sinceMs;
 
-        for (const table of SYNC_TABLES) {
-          const base = supabase.from(table).select('*');
-          const query = windowStartMs > 0 ? base.gte('updated_at', sinceIso) : base;
-          const { data, error } = await query;
-          if (error) throw error;
+        // HITO 23: el pull va paginado. Un `select('*')` sin `.range()` se corta
+        // en `db-max-rows` (1000 en Supabase) y el cursor avanzaba por encima de
+        // las filas no recibidas.
+        const source = makePullPageSource(
+          (table) => supabase.from(table) as unknown as PullTableQuery,
+        );
 
-          const rows = (data ?? []) as RawRow[];
+        for (const table of SYNC_TABLES) {
+          const { rows } = await pullTablePaged(table, source, { sinceMs: windowStartMs });
           // `fetchIds()` excluye los borrados locales; buildTablePull los
           // recupera aparte para que el pull no los resucite (ver pullPlan.ts).
           changes[table] = await buildTablePull(table, rows, {
             fetchLocalIds: () => database.get(table).query().fetchIds(),
             fetchDeletedIds: () => database.adapter.getDeletedRecords(table),
           });
-          watermark = nextWatermark(watermark, rows);
+          watermark = Math.max(watermark, cappedMaxUpdatedAtMs(rows, pullStartedAtMs));
         }
 
         return { changes, timestamp: watermark } as SyncPullResult;

@@ -1,6 +1,6 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-19
+Actualizado: 2026-12-20
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
@@ -1762,6 +1762,116 @@ también para superusuario y `service_role`; el `/rsvp` usa `now()` y gana.
 - Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
   `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
 - `test:sync:pg` sigue usando PGlite; no hay variante contra PostgreSQL real.
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+- El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).
+
+## HITO 23 — Pull paginado: fin de la pérdida silenciosa por el tope de filas: COMPLETADO
+
+### El problema (verificado en el código real)
+
+`fullSync().pullChanges` hacía, por cada tabla, `supabase.from(t).select('*')`
+**sin `.range()` y sin `ORDER BY`**. PostgREST —el que expone Supabase— devuelve
+como máximo `db-max-rows` filas por request (1000 por defecto). Con más filas
+que ese tope:
+
+1. la respuesta llegaba truncada y en un orden arbitrario, y
+2. el cursor avanzaba a `nextWatermark(...)` = `max(updated_at)` de esa página.
+
+Si la página truncada incluía una fila reciente, el cursor saltaba por encima
+de las filas no recibidas y **no se volvían a pedir nunca**: el espejo local
+quedaba incompleto de forma permanente y silenciosa. Es el peor fallo posible en
+un ERP offline-first: el usuario ve una lista incompleta y nada lo advierte.
+
+El mismo `select('*')` sin paginar estaba en `pushPull()` (`src/db/sync.ts`), que
+es el código que ejercitan las suites de integración.
+
+### Archivos
+
+- `src/sync/pullPager.ts` (nuevo, puro):
+  - `pullTablePaged(table, source, { sinceMs, pageSize, maxPages })` — drena la
+    tabla página por página.
+  - `makePullPageSource(queryFor)` — arma la consulta real:
+    `.select('*')` → `.gte('updated_at', cursor)` (solo si hay cursor) →
+    `.order('updated_at', asc)` → `.order('id', asc)` → `.range(from, to)`.
+    Ordenar es obligatorio: sin `ORDER BY` el recorte es arbitrario y la
+    paginación por offset no es estable.
+  - `cappedMaxUpdatedAtMs(rows, pullStartedAtMs)` — acota el avance del cursor.
+- `src/sync/syncEngine.ts`: el pull usa el paginador y la fuente de páginas;
+  `timestamp` = `max(cursor anterior, cappedMaxUpdatedAtMs(...))`.
+- `src/db/sync.ts`: `SyncClient.select(columns, page?)` acepta la ventana
+  (`from`, `to`, `sinceMs`) y `pushPull()` pagina igual que el camino real.
+- `__tests__/pullPager.test.ts` (nuevo, 15), `__tests__/sync.test.ts` (el cliente
+  falso ahora respeta `from`/`to`, como un servidor real).
+- `supabase/tests/sync_two_users.mjs`: el adaptador PGlite emula PostgREST
+  (`order by updated_at, id`, `limit/offset` y un tope `maxRows` configurable,
+  1000 por defecto).
+- `package.json` (`test:logic` incluye el test nuevo), `tsconfig.sync-test.json`
+  (`pullPager.ts` en el build de las suites de integración).
+
+### Decisiones
+
+- **El offset avanza por las filas realmente recibidas** (`from += page.length`)
+  y se corta en la primera página **vacía**, no en la primera corta. Si el tope
+  del servidor es menor que el `pageSize` pedido, una página "corta" no significa
+  fin de tabla; cortar ahí reproduciría el defecto con otro disfraz. Costo: un
+  request extra por tabla.
+- `PULL_PAGE_SIZE = 500`, por debajo del tope de 1000 de Supabase: menos riesgo
+  de payloads grandes y de timeouts.
+- **El cursor no pasa de `pullStartedAtMs`**: una fila escrita mientras el pull
+  ya estaba en curso puede quedar antes del offset actual; al no avanzar más allá
+  del inicio del pull, el próximo pull la relee (con la ventana de solape del
+  HITO 8).
+- Guarda de bucle: `MAX_PULL_PAGES = 20000`; una fuente que no avanza el offset
+  falla con error en vez de colgar la app.
+- Un error de página **aborta** el pull (no devuelve resultado parcial): Watermelon
+  no guarda `lastPulledAt` y el siguiente intento repite la lectura.
+
+### Pruebas
+
+- Unitarias (`pullPager.test.ts`): página corta, múltiples páginas con offsets
+  contiguos, **tope del servidor menor que `pageSize`**, propagación de
+  `sinceMs`, error a mitad de tabla, fuente que no avanza (falla, no cuelga),
+  cursor acotado, forma exacta de la consulta (orden + rango + filtro) y
+  propagación del error del servidor.
+- Integración (`sync_two_users.mjs`, PostgreSQL real vía PGlite + RLS por rol y
+  claims): 1006 invitados de A, control negativo (una lectura sin paginar se
+  corta en 1000), pull completo de las 1006 filas sin duplicados, 4 requests de
+  página, tope del servidor de 200 filas por request y pull incremental con
+  cursor.
+
+### Evidencia (2026-12-20)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **122/122** (antes 107; +15) |
+| `npm run test:rls` (PGlite) | **79/79** |
+| `npm run test:lww` (PGlite) | **14/14** |
+| `npm run test:sync:pg` (PGlite + código real) | **49/49** (antes 40; +9) |
+| `npm run test:sync:wm` (WatermelonDB real) | **46/46** |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** |
+
+Sin migraciones nuevas: 0003..0011 no cambian. No se tocó `functions/server.ts`.
+
+### Límites honestos
+
+- La paginación es por **offset**: si una fila cambia su `updated_at` mientras el
+  pull ya pasó su offset, se mueve a una página posterior y este pull puede no
+  verla. El cursor acotado al inicio del pull más la ventana de solape la releen
+  en el siguiente pull; no es una garantía de consistencia instantánea.
+- El tope de PostgREST se **emula** en los tests (1000 y 200). No se verificó
+  contra un proyecto Supabase real (sigue sin haber staging).
+- `pushChanges` sigue haciendo un request por fila: 1000 filas nuevas = 1000
+  llamadas. No pierde datos, pero es lento; un upsert por lote queda pendiente.
+
+### Pendientes (actualizados)
+
+- `pushChanges` por lote (upsert de N filas por request) para altas masivas.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
 - Invitar por email/nombre: requiere directorio de usuarios (edge function con
   `service_role`) o flujo de invitación por email; hoy es por UUID.
 - `event_members` no se sincroniza offline (plano de control).

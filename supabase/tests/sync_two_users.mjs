@@ -149,14 +149,32 @@ async function upsertRow(table, row) {
 }
 
 // Adaptador SyncClient real sobre PGlite: cada operación corre como el usuario.
-function pgClient(userId, role = 'authenticated') {
+//
+// `maxRows` emula el tope por request de PostgREST (`db-max-rows`, 1000 por
+// defecto en Supabase): la consulta pide una ventana pero el servidor devuelve
+// como mucho ese número de filas. El pull debe paginar para no perder filas.
+function pgClient(userId, role = 'authenticated', options = {}) {
+  const maxRows = Number.isFinite(options.maxRows) ? options.maxRows : 1000;
   return {
     from(table) {
       if (!/^[a-z_]+$/.test(table)) throw new Error(`unsafe table ${table}`);
       return {
-        async select() {
+        async select(_columns, page) {
+          const from = page?.from ?? 0;
+          const requested = page ? page.to - page.from + 1 : maxRows;
+          const limit = Math.max(0, Math.min(requested, maxRows));
+          const sinceMs = page?.sinceMs ?? 0;
+          const where = sinceMs > 0 ? 'where updated_at >= $1' : '';
+          const params = sinceMs > 0 ? [new Date(sinceMs).toISOString()] : [];
           try {
-            const data = await as(role, userId, () => rows(`select * from public.${table}`));
+            const data = await as(role, userId, () =>
+              rows(
+                `select * from public.${table} ${where}
+                 order by updated_at asc, id asc
+                 limit ${limit} offset ${from}`,
+                params,
+              ),
+            );
             return { data, error: null };
           } catch (error) {
             return { data: null, error: pgError(error) };
@@ -174,6 +192,28 @@ function pgClient(userId, role = 'authenticated') {
           }
         },
       };
+    },
+  };
+}
+
+// Envuelve un cliente para contar cuántos requests de lectura hace el pull.
+function countingClient(inner) {
+  const stats = { selectCalls: 0 };
+  return {
+    stats,
+    client: {
+      from(table) {
+        const base = inner.from(table);
+        return {
+          select(columns, page) {
+            stats.selectCalls += 1;
+            return base.select(columns, page);
+          },
+          upsert(input) {
+            return base.upsert(input);
+          },
+        };
+      },
     },
   };
 }
@@ -532,6 +572,56 @@ await rejects(
       { now: T1 },
     ),
   'anon cannot push guests',
+);
+
+// ---- HITO 23: pull paginado (tope de filas por request) -------------------
+// PostgREST devuelve como máximo `db-max-rows` filas por request (1000 en
+// Supabase). Sin paginar, la lectura llega truncada y el cursor avanza por
+// encima de lo no recibido: las filas que faltan no se piden nunca más.
+const BULK = 1001;
+await db.query(
+  `insert into public.guests (id, event_id, full_name, last_write_at)
+   select gen_random_uuid(), $1, 'Bulk ' || i, now()
+   from generate_series(1, $2) i`,
+  [evA, BULK],
+);
+
+const totalA = (
+  await as('authenticated', A, () => rows('select count(*)::int as n from public.guests'))
+)[0].n;
+ok(totalA > 1000, `fixture: A reads ${totalA} guests (> PostgREST default cap)`);
+
+// Control negativo: una lectura de una sola página se corta en el tope.
+const legacyRead = await as('authenticated', A, () =>
+  rows('select id from public.guests order by updated_at asc, id asc limit 1000'),
+);
+ok(
+  legacyRead.length === 1000 && legacyRead.length < totalA,
+  'negative control: a single unpaginated read stops at the 1000-row cap',
+);
+
+const counted = countingClient(pgClient(A));
+const bulkPull = await pushPull(counted.client, 'guests', [], {});
+ok(bulkPull.remote === totalA, `paged pull reads all ${totalA} rows, not just the first page`);
+ok(bulkPull.pulled.length === totalA, 'paged pull hands every row to the local mirror');
+ok(new Set(bulkPull.pulled.map((r) => r.id)).size === totalA, 'no row duplicated across pages');
+ok(counted.stats.selectCalls >= 3, `pull used ${counted.stats.selectCalls} page requests`);
+
+// El tope del servidor puede ser menor que el tamaño de página pedido: el
+// paginador avanza por las filas realmente recibidas, no por el tamaño pedido.
+const capped = countingClient(pgClient(A, 'authenticated', { maxRows: 200 }));
+const cappedPull = await pushPull(capped.client, 'guests', [], {});
+ok(cappedPull.remote === totalA, 'paged pull survives a server cap below the page size');
+ok(
+  cappedPull.pulled.length === totalA,
+  'rows are complete even when the server returns short pages',
+);
+
+// Pull incremental con cursor: sigue drenando todas las páginas.
+const incremental = await pushPull(pgClient(A), 'guests', [], { since: Date.now() - 60_000 });
+ok(
+  incremental.remote === totalA && incremental.pulled.length === totalA,
+  'incremental pull with a cursor still drains every page',
 );
 
 await db.close();

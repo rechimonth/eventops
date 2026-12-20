@@ -11,6 +11,7 @@ import {
   type SyncTable,
 } from '../sync/mapping';
 import { pullSinceMs } from '../sync/cursor';
+import { pullTablePaged, type PullPageSource } from '../sync/pullPager';
 
 export interface SyncRecord {
   id: string;
@@ -31,9 +32,18 @@ export function resolveConflict(local: SyncRecord, remote: SyncRecord): 'local' 
 }
 
 // Cliente mínimo inyectable (Supabase real o fake en tests).
+export interface SelectPageOptions {
+  from: number; // offset inicial (inclusive)
+  to: number; // offset final (inclusive)
+  sinceMs: number; // ventana del cursor; 0 = sin filtro
+}
+
 export interface SyncClient {
   from(table: string): {
-    select(columns: string): Promise<{ data: RawRow[] | null; error: unknown }>;
+    select(
+      columns: string,
+      page?: SelectPageOptions,
+    ): Promise<{ data: RawRow[] | null; error: unknown }>;
     upsert(rows: RawRow[] | RawRow): Promise<{ error: unknown }>;
   };
 }
@@ -69,10 +79,14 @@ export async function pushPull(
   localRows: SyncRecord[],
   options: PushPullOptions = {},
 ): Promise<PushPullResult> {
-  const { data, error } = await client.from(table).select('*');
-  if (error) throw error;
-
-  const remoteRows = (data ?? []) as RawRow[];
+  // HITO 23: se pagina igual que el camino real (syncEngine) para que el tope
+  // de filas por request de PostgREST no trunque la lectura remota.
+  const source: PullPageSource = async (name, request) => {
+    const { data, error } = await client.from(name).select('*', request);
+    if (error) throw error;
+    return (data ?? []) as RawRow[];
+  };
+  const { rows: remoteRows } = await pullTablePaged(table, source);
   const remoteById = new Map(remoteRows.map((r) => [String(r.id), r]));
 
   const toPush: SyncRecord[] = [];
