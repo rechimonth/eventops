@@ -10,5 +10,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["src/db/sync.ts", "src/sync/mapping.ts", "src/sync/syncErrors.ts", "src/sync/pullPager.ts"]
+  "include": ["src/db/sync.ts", "src/sync/mapping.ts", "src/sync/syncErrors.ts", "src/sync/pullPager.ts", "src/sync/pushBatch.ts"]
 }

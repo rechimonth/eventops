@@ -5,6 +5,15 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 24)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `3ad0f6a`
+  (HITOS 1–23 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- Esta ejecución sí dispone de PostgreSQL 17 nativo (`apt-get install postgresql`),
+  así que `npm run test:rls:pg` se ejecutó de verdad: **PASS**.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+
 ## Estado del entorno (ejecución HITO 5)
 
 - OpenHands inició correctamente. No fue un caso `SKIPPED — Preparing environment`.
@@ -1869,6 +1878,91 @@ Sin migraciones nuevas: 0003..0011 no cambian. No se tocó `functions/server.ts`
 ### Pendientes (actualizados)
 
 - `pushChanges` por lote (upsert de N filas por request) para altas masivas.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+- El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).
+
+## HITO 24 — Push por lote: fin del request por fila: COMPLETADO
+
+### El problema (verificado en el código real)
+
+`syncEngine.pushChanges` hacía `supabase.from(t).upsert(row)` **dentro de un
+bucle por fila**. Con altas masivas (importar invitados, sembrar un evento), 1000
+filas nuevas = 1000 requests secuenciales. No perdía datos, pero era lento y
+frágil en redes móviles. `pushPull()` (`src/db/sync.ts`) ya mandaba un array; el
+camino real de la app no.
+
+### Archivos
+
+- `src/sync/pushBatch.ts` (nuevo, puro e inyectable):
+  - `PUSH_BATCH_SIZE = 500` (alineado con el pull, por debajo del tope de payload).
+  - `chunk(items, size)` — parte en lotes; tamaño inválido falla explícito.
+  - `toRemoteRows(table, rows, clock)` — conversión local→remoto + default de
+    `owner_id = auth.uid()` para `events`.
+  - `pushRowsBatched(client, table, rows, opts)` — un `upsert` por lote;
+    devuelve `{ pushed, requests }`.
+- `src/sync/syncEngine.ts`: `pushChanges` usa `pushRowsBatched`. Si un lote falla:
+  - error **reintentable** → se encola el lote completo (cada fila) y se relanza;
+  - error **no reintentable** (RLS/esquema) → no se encola, se relanza para que
+    la UI muestre la causa real (HITO 5).
+- `__tests__/pushBatch.test.ts` (nuevo, 12).
+- `supabase/tests/sync_two_users.mjs`: adaptador `pushBatchClient` (cuenta
+  requests de upsert, aplica cada fila bajo rol/claims) y pruebas de lote.
+- `package.json` (`test:logic` incluye el test nuevo), `tsconfig.sync-test.json`
+  (`pushBatch.ts` en el build de integración).
+
+### Decisiones
+
+- **Un upsert por lote es atómico**: si falla, fallan todas sus filas. Por eso se
+  encola el lote entero, no una fila suelta como antes. No se pierde nada y el
+  reintento es idempotente (upsert por `id`).
+- **Sin filas no hay request**: se evita el `upsert([])` que PostgREST rechaza.
+- **`PUSH_BATCH_SIZE = 500`**: mismo orden que `PULL_PAGE_SIZE`; menos riesgo de
+  payloads grandes/timeouts que un lote de 1000.
+- El soft delete sigue yendo **por id** (Watermelon solo entrega ids en
+  `deleted`); agruparlo con `.in('id', ids)` queda como pendiente.
+- No se tocó `functions/server.ts` ni ninguna migración.
+
+### Pruebas
+
+- Unitarias (`pushBatch.test.ts`): partición exacta/resto/vacío, tamaño inválido,
+  `PUSH_BATCH_SIZE` por defecto, `batchSize` explícito, sellado de `updated_at`
+  preservando `last_write_at`, default de `owner_id` en `events`, fallo
+  reintentable que encola **solo el lote fallido** y aborta, y fallo no
+  reintentable (RLS 42501) que no encola.
+- Integración (`sync_two_users.mjs`, PGlite + RLS real): 1037 invitados subidos
+  en **3 requests** (antes serían 1037), todas las filas persistidas, lote
+  dirigido a otro tenant rechazado por RLS sin persistir ninguna fila, y eventos
+  en lote sin `owner_id` que toman `auth.uid()`.
+
+### Evidencia (2026-12-20)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **134/134** (antes 122; +12) |
+| `npm run test:rls` (PGlite) | **79/79** |
+| `npm run test:lww` (PGlite) | **14/14** |
+| `npm run test:sync:pg` (PGlite + código real) | **56/56** (antes 49; +7) |
+| `npm run test:sync:wm` (WatermelonDB real) | **46/46** |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** |
+
+### Límites honestos
+
+- El upsert masivo de PostgREST exige claves uniformes por lote. Watermelon
+  entrega filas completas, pero no se verificó contra un Supabase real (sin
+  staging). Si una fila llegara con columnas distintas, el lote podría fallar.
+- `PUSH_BATCH_SIZE = 500` es heurístico; el límite real depende del tamaño de
+  fila y del `db-max-rows`/payload del proyecto.
+- El soft delete sigue siendo un request por id.
+
+### Pendientes (actualizados)
+
+- Batch de soft deletes (`.in('id', ids)`), todavía uno por id.
 - Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
 - Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
   `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).

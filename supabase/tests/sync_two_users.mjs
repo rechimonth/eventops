@@ -24,6 +24,7 @@ const require = createRequire(import.meta.url);
 const { pushPull } = require('../../.test-build/src/db/sync.js');
 const { splitRemoteRows } = require('../../.test-build/src/sync/mapping.js');
 const { classifySyncError } = require('../../.test-build/src/sync/syncErrors.js');
+const { pushRowsBatched, PUSH_BATCH_SIZE } = require('../../.test-build/src/sync/pushBatch.js');
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, '..', '..');
@@ -213,6 +214,29 @@ function countingClient(inner) {
             return base.upsert(input);
           },
         };
+      },
+    },
+  };
+}
+
+// HITO 24: cliente de push por lote sobre PGlite. Cada `upsert` es un request;
+// las filas se aplican bajo el rol/claims del usuario para que RLS aplique.
+function pushBatchClient(userId, role = 'authenticated') {
+  const stats = { upsertCalls: 0, rows: 0 };
+  return {
+    stats,
+    client: {
+      async upsert(table, batch) {
+        stats.upsertCalls += 1;
+        stats.rows += batch.length;
+        try {
+          for (const row of batch) {
+            await as(role, userId, () => upsertRow(table, row));
+          }
+          return { error: null };
+        } catch (error) {
+          return { error: pgError(error) };
+        }
       },
     },
   };
@@ -622,6 +646,67 @@ const incremental = await pushPull(pgClient(A), 'guests', [], { since: Date.now(
 ok(
   incremental.remote === totalA && incremental.pulled.length === totalA,
   'incremental pull with a cursor still drains every page',
+);
+
+// ---- HITO 24: push por lote (un upsert por lote, no por fila) --------------
+const BATCH_TOTAL = PUSH_BATCH_SIZE * 2 + 37;
+const batchRows = Array.from({ length: BATCH_TOTAL }, (_, i) =>
+  localGuest(randomUUID(), evA, `Batch ${i}`, T2),
+);
+const pushStats = pushBatchClient(A);
+const batchResult = await pushRowsBatched(pushStats.client, 'guests', batchRows, {
+  now: T2,
+  writer: A,
+});
+ok(batchResult.pushed === BATCH_TOTAL, `batch push uploads all ${BATCH_TOTAL} rows`);
+ok(
+  batchResult.requests === Math.ceil(BATCH_TOTAL / PUSH_BATCH_SIZE),
+  `batch push uses ${batchResult.requests} requests instead of ${BATCH_TOTAL}`,
+);
+ok(pushStats.stats.upsertCalls === batchResult.requests, 'exactly one upsert request per batch');
+const batchStored = await rows(
+  `select count(*)::int as n from public.guests where full_name like 'Batch %'`,
+);
+ok(batchStored[0].n === BATCH_TOTAL, 'every batched row reached the server');
+
+// Un lote dirigido a otro tenant lo rechaza RLS y no persiste ninguna fila.
+const evilIds = [randomUUID(), randomUUID(), randomUUID()];
+const evilBatch = evilIds.map((id, i) => localGuest(id, evB, `Evil ${i}`, T2));
+await rejects(
+  () => pushRowsBatched(pushBatchClient(A).client, 'guests', evilBatch, { now: T2, writer: A }),
+  'a batch aimed at another tenant is rejected by RLS',
+);
+const evilStored = await rows(
+  'select id from public.guests where id in ($1, $2, $3)',
+  evilIds,
+);
+ok(evilStored.length === 0, 'no row from the rejected batch was stored');
+
+// Eventos sin owner_id dentro de un lote toman auth.uid().
+const autoIds = [randomUUID(), randomUUID()];
+const autoEvents = autoIds.map((id, i) => ({
+  id,
+  name: `Auto batch ${i}`,
+  event_date: ms(T2),
+  mode: 'zen',
+  guest_count: 0,
+  is_deleted: false,
+  last_write_at: ms(T2),
+  created_at: ms(T2),
+  updated_at: ms(T2),
+}));
+await pushRowsBatched(pushBatchClient(A).client, 'events', autoEvents, {
+  now: T2,
+  writer: A,
+  userId: A,
+});
+const autoOwners = await rows(
+  'select owner_id from public.events where id in ($1, $2) order by id',
+  autoIds,
+);
+ok(
+  autoOwners.length === 2 && autoOwners.every((r) => r.owner_id === A),
+  'batched events without owner_id default to auth.uid()',
 );
 
 await db.close();

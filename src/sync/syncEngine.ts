@@ -5,11 +5,11 @@ import { SYNC_TABLES } from '../db/watermelonSchema';
 import { supabase } from '../lib/supabase';
 import { enqueueFailed, RetryRecord } from '../sync/RetryQueue';
 import {
-  localToRemote,
   type RawRow,
   type SyncTable,
   type TableChanges,
 } from './mapping';
+import { pushRowsBatched, type PushBatchClient } from './pushBatch';
 import { buildTablePull } from './pullPlan';
 import { pullSinceMs } from './cursor';
 import {
@@ -91,6 +91,10 @@ export async function fullSync(
       pushChanges: async ({ changes }) => {
         const userId = await currentUserId();
         const nowIso = new Date().toISOString();
+        const pushClient: PushBatchClient = {
+          upsert: (table, rows) =>
+            supabase.from(table).upsert(rows) as unknown as Promise<{ error: unknown }>,
+        };
 
         for (const [table, set] of Object.entries(
           changes as Record<string, SyncTableChangeSet>,
@@ -98,31 +102,27 @@ export async function fullSync(
           const typedTable = table as SyncTable;
           const rows = [...(set.created ?? []), ...(set.updated ?? [])];
 
-          for (const raw of rows) {
-            const row = localToRemote(typedTable, raw as RawRow, {
+          // HITO 24: un upsert por lote (no por fila). Un fallo de lote se
+          // encola completo si es reintentable y aborta el push.
+          if (rows.length > 0) {
+            await pushRowsBatched(pushClient, typedTable, rows as RawRow[], {
               now: nowIso,
               writer: userId,
+              userId,
+              onRetriableFailure: async (failedTable, failedRows) => {
+                for (const row of failedRows) {
+                  const rec: RetryRecord = {
+                    id: `${failedTable}:${row.id}:${Date.now()}`,
+                    table: failedTable,
+                    op: 'upsert',
+                    payload: row,
+                    attempts: 0,
+                    nextRetryAt: Date.now(),
+                  };
+                  await enqueueFailed(rec);
+                }
+              },
             });
-            if (typedTable === 'events' && !row.owner_id && userId) {
-              row.owner_id = userId;
-            }
-            const { error } = await supabase.from(typedTable).upsert(row);
-            if (error) {
-              // Un 403/RLS o un esquema desactualizado no se arregla reintentando:
-              // se reporta y Watermelon lo reenvía en el próximo sync.
-              if (classifySyncError(error).retriable) {
-                const rec: RetryRecord = {
-                  id: `${typedTable}:${row.id}:${Date.now()}`,
-                  table: typedTable,
-                  op: 'upsert',
-                  payload: row,
-                  attempts: 0,
-                  nextRetryAt: Date.now(),
-                };
-                await enqueueFailed(rec);
-              }
-              throw error; // corta el push; lo local queda intacto
-            }
           }
 
           // Soft delete: nunca DELETE; se propaga como update { is_deleted: true }.
