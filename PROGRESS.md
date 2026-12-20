@@ -1970,3 +1970,88 @@ camino real de la app no.
   `service_role`) o flujo de invitación por email; hoy es por UUID.
 - `event_members` no se sincroniza offline (plano de control).
 - El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).
+
+## HITO 25 — Soft delete por lote: fin del DELETE por id: COMPLETADO
+
+### El problema (verificado en el código real)
+
+`syncEngine.pushChanges` propagaba los ids en `set.deleted` con un
+`.update({ is_deleted: true, ... }).eq('id', id)` **dentro de un bucle por id**.
+Borrar 1000 invitados = 1000 requests secuenciales. No perdía datos, pero era
+lento y frágil en redes móviles, justo el caso de "vaciar la lista" tras un
+evento.
+
+### Archivos
+
+- `src/sync/pushBatch.ts`:
+  - `DELETE_BATCH_SIZE = 100`. Los ids viajan en la **query string**
+    (`id=in.(...)`), no en el cuerpo; 100 UUID ≈ 3.7 KB de URL, por debajo del
+    límite de headers de PostgREST. Por eso es más chico que el lote de upsert
+    (500, que va en el body).
+  - `uniqueIds(ids)` — quita vacíos y duplicados preservando el orden.
+  - `softDeleteRowsBatched(client, table, ids, opts)` — un
+    `UPDATE ... WHERE id IN (...)` por lote; devuelve `{ deleted, requests }`.
+    Sin ids no hace request. Un fallo reintentable encola el lote completo y
+    relanza; uno no reintentable (RLS) relanza sin encolar.
+- `src/sync/syncEngine.ts`: reemplaza el bucle por id con
+  `softDeleteRowsBatched`; el adaptador usa
+  `supabase.from(t).update(patch).in('id', ids)`. El contrato de la cola no
+  cambia: cada id fallido se sigue encolando como op `soft-delete`.
+- `__tests__/pushBatch.test.ts` (+9).
+- `supabase/tests/sync_two_users.mjs`: adaptador `softDeleteBatchClient` (cuenta
+  requests y aplica el `UPDATE ... IN` bajo rol/claims) + pruebas de lote.
+
+### Decisiones
+
+- **Deduplicar antes de pedir**: `set.deleted` no debería traer repetidos, pero
+  deduplicar es gratis y evita inflar la URL.
+- **Lote más chico que el upsert**: el cuerpo del upsert tolera payloads grandes;
+  la URL no. 100 es conservador y suficiente (207 ids = 3 requests).
+- **Un fallo de lote aborta el push** (igual que el upsert por lote, HITO 24):
+  Watermelon reintenta el push completo; el lote reintentable ya quedó encolado.
+- No se tocó `functions/server.ts` ni ninguna migración.
+
+### Pruebas
+
+- Unitarias (`pushBatch.test.ts`): `uniqueIds` (orden y descarte), tamaño por
+  defecto, `batchSize` explícito, vacío sin request, dedupe (3 ids iguales → 1),
+  patch con `is_deleted`/`updated_at`/`last_write_at`, fallo reintentable que
+  encola **solo el lote fallido** y aborta, y fallo RLS que no encola.
+- Integración (`sync_two_users.mjs`, PGlite + RLS real): 207 invitados
+  soft-deleted en **3 requests**, todos quedan como tombstones con
+  `last_write_at` sellado; un lote dirigido a otro tenant **no modifica** la
+  fila (RLS filtra el UPDATE, 0 filas sin error); ids repetidos colapsan en un
+  request; sin ids no hay request.
+
+### Evidencia (2026-12-20)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **143/143** (antes 134; +9) |
+| `npm run test:rls` (PGlite) | **79/79** |
+| `npm run test:lww` (PGlite) | **14/14** |
+| `npm run test:sync:pg` (PGlite + código real) | **66/66** (antes 56; +10) |
+| `npm run test:sync:wm` (WatermelonDB real) | **46/46** |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** |
+
+Sin migraciones nuevas: 0003..0011 no cambian. No se tocó `functions/server.ts`.
+
+### Límites honestos
+
+- Un `UPDATE` filtrado por RLS afecta **0 filas sin error**: el cliente no
+  puede distinguir "no me pertenece" de "no existe". El borrado de otro tenant
+  no se aplica (verificado), pero tampoco se reporta.
+- `DELETE_BATCH_SIZE = 100` es heurístico; el límite real depende del largo de
+  los ids y del proxy. Los ids son UUID (36 chars), así que el margen es amplio.
+- No se verificó contra un Supabase real (sin staging).
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+- El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).

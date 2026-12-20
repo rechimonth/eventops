@@ -9,7 +9,12 @@ import {
   type SyncTable,
   type TableChanges,
 } from './mapping';
-import { pushRowsBatched, type PushBatchClient } from './pushBatch';
+import {
+  pushRowsBatched,
+  softDeleteRowsBatched,
+  type PushBatchClient,
+  type SoftDeleteClient,
+} from './pushBatch';
 import { buildTablePull } from './pullPlan';
 import { pullSinceMs } from './cursor';
 import {
@@ -125,27 +130,33 @@ export async function fullSync(
             });
           }
 
-          // Soft delete: nunca DELETE; se propaga como update { is_deleted: true }.
-          for (const id of set.deleted ?? []) {
-            const { error } = await supabase
-              .from(typedTable)
-              .update({ is_deleted: true, updated_at: nowIso, last_write_at: nowIso })
-              .eq('id', id);
-            if (error) {
-              // HITO 4: el borrado que falla se encola como op 'soft-delete' para
-              // que el drenaje lo reintente; antes se perdía al abortar el push.
-              if (classifySyncError(error).retriable) {
-                await enqueueFailed({
-                  id: `${typedTable}:${id}:del:${Date.now()}`,
-                  table: typedTable,
-                  op: 'soft-delete',
-                  payload: { id },
-                  attempts: 0,
-                  nextRetryAt: Date.now(),
-                });
-              }
-              throw error; // Watermelon reintenta el push completo
-            }
+          // Soft delete: nunca DELETE; se propaga como update { is_deleted: true }
+          // en lotes por id (HITO 25). Un lote fallido se encola completo si es
+          // reintentable y aborta el push para que Watermelon reintente.
+          const deletedIds = set.deleted ?? [];
+          if (deletedIds.length > 0) {
+            const softDeleteClient: SoftDeleteClient = {
+              softDelete: (target, ids, patch) =>
+                supabase
+                  .from(target)
+                  .update(patch)
+                  .in('id', ids) as unknown as Promise<{ error: unknown }>,
+            };
+            await softDeleteRowsBatched(softDeleteClient, typedTable, deletedIds, {
+              now: nowIso,
+              onRetriableFailure: async (failedTable, failedIds) => {
+                for (const id of failedIds) {
+                  await enqueueFailed({
+                    id: `${failedTable}:${id}:del:${Date.now()}`,
+                    table: failedTable,
+                    op: 'soft-delete',
+                    payload: { id },
+                    attempts: 0,
+                    nextRetryAt: Date.now(),
+                  });
+                }
+              },
+            });
           }
         }
       },

@@ -36,6 +36,91 @@ export interface PushBatchResult {
   requests: number;
 }
 
+// HITO 25: los ids viajan en la query string (`id=in.(...)`), no en el cuerpo,
+// así que el lote es mucho más chico que el de upsert (500). 100 UUID son
+// ~3.7 KB de URL, por debajo del límite de headers de PostgREST.
+export const DELETE_BATCH_SIZE = 100;
+
+export interface SoftDeletePatch {
+  is_deleted: true;
+  updated_at: string;
+  last_write_at: string;
+}
+
+export interface SoftDeleteClient {
+  softDelete(
+    table: SyncTable,
+    ids: string[],
+    patch: SoftDeletePatch,
+  ): Promise<{ error: unknown }>;
+}
+
+export interface SoftDeleteOptions {
+  now: string;
+  batchSize?: number;
+  /** Se invoca solo con errores reintentables, para encolar el lote fallido. */
+  onRetriableFailure?: (
+    table: SyncTable,
+    ids: string[],
+    error: unknown,
+  ) => Promise<void> | void;
+}
+
+export interface SoftDeleteResult {
+  deleted: number;
+  requests: number;
+}
+
+/** Quita ids vacíos y duplicados preservando el orden de aparición. */
+export function uniqueIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of ids) {
+    if (typeof id !== 'string' || id === '' || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+/**
+ * Aplica soft delete a un conjunto de ids en lotes (`UPDATE ... WHERE id IN`).
+ * Sin ids no hay request. Si un lote falla, se encola completo cuando el error
+ * es reintentable y se relanza; un error no reintentable (RLS) se relanza sin
+ * encolar para que la UI muestre la causa.
+ */
+export async function softDeleteRowsBatched(
+  client: SoftDeleteClient,
+  table: SyncTable,
+  ids: readonly string[],
+  options: SoftDeleteOptions,
+): Promise<SoftDeleteResult> {
+  const batchSize = options.batchSize ?? DELETE_BATCH_SIZE;
+  const unique = uniqueIds(ids);
+  const patch: SoftDeletePatch = {
+    is_deleted: true,
+    updated_at: options.now,
+    last_write_at: options.now,
+  };
+
+  let deleted = 0;
+  let requests = 0;
+
+  for (const batch of chunk(unique, batchSize)) {
+    requests += 1;
+    const { error } = await client.softDelete(table, batch, patch);
+    if (error) {
+      if (classifySyncError(error).retriable) {
+        await options.onRetriableFailure?.(table, batch, error);
+      }
+      throw error;
+    }
+    deleted += batch.length;
+  }
+
+  return { deleted, requests };
+}
+
 /** Parte `items` en trozos de `size` (el último puede ser más corto). */
 export function chunk<T>(items: readonly T[], size: number): T[][] {
   if (!Number.isInteger(size) || size <= 0) {

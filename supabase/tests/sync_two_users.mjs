@@ -24,7 +24,12 @@ const require = createRequire(import.meta.url);
 const { pushPull } = require('../../.test-build/src/db/sync.js');
 const { splitRemoteRows } = require('../../.test-build/src/sync/mapping.js');
 const { classifySyncError } = require('../../.test-build/src/sync/syncErrors.js');
-const { pushRowsBatched, PUSH_BATCH_SIZE } = require('../../.test-build/src/sync/pushBatch.js');
+const {
+  pushRowsBatched,
+  softDeleteRowsBatched,
+  PUSH_BATCH_SIZE,
+  DELETE_BATCH_SIZE,
+} = require('../../.test-build/src/sync/pushBatch.js');
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, '..', '..');
@@ -241,6 +246,36 @@ function pushBatchClient(userId, role = 'authenticated') {
     },
   };
 }
+
+// HITO 25: cliente de soft delete por lote sobre PGlite. Emula
+// `.update(patch).in('id', ids)` de PostgREST bajo el rol/claims del usuario.
+function softDeleteBatchClient(userId, role = 'authenticated') {
+  const stats = { softDeleteCalls: 0, ids: 0 };
+  return {
+    stats,
+    client: {
+      async softDelete(table, batchIds, patch) {
+        stats.softDeleteCalls += 1;
+        stats.ids += batchIds.length;
+        const placeholders = batchIds.map((_, i) => `$${i + 4}`).join(', ');
+        try {
+          await as(role, userId, () =>
+            db.query(
+              `update public.${table}
+               set is_deleted = $1, updated_at = $2, last_write_at = $3
+               where id in (${placeholders})`,
+              [patch.is_deleted, patch.updated_at, patch.last_write_at, ...batchIds],
+            ),
+          );
+          return { error: null };
+        } catch (error) {
+          return { error: pgError(error) };
+        }
+      },
+    },
+  };
+}
+
 
 // ---- Fixtures: two independent owners -------------------------------------
 const A = randomUUID();
@@ -707,6 +742,85 @@ const autoOwners = await rows(
 ok(
   autoOwners.length === 2 && autoOwners.every((r) => r.owner_id === A),
   'batched events without owner_id default to auth.uid()',
+);
+
+// ---- HITO 25: soft delete por lote (un UPDATE ... IN por lote) ------------
+const DEL_TOTAL = DELETE_BATCH_SIZE * 2 + 7;
+const delIds = Array.from({ length: DEL_TOTAL }, () => randomUUID());
+await pushRowsBatched(
+  pushBatchClient(A).client,
+  'guests',
+  delIds.map((id, i) => localGuest(id, evA, `Delete ${i}`, T3)),
+  { now: T3, writer: A },
+);
+
+const delStats = softDeleteBatchClient(A);
+const delResult = await softDeleteRowsBatched(delStats.client, 'guests', delIds, { now: T4 });
+ok(delResult.deleted === DEL_TOTAL, `batched soft delete covers all ${DEL_TOTAL} ids`);
+ok(
+  delResult.requests === Math.ceil(DEL_TOTAL / DELETE_BATCH_SIZE),
+  `soft delete uses ${delResult.requests} requests instead of ${DEL_TOTAL}`,
+);
+ok(delStats.stats.softDeleteCalls === delResult.requests, 'exactly one soft-delete request per batch');
+const delStored = await rows(
+  `select count(*)::int as n from public.guests where full_name like 'Delete %' and is_deleted = true`,
+);
+ok(delStored[0].n === DEL_TOTAL, 'every batched id is stored as a tombstone');
+const delStamps = await rows(
+  `select distinct last_write_at from public.guests where full_name like 'Delete %'`,
+);
+ok(
+  delStamps.length === 1 && new Date(delStamps[0].last_write_at).getTime() === ms(T4),
+  'soft delete seals last_write_at with the push clock',
+);
+
+// Un lote dirigido a otro tenant no modifica la fila: RLS filtra el UPDATE y
+// PostgREST responde 0 filas SIN error, así que el cliente no puede distinguirlo.
+const foreignId = randomUUID();
+await pushRowsBatched(
+  pushBatchClient(B).client,
+  'guests',
+  [localGuest(foreignId, evB, 'Foreign B', T3)],
+  { now: T3, writer: B },
+);
+const crossStats = softDeleteBatchClient(A);
+const crossResult = await softDeleteRowsBatched(crossStats.client, 'guests', [foreignId], {
+  now: T4,
+});
+const foreignRow = await rows('select is_deleted from public.guests where id = $1', [foreignId]);
+ok(
+  foreignRow.length === 1 && foreignRow[0].is_deleted === false,
+  "A's batched soft delete does not touch another tenant's row",
+);
+ok(crossResult.requests === 1, 'the cross-tenant request is still attempted');
+
+// Ids repetidos colapsan en un solo request.
+const dedupeId = randomUUID();
+await pushRowsBatched(
+  pushBatchClient(A).client,
+  'guests',
+  [localGuest(dedupeId, evA, 'Dedupe', T3)],
+  { now: T3, writer: A },
+);
+const dedupeStats = softDeleteBatchClient(A);
+const dedupeResult = await softDeleteRowsBatched(
+  dedupeStats.client,
+  'guests',
+  [dedupeId, dedupeId, dedupeId],
+  { now: T4 },
+);
+ok(
+  dedupeResult.deleted === 1 && dedupeResult.requests === 1,
+  'duplicate ids collapse into one soft delete',
+);
+ok(dedupeStats.stats.ids === 1, 'only one id reaches the server');
+
+// Sin ids no hay request.
+const emptyStats = softDeleteBatchClient(A);
+const emptyResult = await softDeleteRowsBatched(emptyStats.client, 'guests', [], { now: T4 });
+ok(
+  emptyResult.requests === 0 && emptyStats.stats.softDeleteCalls === 0,
+  'no ids means no soft-delete request',
 );
 
 await db.close();
