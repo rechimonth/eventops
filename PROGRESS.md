@@ -5,6 +5,15 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 29)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `2ec1b7a`
+  (HITOS 1–28 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- PostgreSQL 17 nativo instalado (`apt-get install postgresql postgresql-contrib`)
+  porque el hito toca SQL: `npm run test:rls:pg` se ejecutó de verdad → **PASS**.
+
 ## Estado del entorno (ejecución HITO 27)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -2405,3 +2414,106 @@ Sin migraciones nuevas. No se tocó `functions/server.ts` ni el esquema.
   `service_role`) o flujo de invitación por email; hoy es por UUID.
 - `event_members` no se sincroniza offline (plano de control).
 - El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).
+
+## HITO 29 — RSVP público autoritativo: `last_writer` y reloj monotónico: COMPLETADO
+
+### El fallo real (no era cosmético)
+
+`/rsvp` hacía un `UPDATE` directo con `last_write_at = now()`. Si el invitado
+había editado su fila desde un dispositivo con el reloj adelantado, el trigger
+LWW de 0011 descartaba el RSVP y el endpoint respondía **404** con 0 filas
+actualizadas: la confirmación del invitado se perdía en silencio. Además el
+`UPDATE` no marcaba `last_writer`, así que la UI no distinguía una confirmación
+pública de una edición local.
+
+### Archivos
+
+- `supabase/migrations/0012_rsvp_public_write.sql` (nuevo, aditivo e idempotente).
+- `functions/server.ts`: `/rsvp` llama a `rsvp_by_slug` por RPC en vez de
+  actualizar la tabla (cambio mínimo, sin reescribir el backend).
+- `supabase/tests/lww_conflict.mjs`: +14 checks del camino público.
+- Lista de migraciones actualizada en los 4 sitios: `scripts/test-rls.sh`,
+  `supabase/tests/rls_isolation.mjs`, `supabase/tests/sync_two_users.mjs` y
+  `supabase/tests/lww_conflict.mjs` (incluida la re-aplicación idempotente).
+
+### Qué hace `rsvp_by_slug(p_slug, p_status, p_dietary)`
+
+- `SECURITY DEFINER` + `set search_path = ''`; tabla siempre cualificada.
+- Solo `service_role` puede ejecutarla: `revoke ... from public/anon/authenticated`
+  y `grant execute ... to service_role`. La app y `anon` nunca la llaman; el
+  backend no expone `service_role` al cliente.
+- Valida `p_status in ('confirmed','declined')`; otro valor → excepción `22023`.
+- Fija `last_write_at = greatest(clock_timestamp(), last_write_at + 1 ms)`:
+  el RSVP gana al reloj del cliente **sin romper LWW** (una edición posterior
+  con reloj mayor sigue ganando, y una anterior se sigue descartando).
+- Fija `last_writer = 'public:rsvp'` para que el cambio se distinga de una
+  edición local.
+- No resucita invitados con `is_deleted = true` ni toca invitados de eventos
+  borrados; devuelve el número de filas actualizadas (0 → 404 en el endpoint).
+- `dietary`: si el payload no lo trae (`null`), conserva el valor guardado; si
+  lo trae, lo recorta a 200 caracteres **en SQL** (antes el recorte vivía solo
+  en el backend).
+
+### Decisiones
+
+- **Función acotada en vez de `UPDATE` abierto.** El backend solo puede cambiar
+  estado/dietario/reloj/autor de la fila del slug; no puede tocar `event_id`,
+  `full_name` ni ningún otro campo, ni hacer un update masivo.
+- **Adelantar 1 ms, no ignorar el reloj del cliente.** Reescribir
+  `last_write_at = now()` dejaría al RSVP perder contra un reloj adelantado;
+  ignorar LWW en el camino público abriría una vía para pisar ediciones. El
+  `greatest(...)` es la única opción que respeta ambas cosas.
+- **`null` conserva el dietario.** Confirmar sin escribir preferencias no debe
+  borrar las que ya estaban cargadas.
+- **`updated_at` sigue siendo del servidor (0006).** El RSVP entra en el pull
+  incremental como cualquier otra escritura.
+
+### Pruebas
+
+`npm run test:lww` → **28/28** (antes 14). Nuevos checks: `anon` y
+`authenticated` no pueden ejecutar la función; actualiza solo la fila del slug;
+respeta un reloj de cliente en 2099 (el bug original daba 0 filas); no toca
+`full_name`; `null` conserva el dietario; recorte a 200; slug inexistente → 0;
+invitado borrado → 0 y sigue borrado; invitado de evento borrado → 0; estado
+inválido → `22023` sin cambios; una edición con reloj anterior al RSVP se
+descarta y una con reloj posterior se aplica; `0011/0012` se pueden aplicar dos
+veces.
+
+### Control negativo
+
+- Cambiando el reloj a `clock_timestamp()` (el comportamiento viejo) fallan
+  **7** checks, incluido el del reloj futuro.
+- Dando `execute` a `authenticated` falla el check de permisos.
+- Restaurado el código: 28/28.
+
+### Evidencia (2026-12-20)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **189/189** |
+| `npm run test:lww` (PGlite) | **28/28** (antes 14) |
+| `npm run test:rls` (PGlite) | **79/79** |
+| `npm run test:sync:pg` (PGlite) | **66/66** |
+| `npm run test:sync:wm` (WatermelonDB real) | **49/49** |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** |
+
+### Límites honestos
+
+- **Orden de despliegue:** hay que aplicar `0012` antes de desplegar el backend
+  nuevo; si el backend arranca sin la función, `/rsvp` devuelve 500 (no pierde
+  datos, pero falla). No hay staging todavía para verificarlo.
+- No hay test HTTP de `functions/server.ts`: el archivo aborta al importarse sin
+  `SUPABASE_URL`/claves, así que el endpoint se verifica por `tsc` + la función
+  SQL; el contrato RPC (`data` escalar) está cubierto por los tests SQL.
+- El invitado no tiene forma de corregir un RSVP con reloj posterior: si otro
+  dispositivo escribe después del RSVP, gana esa escritura (LWW, por diseño).
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0012` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).

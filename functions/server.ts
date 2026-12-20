@@ -156,15 +156,15 @@ app.post('/rsvp', limiter(20), async (req: Request, res: Response) => {
   try {
     const { createClient } = await import('@supabase/supabase-js');
     const sb = createClient(SUPABASE_URL!, SUPABASE_SERVICE_ROLE_KEY!);
-    const diet = String(dietary ?? '').slice(0, 200);
-    const { data, error } = await sb
-      .from('guests')
-      .update({ rsvp_status: status ?? 'confirmed', dietary: diet, last_write_at: new Date().toISOString() })
-      .eq('invite_slug', slug)
-      .eq('is_deleted', false)
-      .select('id');
+    // rsvp_by_slug (0012) valida el estado, fija last_writer y adelanta el reloj
+    // LWW si el invitado editó desde un dispositivo con reloj adelantado.
+    const { data, error } = await sb.rpc('rsvp_by_slug', {
+      p_slug: slug,
+      p_status: status ?? 'confirmed',
+      p_dietary: typeof dietary === 'string' ? dietary.slice(0, 200) : null,
+    });
     if (error) throw error;
-    if (!data?.length) return void res.status(404).json({ ok: false });
+    if (Number(data ?? 0) < 1) return void res.status(404).json({ ok: false });
     res.json({ ok: true });
   } catch {
     res.status(500).json({ ok: false });

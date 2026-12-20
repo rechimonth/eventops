@@ -109,6 +109,7 @@ await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
 
 // HITO 22: LWW aplicado en la base.
 await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
+await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 

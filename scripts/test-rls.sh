@@ -78,6 +78,7 @@ admin_psql "$DB_NAME" -f supabase/migrations/0008_audit_all_entities.sql >/dev/n
 admin_psql "$DB_NAME" -f supabase/migrations/0009_invite_slug_capability.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0010_event_members.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0011_lww_enforcement.sql >/dev/null
+admin_psql "$DB_NAME" -f supabase/migrations/0012_rsvp_public_write.sql >/dev/null
 
 echo "[rls] cargando fixtures (2 inquilinos)"
 admin_psql "$DB_NAME" -f supabase/tests/seed.sql >/dev/null

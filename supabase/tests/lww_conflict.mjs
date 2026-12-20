@@ -1,7 +1,7 @@
 // LWW enforcement tests (HITO 22).
 //
 // Runs real PostgreSQL (PGlite, WASM) with Supabase roles/JWT claims and applies
-// schema.sql + migrations 0002..0011. Proves that the DATABASE, not only the
+// schema.sql + migrations 0002..0012. Proves that the DATABASE, not only the
 // client, resolves Last-Write-Wins on `last_write_at` for the 5 sync tables:
 //
 //   * older writes are discarded (no matter the arrival order),
@@ -9,7 +9,9 @@
 //   * a newer write can resurrect explicitly,
 //   * a null clock counts as epoch,
 //   * INSERT is never filtered,
-//   * it works for the owner, a manager and the service_role (/rsvp) path.
+//   * it works for the owner, a manager and the service_role (/rsvp) path,
+//   * the public RSVP function (0012) is service_role-only, bumps the clock
+//     past a future-dated client clock and marks `last_writer`.
 //
 // Usage: npm run test:lww   (or: node supabase/tests/lww_conflict.mjs)
 
@@ -85,6 +87,7 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
 await db.exec(readSql('supabase/migrations/0009_invite_slug_capability.sql'));
 await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
 await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
+await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
@@ -258,15 +261,125 @@ ok(
   'service_role /rsvp update (server clock) is applied',
 );
 
+// ---- Public RSVP function (0012) ------------------------------------------
+const FAR_FUTURE = '2099-01-01T00:00:00.000Z';
+const slug = 'rsvp-test-slug-001';
+const gR = randomUUID();
+const gDeleted = randomUUID();
+const gDeadEvent = randomUUID();
+const evDead = randomUUID();
+
+await db.query(
+  `insert into public.events (id, owner_id, name, event_date, is_deleted, last_write_at)
+   values ($1, $2, 'Evento borrado', now(), true, $3)`,
+  [evDead, A, T0],
+);
+await db.query(
+  `insert into public.guests (id, event_id, full_name, invite_slug, dietary, last_write_at)
+   values ($1, $2, 'RSVP guest', $3, 'sin sal', $4)`,
+  [gR, evA, slug, FAR_FUTURE],
+);
+await db.query(
+  `insert into public.guests (id, event_id, full_name, invite_slug, is_deleted, last_write_at)
+   values ($1, $2, 'Borrado', 'rsvp-test-slug-deleted', true, $3)`,
+  [gDeleted, evA, T0],
+);
+await db.query(
+  `insert into public.guests (id, event_id, full_name, invite_slug, last_write_at)
+   values ($1, $2, 'Evento muerto', 'rsvp-test-slug-deadevent', $3)`,
+  [gDeadEvent, evDead, T0],
+);
+
+const guestRow = async (id) =>
+  (
+    await rows(
+      'select rsvp_status, dietary, last_writer, last_write_at, full_name, is_deleted from public.guests where id = $1',
+      [id],
+    )
+  )[0];
+
+const callRsvp = (s, status, dietary = null) =>
+  db.query('select public.rsvp_by_slug($1, $2, $3) as n', [s, status, dietary]);
+
+async function deniedTo(role) {
+  try {
+    await as(role, null, () => callRsvp(slug, 'confirmed'));
+    return false;
+  } catch (error) {
+    return /permission denied/i.test(String(error?.message ?? error));
+  }
+}
+
+ok(await deniedTo('anon'), 'anon cannot execute rsvp_by_slug');
+ok(await deniedTo('authenticated'), 'authenticated cannot execute rsvp_by_slug');
+
+const applied = await as('service_role', null, async () => Number((await callRsvp(slug, 'confirmed', 'vegano')).rows[0].n));
+const afterRsvp = await guestRow(gR);
+ok(applied === 1, 'rsvp_by_slug updates the guest matched by slug');
+ok(
+  afterRsvp.rsvp_status === 'confirmed' && afterRsvp.last_writer === 'public:rsvp',
+  'rsvp_by_slug writes the status and marks last_writer',
+);
+ok(
+  new Date(afterRsvp.last_write_at).getTime() > Date.parse(FAR_FUTURE),
+  'RSVP clock overtakes a future-dated client clock (no silent 404)',
+);
+ok(
+  afterRsvp.full_name === 'RSVP guest' && afterRsvp.dietary === 'vegano',
+  'rsvp_by_slug only touches status/dietary/clock/author',
+);
+
+await as('service_role', null, () => callRsvp(slug, 'declined', null));
+ok((await guestRow(gR)).dietary === 'vegano', 'null dietary keeps the stored value');
+
+await as('service_role', null, () => callRsvp(slug, 'confirmed', 'x'.repeat(300)));
+ok((await guestRow(gR)).dietary.length === 200, 'dietary is truncated to 200 chars in SQL');
+
+const unknown = await as('service_role', null, async () => Number((await callRsvp('slug-que-no-existe', 'confirmed')).rows[0].n));
+ok(unknown === 0, 'unknown slug updates nothing');
+
+const deleted = await as('service_role', null, async () =>
+  Number((await callRsvp('rsvp-test-slug-deleted', 'confirmed')).rows[0].n),
+);
+ok(deleted === 0 && (await guestRow(gDeleted)).is_deleted === true, 'soft-deleted guest is not resurrected by RSVP');
+
+const deadEvent = await as('service_role', null, async () =>
+  Number((await callRsvp('rsvp-test-slug-deadevent', 'confirmed')).rows[0].n),
+);
+ok(deadEvent === 0 && (await guestRow(gDeadEvent)).rsvp_status === 'pending', 'guest of a deleted event is not updated');
+
+let invalidStatus = false;
+try {
+  await as('service_role', null, () => callRsvp(slug, 'maybe'));
+} catch (error) {
+  invalidStatus = String(error?.code ?? '') === '22023';
+}
+ok(invalidStatus && (await guestRow(gR)).rsvp_status === 'confirmed', 'invalid status raises 22023 and changes nothing');
+
+// LWW sigue mandando después del RSVP: una edición con reloj mayor gana.
+await as('authenticated', A, () =>
+  db.query('update public.guests set full_name = $1, last_write_at = $2 where id = $3', ['stale', T3, gR]),
+);
+ok((await guestRow(gR)).full_name === 'RSVP guest', 'client write older than the RSVP clock is discarded');
+await as('authenticated', A, () =>
+  db.query('update public.guests set full_name = $1, last_write_at = $2 where id = $3', [
+    'fresco',
+    '2100-01-01T00:00:00.000Z',
+    gR,
+  ]),
+);
+ok((await guestRow(gR)).full_name === 'fresco', 'client write newer than the RSVP clock is applied');
+
 // ---- Idempotent ------------------------------------------------------------
 let idempotent = true;
 try {
   await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
+  await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
 } catch (error) {
   idempotent = false;
   console.error(error);
 }
-ok(idempotent, '0011 can be applied twice (idempotent)');
+ok(idempotent, '0011/0012 can be applied twice (idempotent)');
 
 await db.close();
 

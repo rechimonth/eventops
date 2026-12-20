@@ -126,6 +126,7 @@ await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
 
 // HITO 22: LWW aplicado en la base.
 await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
+await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
 
 async function as(role, userId, fn) {
   await db.exec('reset role');
@@ -658,7 +659,7 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0011 can be applied twice (idempotent)');
+ok(idempotent, '0003..0012 can be applied twice (idempotent)');
 
 await db.close();
 
