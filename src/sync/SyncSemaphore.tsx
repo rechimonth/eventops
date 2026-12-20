@@ -5,6 +5,7 @@ import { useSyncUI, SEMAPHORE } from './useSyncUI';
 import { fullSync } from './syncEngine';
 import {
   asyncStorageRetryStore,
+  compactQueue,
   pendingCount,
   deadLetterCount,
   loadDeadLetters,
@@ -31,6 +32,9 @@ function getSharedLoop(): SyncLoop {
   sharedLoop = createSyncLoop({
     sync: () => fullSync(),
     drain: async () => {
+      // HITO 28: antes de drenar, colapsa entradas heredadas de la misma fila
+      // (una por cada fallo) en una sola, con el payload más nuevo.
+      await compactQueue();
       const result = await drainRetryQueue(asyncStorageRetryStore, client);
       if (result.deadLettered > 0) {
         console.warn(

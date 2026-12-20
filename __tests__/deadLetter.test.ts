@@ -30,11 +30,12 @@ jest.mock('@react-native-async-storage/async-storage', () =>
 const NOW = 5_000_000;
 
 function rec(over: Partial<RetryRecord> = {}): RetryRecord {
+  const id = over.id ?? 'q1';
   return {
-    id: 'q1',
+    id,
     table: 'guests',
     op: 'upsert',
-    payload: { id: 'row-1', full_name: 'Ana' },
+    payload: { id: `row-${id}`, full_name: 'Ana' },
     attempts: 0,
     nextRetryAt: NOW - 1,
     ...over,
@@ -157,7 +158,7 @@ describe('requeue → drenaje real', () => {
 
     expect(result.attempted).toBe(1);
     expect(result.succeeded).toBe(1);
-    expect(calls).toEqual(['upsert:guests:row-1']);
+    expect(calls).toEqual(['upsert:guests:row-a']);
     expect(state.active).toEqual([]);
     expect(state.dead).toEqual([]);
   });

@@ -2292,8 +2292,112 @@ Sin migraciones nuevas (`0003..0011` intactas). No se tocó `functions/server.ts
 
 ### Pendientes (actualizados)
 
-- Dedupe de la cola por fila (`tabla + payload.id`), conservando el payload más
-  nuevo, para no acumular entradas repetidas.
+- ~~Dedupe de la cola por fila (`tabla + payload.id`), conservando el payload más
+  nuevo, para no acumular entradas repetidas.~~ Resuelto en el HITO 28.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+- El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).
+
+## HITO 28 — Dedupe de la cola por fila: COMPLETADO
+
+### Problema real
+
+`syncEngine` encola con id `tabla:fila:timestamp`, que cambia en cada fallo. La
+guarda de `enqueueFailed` comparaba por ese id, así que **nunca coincidía**: la
+misma fila acumulaba una entrada por cada drenaje fallido. El upsert es
+idempotente, pero la cola crecía sin límite (16 intentos por entrada, una entrada
+por intento) y la cuarentena mostraba la misma fila repetida con payloads viejos.
+
+### Archivos
+
+- `src/sync/queueDedupe.ts` (nuevo): lógica pura.
+  - `rowKeyOf(rec)` = `tabla + payload.id` (cae al id de entrada si el payload no
+    trae id, para no colapsar filas desconocidas).
+  - `recordTimeOf(rec)` = `queuedAt`, o el timestamp numérico final del id de
+    entrada (`tabla:fila[:del]:timestamp`) para registros heredados.
+  - `dedupeRecords(records)` → `{ records, removed }`: deja **una entrada por
+    fila**, la más nueva, con el orden original preservado.
+- `src/sync/retryDrain.ts`: `RetryRecord` gana `queuedAt?: number`.
+- `src/sync/RetryQueue.ts`:
+  - `enqueueFailed` fija `queuedAt` y guarda `dedupeRecords([...cola, nueva])`.
+  - `deadLetter` deduplica también la cuarentena (una fila, una entrada).
+  - `compactQueue()`: repara colas heredadas con entradas repetidas.
+- `src/sync/deadLetter.ts`: `requeueDeadLetters` deduplica **por fila**, no por
+  id de entrada. Si la cola activa ya tiene la fila con payload igual o más
+  nuevo, la cuarentena se omite (conserva sus intentos). Si la cuarentena es más
+  nueva, reemplaza a la entrada activa de esa fila.
+- `src/sync/SyncSemaphore.tsx`: el drenaje llama a `compactQueue()` antes de
+  `drainRetryQueue`, incluyendo el drenaje de arranque del bucle.
+
+### Decisiones
+
+- **Gana la operación más nueva, sin importar el tipo.** Un soft-delete posterior
+  descarta el upsert anterior (el servidor solo necesita `is_deleted = true`); un
+  upsert posterior descarta el soft-delete (resucita la fila). Comparar por
+  tipo dejaría dos escrituras contradictorias en la cola.
+- **Reintentar un payload viejo no tiene sentido.** Al colapsar se descartan los
+  intentos acumulados de la entrada anterior: el backoff pertenece al payload,
+  no a la fila.
+- **`queuedAt` primero, sufijo del id después.** Así los registros encolados
+  antes del hito (sin `queuedAt`) se ordenan igual, sin migración.
+- **La reparación es perezosa y en el drenaje.** `compactQueue()` corre al inicio
+  de cada drenaje (incluido el de arranque), así que una cola heredada se
+  arregla en el primer ciclo sin tocar el esquema persistido a mano.
+- **La cuarentena conserva el payload más nuevo** y deja de listar repetidos en
+  el panel del semáforo.
+
+### Pruebas
+
+`__tests__/queueDedupe.test.ts` (15):
+
+- Puro: clave por fila (no por id de entrada); payload sin id no colapsa filas
+  distintas; dos upserts dejan el payload nuevo y reportan el id quitado; filas
+  distintas se conservan en orden; soft-delete posterior manda; upsert posterior
+  resucita; entradas heredadas se ordenan por el sufijo del id; empate → gana la
+  posterior en la lista.
+- AsyncStorage (mock oficial): dos fallos de la misma fila → **1** entrada con el
+  payload nuevo; filas distintas → 3; cuarentena → 1 por fila; `compactQueue`
+  repara una cola heredada (`removed: 1`, segunda pasada `0`); el drenaje real
+  tras compactar hace **una** subida con el payload nuevo; reintentar una
+  cuarentena más nueva reemplaza la entrada activa; si la activa es más nueva,
+  la cuarentena se omite (skipped 1).
+
+`__tests__/deadLetter.test.ts`: los fixtures ahora usan una fila distinta por
+entrada (`row-<id>`), que es lo que esos tests querían expresar. Un test de
+drenaje actualizó su aserción al id de fila resultante.
+
+### Control negativo
+
+Invirtiendo el desempate en `dedupeRecords` (`>` en vez de `<=`), **9 de 15**
+tests fallan, incluidos los de payload nuevo, soft-delete, cola persistida y
+drenaje. Restaurado el código, 15/15. Quitando la deduplicación de
+`enqueueFailed` falla el test de dos fallos de la misma fila.
+
+### Evidencia (2026-12-20)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **189/189** (antes 174; +15) |
+| `npm run test:sync:wm` (WatermelonDB real) | **49/49** |
+
+Sin migraciones nuevas. No se tocó `functions/server.ts` ni el esquema.
+
+### Límites honestos
+
+- La cola se deduplica por fila, pero **no** se fusionan payloads parciales: gana
+  el payload completo más nuevo, no un merge campo a campo.
+- `queuedAt` usa el reloj del dispositivo; en entradas nuevas el orden es el de
+  encolado local, que es justo lo que se quiere para reintentos.
+- La UI de cuarentena se valida con `tsc` y tests de lógica; no se montó en
+  dispositivo (Expo Go no incluye WatermelonDB).
+
+### Pendientes (actualizados)
+
 - Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
 - Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
   `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).

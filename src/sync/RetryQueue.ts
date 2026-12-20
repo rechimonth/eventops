@@ -5,6 +5,7 @@ import {
   discardDeadLetters as discardPure,
   requeueDeadLetters as requeuePure,
 } from './deadLetter';
+import { dedupeRecords } from './queueDedupe';
 
 // HITO 4: cola de reintentos persistente (dead-letter queue) sobre AsyncStorage.
 // Los cambios que fallan NO se pierden: se encolan y el drenaje (retryDrain.ts)
@@ -35,9 +36,13 @@ const saveDead = (q: RetryRecord[]) => writeList(DEAD_KEY, q);
 
 export async function enqueueFailed(rec: RetryRecord) {
   const q = await load();
-  if (!q.find((r) => r.id === rec.id)) q.push(rec);
-  await save(q);
-  return q.length;
+  // HITO 28: una entrada por fila; la nueva reemplaza a las anteriores de la
+  // misma fila (payload viejo + intentos viejos). El id de entrada es distinto
+  // en cada fallo, así que deduplicar por id no bastaba.
+  const candidate: RetryRecord = { ...rec, queuedAt: rec.queuedAt ?? Date.now() };
+  const { records } = dedupeRecords([...q, candidate]);
+  await save(records);
+  return records.length;
 }
 
 // Implementación de RetryStore que consume drainRetryQueue().
@@ -48,12 +53,19 @@ export const asyncStorageRetryStore: RetryStore = {
   reschedule: async (rec) =>
     save((await load()).map((r) => (r.id === rec.id ? rec : r))),
   deadLetter: async (rec) => {
-    const dead = await loadDead();
-    if (!dead.find((r) => r.id === rec.id)) dead.push(rec);
-    await saveDead(dead);
-    await save((await load()).filter((r) => r.id !== rec.id));
+    const [dead, active] = await Promise.all([loadDead(), load()]);
+    const candidate: RetryRecord = { ...rec, queuedAt: rec.queuedAt ?? Date.now() };
+    await saveDead(dedupeRecords([...dead, candidate]).records);
+    await save(active.filter((r) => r.id !== rec.id));
   },
 };
+
+/** HITO 28: repara colas heredadas con varias entradas para la misma fila. */
+export async function compactQueue(): Promise<{ removed: number }> {
+  const { records, removed } = dedupeRecords(await load());
+  if (removed.length > 0) await save(records);
+  return { removed: removed.length };
+}
 
 export async function pendingCount() {
   return (await load()).length;

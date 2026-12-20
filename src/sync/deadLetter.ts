@@ -14,6 +14,7 @@
 // - Descartar exige ids explícitos; no existe un "vaciar todo" implícito.
 
 import type { RetryRecord } from './retryDrain';
+import { recordTimeOf, rowKeyOf } from './queueDedupe';
 
 export interface RequeueResult {
   active: RetryRecord[];
@@ -38,11 +39,10 @@ export function requeueDeadLetters(
   ids?: string[],
 ): RequeueResult {
   const wanted = ids ? new Set(ids) : null;
-  const activeIds = new Set(active.map((r) => r.id));
 
   const requeued: string[] = [];
   const skipped: string[] = [];
-  const nextActive = [...active];
+  let nextActive = [...active];
   const remaining: RetryRecord[] = [];
 
   for (const rec of dead) {
@@ -50,12 +50,23 @@ export function requeueDeadLetters(
       remaining.push(rec);
       continue;
     }
-    if (activeIds.has(rec.id)) {
-      skipped.push(rec.id);
-      remaining.push(rec);
-      continue;
+
+    // HITO 28: la deduplicación es por fila, no por id de entrada. Si la cola
+    // activa ya tiene la misma fila con un payload igual o más nuevo, el
+    // registro en cuarentena no aporta nada y se omite (sus intentos quedan
+    // intactos). Si el de cuarentena es más nuevo, reemplaza al activo.
+    const key = rowKeyOf(rec);
+    const sameRow = nextActive.filter((r) => rowKeyOf(r) === key);
+    if (sameRow.length > 0) {
+      const newestActive = Math.max(...sameRow.map(recordTimeOf));
+      if (newestActive >= recordTimeOf(rec)) {
+        skipped.push(rec.id);
+        remaining.push(rec);
+        continue;
+      }
+      nextActive = nextActive.filter((r) => rowKeyOf(r) !== key);
     }
-    activeIds.add(rec.id);
+
     nextActive.push({ ...rec, attempts: 0, nextRetryAt: now });
     requeued.push(rec.id);
   }

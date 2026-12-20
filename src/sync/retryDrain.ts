@@ -22,6 +22,8 @@ export interface RetryRecord {
   payload: any; // fila completa para 'upsert'; { id } para 'soft-delete'
   attempts: number;
   nextRetryAt: number;
+  /** HITO 28: momento de encolado; desempata dedupe por fila. */
+  queuedAt?: number;
 }
 
 // Almacén de la cola. Lo implementa RetryQueue.ts sobre AsyncStorage.
