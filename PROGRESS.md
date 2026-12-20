@@ -5,6 +5,15 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 27)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `dab85f2`
+  (HITOS 1–26 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (18 s).
+- PostgreSQL nativo no fue necesario: este hito no toca SQL. `test:rls:pg` no se
+  ejecutó (sin cambios de migraciones); sí corrieron las suites PGlite.
+
 ## Estado del entorno (ejecución HITO 24)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -2171,6 +2180,120 @@ Sin migraciones nuevas: `0003..0011` no cambian. No se tocó `functions/server.t
 
 - Recuperación manual de cambios en cuarentena (dead-letter): hoy solo se
   cuentan y se reportan; no hay acción para reintentarlos sin borrar datos.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+- El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).
+
+## HITO 27 — Recuperación de la cuarentena (dead-letter): COMPLETADO
+
+### Problema real
+
+El HITO 4 dejó una cola persistente con cuarentena, pero la cuarentena era un
+callejón sin salida: un cambio que agotaba los 16 intentos (~8 h) quedaba
+listado y contado en el semáforo, y **no existía ninguna acción para
+reintentarlo**. La única función disponible era `clearDeadLetters()`, que
+borraba todo sin devolver nada: exactamente el "descarte en silencio" que el
+propio comentario del módulo decía evitar.
+
+### Archivos
+
+- `src/sync/deadLetter.ts` (nuevo): lógica pura de recuperación.
+  - `requeueDeadLetters(dead, active, now, ids?)` → `{ active, dead, requeued,
+    skipped }`. Reinicia `attempts` a 0 y fija `nextRetryAt = now`; omite (y
+    reporta en `skipped`) cualquier id que ya esté en la cola activa.
+  - `discardDeadLetters(dead, ids)` → `{ dead, discarded }`. Exige ids
+    explícitos; sin ids no descarta nada.
+- `src/sync/RetryQueue.ts`: `requeueDeadLetters(ids?, now)` y
+  `discardDeadLetter(id)` sobre AsyncStorage. Se eliminó `clearDeadLetters()`
+  (descarte masivo silencioso, sin llamadores).
+- `src/sync/syncLoop.ts`: nueva `drainNow()` — drena y refresca conteos sin pull
+  completo, deduplicada por el mismo single-flight que el temporizador.
+- `src/sync/SyncSemaphore.tsx`: la cuarentena pasa a ser accionable. Un toque
+  despliega la lista (tabla · operación · intentos) con **Reintentar** por
+  registro, **Descartar** por registro y **Reintentar todo**. Reintentar
+  encola, refresca la lista y llama a `drainNow()`.
+
+### Decisiones
+
+- **Reintentar reinicia `attempts`.** Sin ese reinicio el registro volvería a
+  caer en cuarentena en el mismo drenaje, porque `due()` filtra
+  `attempts < MAX_ATTEMPTS`. Es el error fácil de cometer y lo cubre un test.
+- **Reintentar no duplica.** Si el id ya está en la cola activa se omite; el
+  registro activo conserva sus intentos y el de cuarentena se queda donde está.
+- **Orden de escritura fail-safe.** Se guarda primero la cola activa y después
+  la cuarentena: si la segunda escritura falla, el registro queda en ambas
+  listas y se reintenta, en vez de desaparecer de las dos.
+- **Descartar es explícito y por registro.** No hay "vaciar todo": perder un
+  cambio es una decisión del usuario, no un efecto colateral.
+- **La UI se despliega solo al tocarla.** El semáforo se monta en el layout y en
+  cuatro sitios del dashboard; un panel siempre visible habría roto esos
+  layouts. Colapsado no ocupa espacio.
+- No se tocó `functions/server.ts`, ni migraciones, ni el esquema local, ni el
+  motor de sync.
+
+### Pruebas
+
+`__tests__/deadLetter.test.ts` (14):
+
+- Puro: reintentar toda la cuarentena deja `attempts: 0` y `nextRetryAt = now`;
+  reintentar un subconjunto conserva el resto; un id ya activo se omite y se
+  reporta; un id inexistente no falla; el payload y `op` se preservan.
+- Integración con el drenaje real:
+  - un registro en cuarentena **no** se drena (0 intentos) — así se demuestra
+    que el problema existía;
+  - tras reintentar, el siguiente drenaje lo sube y sale de la cola;
+  - si vuelve a fallar se reprograma con `attempts: 1` (no cae directo a
+    cuarentena), que es la prueba de que el reinicio funciona.
+- Puro de descarte: solo los ids pedidos; sin ids no hace nada.
+- AsyncStorage real (mock oficial): mover cuarentena → cola activa con
+  `attempts: 0`; reintentar un id puntual; no duplicar si ya está activo (y
+  conservar sus intentos); descartar uno y devolver `false` si no existe.
+
+`__tests__/syncLoop.test.ts` (+2): `drainNow()` drena y publica conteos sin
+sincronizar; dos `drainNow()` concurrentes ejecutan un solo drenaje.
+
+### Control negativo
+
+Quitando el reinicio (`{ ...rec, nextRetryAt: now }` en vez de
+`{ ...rec, attempts: 0, nextRetryAt: now }`), **5 tests fallan**, incluidos los
+dos de drenaje. Restaurado el código, 14/14. Los tests detectan el fallo real,
+no pasan de forma vacía.
+
+### Evidencia (2026-12-20)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **174/174** (antes 158; +16) |
+| `npm run test:rls` (PGlite) | **79/79** |
+| `npm run test:lww` (PGlite) | **14/14** |
+| `npm run test:sync:pg` (PGlite + código real) | **66/66** |
+| `npm run test:sync:wm` (WatermelonDB real) | **49/49** |
+| `npm run test:rls:pg` | no ejecutado: sin cambios de SQL en este hito |
+
+Sin migraciones nuevas (`0003..0011` intactas). No se tocó `functions/server.ts`.
+
+### Límites honestos
+
+- La UI se valida con `tsc` y la lógica con tests; **no** se montó en
+  dispositivo ni dev build. No hay infraestructura de tests de componentes en el
+  repo y no se creó una para este hito.
+- `drainNow()` reintenta de inmediato, pero si la app está offline el intento
+  falla y el registro vuelve al backoff normal (3 min). No hay bypass de red.
+- **Entradas duplicadas por fila:** `syncEngine` encola con id
+  `tabla:fila:timestamp`, así que la misma fila puede acumular varias entradas
+  si falla en drenajes distintos. Reintentar deduplica por id de entrada, no por
+  fila; el upsert es idempotente, pero la cuarentena puede mostrar repetidos.
+  Se deja anotado para un hito propio (dedupe por `tabla + payload.id`).
+
+### Pendientes (actualizados)
+
+- Dedupe de la cola por fila (`tabla + payload.id`), conservando el payload más
+  nuevo, para no acumular entradas repetidas.
 - Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
 - Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
   `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).

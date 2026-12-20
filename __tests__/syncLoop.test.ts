@@ -224,4 +224,42 @@ describe('bucle de sincronización único (HITO 26)', () => {
     expect(syncCalls).toBe(1);
     release();
   });
+
+  // HITO 27: reintentar la cuarentena necesita drenar ya, sin pull completo.
+  test('drainNow drena y refresca conteos sin sincronizar', async () => {
+    const h = harness();
+    const loop = createSyncLoop(h.deps);
+    const release = loop.acquire();
+    await flush();
+    h.calls.length = 0;
+    h.published.length = 0;
+
+    await loop.drainNow();
+
+    expect(h.calls.filter((c) => c === 'drain')).toHaveLength(1);
+    expect(h.calls).not.toContain('sync');
+    expect(h.published).toContainEqual({ pending: 2, dead: 1 });
+    release();
+  });
+
+  test('drainNow concurrente se deduplica con el temporizador', async () => {
+    let drainCalls = 0;
+    const h = harness({
+      drain: async () => {
+        drainCalls += 1;
+        await new Promise((r) => setTimeout(r, 10));
+      },
+      intervalMs: 60_000,
+    });
+    const loop = createSyncLoop(h.deps);
+    const release = loop.acquire();
+    // Espera a que termine el drenaje de arranque antes de contar.
+    await new Promise((r) => setTimeout(r, 30));
+    drainCalls = 0;
+
+    await Promise.all([loop.drainNow(), loop.drainNow()]);
+
+    expect(drainCalls).toBe(1);
+    release();
+  });
 });

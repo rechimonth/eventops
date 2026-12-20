@@ -1,6 +1,10 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { MAX_ATTEMPTS } from './backoff';
 import type { RetryRecord, RetryStore } from './retryDrain';
+import {
+  discardDeadLetters as discardPure,
+  requeueDeadLetters as requeuePure,
+} from './deadLetter';
 
 // HITO 4: cola de reintentos persistente (dead-letter queue) sobre AsyncStorage.
 // Los cambios que fallan NO se pierden: se encolan y el drenaje (retryDrain.ts)
@@ -63,6 +67,35 @@ export async function loadDeadLetters() {
   return loadDead();
 }
 
-export async function clearDeadLetters() {
-  await saveDead([]);
+export interface RequeueSummary {
+  requeued: number;
+  skipped: number;
+}
+
+/**
+ * Devuelve a la cola activa los registros en cuarentena (todos si `ids` se
+ * omite), con `attempts: 0`, para que el próximo drenaje los reintente.
+ */
+export async function requeueDeadLetters(
+  ids?: string[],
+  now: number = Date.now(),
+): Promise<RequeueSummary> {
+  const [dead, active] = await Promise.all([loadDead(), load()]);
+  const result = requeuePure(dead, active, now, ids);
+
+  // La cola activa se escribe primero: si la segunda escritura fallara, el
+  // registro quedaría en ambas listas y el drenaje lo reintentaría, en vez de
+  // desaparecer de las dos.
+  await save(result.active);
+  await saveDead(result.dead);
+
+  return { requeued: result.requeued.length, skipped: result.skipped.length };
+}
+
+/** Descarta un único registro de la cuarentena. Devuelve si existía. */
+export async function discardDeadLetter(id: string): Promise<boolean> {
+  const result = discardPure(await loadDead(), [id]);
+  if (result.discarded.length === 0) return false;
+  await saveDead(result.dead);
+  return true;
 }

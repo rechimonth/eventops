@@ -48,6 +48,11 @@ export interface SyncLoop {
   subscriberCount(): number;
   /** Un ciclo completo (drenaje + sync + conteos), deduplicado. */
   syncNow(): Promise<void>;
+  /**
+   * Solo drena la cola de reintentos y refresca los conteos, sin pull completo.
+   * Lo usa la recuperación de cuarentena para reintentar de inmediato.
+   */
+  drainNow(): Promise<void>;
 }
 
 export const DEFAULT_DRAIN_INTERVAL_MS = 60 * 1000;
@@ -126,6 +131,7 @@ export function createSyncLoop(deps: SyncLoopDeps): SyncLoop {
   return {
     subscriberCount: () => subscribers,
     syncNow,
+    drainNow: () => drainOnce(),
     acquire() {
       subscribers += 1;
       if (subscribers === 1) start();
