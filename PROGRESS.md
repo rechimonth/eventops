@@ -2055,3 +2055,126 @@ Sin migraciones nuevas: 0003..0011 no cambian. No se tocó `functions/server.ts`
   `service_role`) o flujo de invitación por email; hoy es por UUID.
 - `event_members` no se sincroniza offline (plano de control).
 - El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).
+
+## HITO 26 — Un solo bucle de sincronización: COMPLETADO
+
+### El problema (verificado en el código real)
+
+`SyncSemaphore` se monta en **cinco** lugares: `app/_layout.tsx` (todas las
+rutas) y cuatro veces en `app/(organizer)/dashboard.tsx` (cuerpo, carga, error y
+estado sin eventos). La lógica del bucle vivía **dentro del `useEffect` de cada
+instancia**, así que cada montaje abría:
+
+- su propia suscripción a NetInfo,
+- su propio `setInterval` de drenaje,
+- su propio `drainRetryQueue(...)`,
+- su propio `fullSync()`.
+
+En la pantalla de dashboard convivían al menos dos instancias. Cuando NetInfo
+emitía "conectado", ambas llamaban a `fullSync()` a la vez. WatermelonDB aborta
+la segunda con un invariante explícito:
+
+```
+[Sync] Concurrent synchronization is not allowed. More than one synchronize()
+call was running at the same time, and the later one was aborted before
+committing results to local database.
+```
+
+Ese error no es de red ni de RLS, así que `classifySyncError` lo devolvía como
+`unknown` y la UI mostraba un 🔴 genérico, además de descartar el pull que había
+hecho la llamada abortada. En paralelo, dos drenajes simultáneos podían
+reintentar la misma fila dos veces y duplicar requests.
+
+### Archivos
+
+- `src/sync/singleFlight.ts` (nuevo, puro): `createSingleFlight<T>()` deduplica
+  ejecuciones concurrentes. La tarea arranca en un microtask (`Promise.resolve()
+  .then(task)`) para que el lock ya esté tomado cuando empieza; el `finally`
+  libera el lock tanto en éxito como en fallo.
+- `src/sync/syncEngine.ts`: el cuerpo de `fullSync` pasa a `runSync()` y
+  `fullSync()` lo envuelve con un single-flight de módulo. Los llamadores
+  concurrentes comparten la ejecución en vuelo; todos reciben el estado final
+  por una lista de listeners, y cada uno se da de baja en su propio `finally`
+  (sin fugas si un llamador se suma con la sincronización ya en curso).
+- `src/sync/syncLoop.ts` (nuevo, puro e inyectable): coordinador único por
+  proceso. `acquire()` cuenta suscriptores; la primera adquisición abre **una**
+  suscripción de red y **un** temporizador, la última liberación los cierra.
+  `syncNow()` es single-flight; `drainOnce()` también (el temporizador y el ciclo
+  comparten drenaje). El drenaje corre antes del sync, y el ciclo publica
+  `syncing` → resultado → conteos.
+- `src/sync/SyncSemaphore.tsx`: pasa a ser una vista. Mantiene un singleton
+  perezoso (`getSharedLoop()`) con las dependencias reales (Supabase retry
+  client, `fullSync`, NetInfo, `useSyncUI`) y en `useEffect` solo hace
+  `acquire()` / release.
+- `__tests__/singleFlight.test.ts` (5), `__tests__/syncLoop.test.ts` (10),
+  `__tests__/syncConcurrency.wm.test.ts` (3, WatermelonDB real).
+- `package.json`: los tests nuevos entran en `test:logic` y `test:sync:wm`.
+
+### Decisiones
+
+- **Un coordinador por proceso, no por componente.** Quitar los montajes
+  duplicados habría arreglado el síntoma de hoy y dejado la trampa para el
+  próximo `SyncSemaphore`; el refcount hace que montar de más sea inofensivo.
+- **El single-flight devuelve la ejecución en curso.** Un llamador que llega
+  tarde recibe el resultado de la sincronización que ya estaba corriendo, no una
+  segunda. Es lo que se quiere: el estado del servidor es el mismo.
+- **El temporizador solo drena, no sincroniza.** Se mantiene el comportamiento
+  anterior: el pull completo se dispara por evento de red, no cada 60 s.
+- **El drenaje se deduplica aparte del ciclo.** Si el temporizador y una
+  reconexión coinciden, hay un solo `drainRetryQueue`.
+- No se tocó `functions/server.ts`, ni migraciones, ni el esquema local.
+
+### Pruebas
+
+- Unitarias de `singleFlight`: dos y tres llamadas concurrentes ejecutan una
+  sola tarea, `isRunning` refleja el estado, y un rechazo llega a todos los
+  llamadores y libera el lock.
+- Unitarias de `syncLoop`: dos `acquire()` abren una sola suscripción; tres
+  eventos de red seguidos disparan un solo ciclo; el drenaje precede al sync;
+  sin conexión publica `offline` y no sincroniza; un fallo se publica con su
+  causa y no rechaza; un sync que lanza se reporta como `error`; el temporizador
+  drena sin sincronizar; la última liberación apaga red y temporizador; liberar
+  dos veces no deja el contador negativo; `syncNow()` concurrente se deduplica.
+- WatermelonDB real (LokiJS + `synchronize` real):
+  - **control negativo**: dos `synchronize()` concurrentes sobre la misma base
+    → uno rechaza con `/Concurrent synchronization is not allowed/`;
+  - con single-flight → **un solo pull**, ambos llamadores resuelven;
+  - después del ciclo compartido la base sigue sincronizando (lock liberado).
+- **Control negativo del arreglo**: al desactivar el dedupe en
+  `singleFlight.run`, las tres suites nuevas fallan (7 tests); restaurado, 18/18.
+
+### Evidencia (2026-12-20)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **158/158** (antes 143; +15) |
+| `npm run test:rls` (PGlite) | **79/79** |
+| `npm run test:lww` (PGlite) | **14/14** |
+| `npm run test:sync:pg` (PGlite + código real) | **66/66** |
+| `npm run test:sync:wm` (WatermelonDB real) | **49/49** (antes 46; +3) |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | no ejecutado: el entorno no trae PostgreSQL y este hito no toca SQL |
+
+Sin migraciones nuevas: `0003..0011` no cambian. No se tocó `functions/server.ts`.
+
+### Límites honestos
+
+- No se probó en dispositivo ni dev build: el arreglo se valida con la lógica
+  pura, el `synchronize` real de WatermelonDB y el tipo del componente, no con
+  una app montada.
+- El single-flight es por proceso: dos procesos (p. ej. app + headless task) no
+  se coordinan entre sí. WatermelonDB sigue siendo la última barrera.
+- Los montajes duplicados de `SyncSemaphore` se dejaron como estaban (no se
+  cambió UI); ahora comparten bucle, así que el segundo ya no rompe el sync.
+
+### Pendientes (actualizados)
+
+- Recuperación manual de cambios en cuarentena (dead-letter): hoy solo se
+  cuentan y se reportan; no hay acción para reintentarlos sin borrar datos.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+- El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).

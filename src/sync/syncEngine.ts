@@ -29,6 +29,7 @@ import {
   type SyncFailure,
   type SyncFailureStatus,
 } from './syncErrors';
+import { createSingleFlight } from './singleFlight';
 
 // FASE 9/HITO 3: sync() real bidireccional con WatermelonDB.
 // - pullChanges: trae TODAS las tablas (incluida la raíz `events`) desde
@@ -57,10 +58,7 @@ async function currentUserId(): Promise<string | undefined> {
   }
 }
 
-export async function fullSync(
-  onStatus?: (status: SyncStatus, failure?: SyncFailure) => void,
-): Promise<SyncOutcome> {
-  onStatus?.('syncing');
+async function runSync(): Promise<SyncOutcome> {
   try {
     await synchronize({
       database,
@@ -161,7 +159,6 @@ export async function fullSync(
         }
       },
     });
-    onStatus?.('ok');
     return { status: 'ok' };
   } catch (error) {
     // HITO 5: no todo fallo es "offline". Se clasifica la causa real (red, JWT,
@@ -171,7 +168,33 @@ export async function fullSync(
     console.warn(
       `[sync] ${status} (${failure.kind}${failure.code ? ` ${failure.code}` : ''}): ${failure.message}`,
     );
-    onStatus?.(status, failure);
     return { status, failure };
   }
+}
+
+// HITO 26: un solo `synchronize()` a la vez en toda la app. WatermelonDB aborta
+// la segunda llamada concurrente ("Concurrent synchronization is not allowed"),
+// así que las llamadas simultáneas comparten la ejecución en vuelo y cada
+// llamador recibe el estado final.
+const syncFlight = createSingleFlight<SyncOutcome>();
+const statusListeners = new Set<(status: SyncStatus, failure?: SyncFailure) => void>();
+
+export function fullSync(
+  onStatus?: (status: SyncStatus, failure?: SyncFailure) => void,
+): Promise<SyncOutcome> {
+  if (onStatus) {
+    statusListeners.add(onStatus);
+    onStatus('syncing');
+  }
+
+  const run = syncFlight.run(async () => {
+    const outcome = await runSync();
+    for (const listener of statusListeners) listener(outcome.status, outcome.failure);
+    return outcome;
+  });
+
+  if (!onStatus) return run;
+  return run.finally(() => {
+    statusListeners.delete(onStatus);
+  });
 }
