@@ -15,6 +15,7 @@ export default function Layout() {
         <Stack.Screen name="(auth)/login" />
         <Stack.Screen name="(organizer)/dashboard" />
         <Stack.Screen name="(guest)/kiosk" />
+        <Stack.Screen name="invite/[token]" />
       </Stack>
     </ThemeProvider>
     </AuthProvider>

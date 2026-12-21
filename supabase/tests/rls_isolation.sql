@@ -528,6 +528,75 @@ begin
   end;
 end $$;
 
+-- ===========================================================================
+-- HITO 33: invitaciones para personas sin cuenta (0013)
+-- ===========================================================================
+-- A crea una invitación con token fijo para su propio evento.
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"11111111-1111-1111-1111-111111111111","role":"authenticated","email":"owner.a@example.com"}';
+
+insert into public.event_invitations (event_id, email, role, token)
+values ('a0000000-0000-0000-0000-000000000001', 'native.invitee@example.com', 'manager',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+
+do $$
+declare n int;
+begin
+  select count(*) into n from public.event_invitations;
+  if n <> 1 then raise exception 'A: esperaba 1 invitación propia, vio %', n; end if;
+end $$;
+
+-- B no ve las invitaciones de A.
+set local request.jwt.claims = '{"sub":"22222222-2222-2222-2222-222222222222","role":"authenticated","email":"owner.b@example.com"}';
+do $$
+declare n int;
+begin
+  select count(*) into n from public.event_invitations;
+  if n <> 0 then raise exception 'B: fuga de invitaciones de A (%)', n; end if;
+end $$;
+
+-- anon no puede leer la tabla.
+set local role anon;
+set local request.jwt.claims = '';
+do $$
+begin
+  perform count(*) from public.event_invitations;
+  raise exception 'anon pudo leer event_invitations';
+exception when insufficient_privilege then
+  raise notice 'anon: lectura de event_invitations denegada OK';
+end $$;
+
+-- El invitado acepta con el email del JWT y queda como manager del evento.
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"99999999-9999-9999-9999-999999999999","role":"authenticated","email":"native.invitee@example.com"}';
+do $$
+declare r jsonb; n int;
+begin
+  r := public.accept_event_invitation('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+  if r ->> 'status' <> 'accepted' then raise exception 'aceptación: %', r; end if;
+  if r ->> 'role' <> 'manager' then raise exception 'rol aceptado: %', r; end if;
+  select count(*) into n from public.event_members
+   where event_id = 'a0000000-0000-0000-0000-000000000001'
+     and user_id = '99999999-9999-9999-9999-999999999999';
+  if n <> 1 then raise exception 'no se creó la membresía'; end if;
+  select count(*) into n from public.events where id = 'a0000000-0000-0000-0000-000000000001';
+  if n <> 1 then raise exception 'el invitado no ve el evento tras aceptar'; end if;
+  select count(*) into n from public.events where id = 'b0000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'el invitado ve el evento de B'; end if;
+end $$;
+
+-- Otra persona no puede reutilizar el token ya aceptado.
+set local request.jwt.claims = '{"sub":"88888888-8888-8888-8888-888888888888","role":"authenticated","email":"intruder@example.com"}';
+do $$
+declare r jsonb; n int;
+begin
+  r := public.accept_event_invitation('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+  if r ->> 'status' <> 'already_used' then raise exception 'esperaba already_used, obtuve %', r; end if;
+  select count(*) into n from public.event_members
+   where user_id = '88888888-8888-8888-8888-888888888888';
+  if n <> 0 then raise exception 'el intruso obtuvo membresía'; end if;
+end $$;
+
 rollback;
 
 \echo 'RLS isolation suite: PASS'

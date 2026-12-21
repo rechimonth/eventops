@@ -20,7 +20,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const inAuth = segments[0] === '(auth)';
     const inGuest = segments[0] === '(guest)';
-    if (!session && !inAuth && !inGuest) router.replace('/(auth)/login' as any);
+    // HITO 33: la aceptación de invitación se ve sin sesión (pide login desde la
+    // propia pantalla); si no, el guard borraría el token del enlace.
+    const inInvite = segments[0] === 'invite';
+    if (!session && !inAuth && !inGuest && !inInvite) router.replace('/(auth)/login' as any);
     if (session && inAuth) router.replace('/(organizer)/dashboard' as any);
   }, [session, segments]);
 

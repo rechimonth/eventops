@@ -71,9 +71,23 @@ await db.exec(`
     select (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')::uuid
   $$;
 
+  -- HITO 33: replica de auth.jwt() de Supabase (claims completos del JWT).
+  create or replace function auth.jwt()
+  returns jsonb
+  language sql
+  stable
+  as $$
+    select coalesce(
+      nullif(current_setting('request.jwt.claim', true), ''),
+      nullif(current_setting('request.jwt.claims', true), ''),
+      '{}'
+    )::jsonb
+  $$;
+
   grant usage on schema public to anon, authenticated, service_role;
   grant usage on schema auth to anon, authenticated, service_role;
   grant execute on function auth.uid() to anon, authenticated, service_role;
+  grant execute on function auth.jwt() to anon, authenticated, service_role;
 `);
 
 await db.exec(readSql('supabase/schema.sql'));
@@ -88,6 +102,7 @@ await db.exec(readSql('supabase/migrations/0009_invite_slug_capability.sql'));
 await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
 await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
 await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
+await db.exec(readSql('supabase/migrations/0013_event_invitations.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
@@ -375,6 +390,7 @@ let idempotent = true;
 try {
   await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
   await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
+  await db.exec(readSql('supabase/migrations/0013_event_invitations.sql'));
 } catch (error) {
   idempotent = false;
   console.error(error);

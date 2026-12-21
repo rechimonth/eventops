@@ -88,9 +88,23 @@ await db.exec(`
     select (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')::uuid
   $$;
 
+  -- HITO 33: replica de auth.jwt() de Supabase (claims completos del JWT).
+  create or replace function auth.jwt()
+  returns jsonb
+  language sql
+  stable
+  as $$
+    select coalesce(
+      nullif(current_setting('request.jwt.claim', true), ''),
+      nullif(current_setting('request.jwt.claims', true), ''),
+      '{}'
+    )::jsonb
+  $$;
+
   grant usage on schema public to anon, authenticated, service_role;
   grant usage on schema auth to anon, authenticated, service_role;
   grant execute on function auth.uid() to anon, authenticated, service_role;
+  grant execute on function auth.jwt() to anon, authenticated, service_role;
 `);
 
 // Apply the project schema and every migration in order.
@@ -128,9 +142,14 @@ await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
 await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
 await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
 
-async function as(role, userId, fn) {
+// HITO 33: invitaciones para personas sin cuenta.
+await db.exec(readSql('supabase/migrations/0013_event_invitations.sql'));
+
+async function as(role, userId, fn, email) {
   await db.exec('reset role');
-  const claims = userId ? JSON.stringify({ sub: userId, role }) : '';
+  const claims = userId
+    ? JSON.stringify(email ? { sub: userId, role, email } : { sub: userId, role })
+    : '';
   await db.query("select set_config('request.jwt.claims', $1, false)", [claims]);
   await db.exec(`set role ${role}`);
   try {
@@ -645,6 +664,187 @@ await rejects(
   'anon cannot read event_members',
 );
 
+// ===========================================================================
+// HITO 33: invitaciones para personas sin cuenta (0013)
+// ===========================================================================
+const inviteeU = randomUUID();
+const inviteeV = randomUUID();
+const U_EMAIL = 'u.invitee@example.com';
+const V_EMAIL = 'v.other@example.com';
+
+const rpcStatus = async (userId, email, token) => {
+  const out = await as('authenticated', userId, () =>
+    rows('select public.accept_event_invitation($1)::text as r', [token]), email);
+  return JSON.parse(out[0].r);
+};
+
+// El propietario crea una invitación para su propio evento.
+const createdInvites = await as('authenticated', A, () =>
+  rows(
+    `insert into public.event_invitations (event_id, email, role)
+     values ($1, $2, 'manager')
+     returning id, token, email, role`,
+    [evA1, U_EMAIL],
+  ),
+);
+ok(
+  createdInvites.length === 1 && /^[a-f0-9]{32}$/.test(createdInvites[0].token),
+  '0013: owner A creates an invitation with a 128-bit hex token',
+);
+const inviteU = createdInvites[0];
+
+ok(
+  (await as('authenticated', A, () => rows('select id from public.event_invitations where event_id = $1', [evA1]))).length === 1,
+  '0013: owner A reads the invitations of its own event',
+);
+ok(
+  (await as('authenticated', B, () => rows('select id from public.event_invitations'))).length === 0,
+  '0013: owner B cannot read another tenant\'s invitations',
+);
+await rejects(
+  () => as('authenticated', A, () => rows(
+    `insert into public.event_invitations (event_id, email, role)
+     values ($1, 'x@example.com', 'staff')`,
+    [evB1],
+  )),
+  '0013: owner A cannot create an invitation for an event of B',
+);
+await rejects(
+  () => as('authenticated', A, () => rows(
+    `insert into public.event_invitations (event_id, email, role, created_by)
+     values ($1, 'x@example.com', 'staff', $2)`,
+    [evA1, B],
+  )),
+  '0013: owner A cannot forge created_by',
+);
+
+// B crea su propia invitación; A no puede borrarla ni modificarla.
+const inviteB = (await as('authenticated', B, () =>
+  rows(
+    `insert into public.event_invitations (event_id, email, role)
+     values ($1, 'b.invitee@example.com', 'staff')
+     returning id, token`,
+    [evB1],
+  )))[0];
+ok(
+  (await as('authenticated', A, () =>
+    rows('delete from public.event_invitations where id = $1 returning id', [inviteB.id]))).length === 0,
+  '0013: owner A cannot revoke an invitation of B',
+);
+ok(
+  (await as('authenticated', A, () =>
+    rows('update public.event_invitations set role = $1 where id = $2 returning id', ['manager', inviteB.id]))).length === 0,
+  '0013: owner A cannot modify an invitation of B',
+);
+
+// El invitado no ve la tabla (no debe poder enumerar tokens).
+ok(
+  (await as('authenticated', inviteeU, () => rows('select id from public.event_invitations'), U_EMAIL)).length === 0,
+  '0013: the invitee cannot enumerate invitations',
+);
+await rejects(
+  () => as('authenticated', inviteeU, () => rows(
+    `insert into public.event_invitations (event_id, email, role)
+     values ($1, 'me@example.com', 'manager')`,
+    [evA1],
+  ), U_EMAIL),
+  '0013: a non-owner cannot create an invitation',
+);
+
+// Antes de aceptar, el invitado no tiene acceso al evento.
+ok(
+  (await as('authenticated', inviteeU, () => rows('select id from public.events'), U_EMAIL)).length === 0,
+  '0013: before accepting, the invitee cannot read the event',
+);
+
+// Aceptación correcta: email del JWT == email de la invitación.
+const accepted = await rpcStatus(inviteeU, U_EMAIL, inviteU.token);
+ok(
+  accepted.status === 'accepted' && accepted.role === 'manager' && accepted.event_id === evA1,
+  '0013: the invitee accepts and becomes manager of the event',
+);
+ok(
+  (await as('authenticated', inviteeU, () => rows('select id from public.events'), U_EMAIL)).length === 1,
+  '0013: after accepting, the invitee reads the event',
+);
+ok(
+  (await as('authenticated', inviteeU, () => rows('select id from public.events where id = $1', [evB1]), U_EMAIL)).length === 0,
+  '0013: the new member still cannot read another tenant',
+);
+ok(
+  (await as('authenticated', A, () =>
+    rows('select accepted_by from public.event_invitations where id = $1', [inviteU.id])))[0].accepted_by === inviteeU,
+  '0013: acceptance stamps accepted_by with the caller',
+);
+
+// Email distinto: no hay membresía.
+const wrongEmailInvite = (await as('authenticated', A, () =>
+  rows(
+    `insert into public.event_invitations (event_id, email, role)
+     values ($1, 'wanted@example.com', 'staff')
+     returning id, token`,
+    [evA1],
+  )))[0];
+const mismatch = await rpcStatus(inviteeV, V_EMAIL, wrongEmailInvite.token);
+ok(mismatch.status === 'email_mismatch', '0013: a different email cannot accept');
+ok(
+  (await as('authenticated', A, () =>
+    rows('select user_id from public.event_members where user_id = $1', [inviteeV]))).length === 0,
+  '0013: the mismatched email gets no membership',
+);
+
+// Token vencido.
+const expiredInvite = (await as('authenticated', A, () =>
+  rows(
+    `insert into public.event_invitations (event_id, email, role, expires_at)
+     values ($1, 'late@example.com', 'staff', now() - interval '1 hour')
+     returning id, token`,
+    [evA1],
+  )))[0];
+const late = randomUUID();
+const expired = await rpcStatus(late, 'late@example.com', expiredInvite.token);
+ok(expired.status === 'expired', '0013: an expired invitation is rejected');
+ok(
+  (await as('authenticated', A, () =>
+    rows('select user_id from public.event_members where user_id = $1', [late]))).length === 0,
+  '0013: an expired invitation grants no membership',
+);
+
+// Replay por otra persona.
+const replay = await rpcStatus(inviteeV, V_EMAIL, inviteU.token);
+ok(replay.status === 'already_used', '0013: an accepted token cannot be reused by someone else');
+ok(
+  (await as('authenticated', inviteeU, () => rows(
+    'select public.accept_event_invitation($1)::text as r', [inviteU.token]), U_EMAIL))
+    .length === 1,
+  '0013: replaying your own accepted token is safe (idempotent call)',
+);
+
+// Token inexistente.
+const unknown = await rpcStatus(inviteeV, V_EMAIL, 'f'.repeat(32));
+ok(unknown.status === 'not_found', '0013: an unknown token is not found');
+
+// El propietario no necesita aceptar su propia invitación.
+const ownerInvite = (await as('authenticated', A, () =>
+  rows(
+    `insert into public.event_invitations (event_id, email, role)
+     values ($1, 'owner-self@example.com', 'staff')
+     returning id, token`,
+    [evA1],
+  )))[0];
+const selfAccept = await rpcStatus(A, 'owner-self@example.com', ownerInvite.token);
+ok(selfAccept.status === 'already_owner', '0013: the owner is recognized and needs no membership');
+
+// anon no puede leer la tabla ni ejecutar la aceptación.
+await rejects(
+  () => as('anon', null, () => rows('select id from public.event_invitations')),
+  '0013: anon cannot read event_invitations',
+);
+await rejects(
+  () => as('anon', null, () => rows('select public.accept_event_invitation($1)', [inviteU.token])),
+  '0013: anon cannot execute the acceptance function',
+);
+
 let idempotent = true;
 try {
   await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
@@ -656,10 +856,12 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0009_invite_slug_capability.sql'));
   await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
   await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
+  await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
+  await db.exec(readSql('supabase/migrations/0013_event_invitations.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0012 can be applied twice (idempotent)');
+ok(idempotent, '0003..0013 can be applied twice (idempotent)');
 
 await db.close();
 

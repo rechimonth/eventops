@@ -8,6 +8,13 @@ import {
   removeEventMember,
   setEventMemberRole,
 } from '../lib/membersClient';
+import {
+  createEventInvitation,
+  invitationLink,
+  listPendingInvitations,
+  revokeEventInvitation,
+  type PendingInvitation,
+} from '../lib/invitationsClient';
 import { normalizeEmail } from '../lib/inviteMember';
 import {
   canRemoveMember,
@@ -54,6 +61,10 @@ export function LiveMembersPanel() {
   // conexión y aquí solo hay una lectura guardada.
   const [fromCache, setFromCache] = useState(false);
   const [cachedAt, setCachedAt] = useState<number | null>(null);
+  // HITO 33: invitaciones para personas sin cuenta.
+  const [pending, setPending] = useState<PendingInvitation[]>([]);
+  const [pendingEmail, setPendingEmail] = useState('');
+  const [createdLink, setCreatedLink] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
     if (!eventId) {
@@ -82,6 +93,23 @@ export function LiveMembersPanel() {
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  const reloadPending = useCallback(async () => {
+    if (!eventId || !isOwner) {
+      setPending([]);
+      return;
+    }
+    try {
+      setPending(await listPendingInvitations(eventId));
+    } catch (e) {
+      setPending([]);
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, [eventId, isOwner]);
+
+  useEffect(() => {
+    void reloadPending();
+  }, [reloadPending]);
 
   const run = async (
     key: string,
@@ -150,6 +178,45 @@ export function LiveMembersPanel() {
       'Colaborador agregado',
     );
     if (ok) setInviteEmail('');
+  };
+
+  // HITO 33: invitación para quien todavía no tiene cuenta. Se crea un token y
+  // se muestra el enlace para compartir; la persona lo abre al registrarse.
+  const onCreatePending = async () => {
+    if (fromCache) {
+      setError('Necesitás conexión para invitar');
+      return;
+    }
+    setBusy('pending');
+    setError(null);
+    setNotice(null);
+    setCreatedLink(null);
+    try {
+      const created = await createEventInvitation(eventId, pendingEmail, inviteRole);
+      setCreatedLink(invitationLink(created.token));
+      setPendingEmail('');
+      setNotice('Invitación creada: compartí el enlace');
+      setPending(await listPendingInvitations(eventId));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const onRevokePending = async (id: string) => {
+    setBusy(`revoke:${id}`);
+    setError(null);
+    setNotice(null);
+    try {
+      await revokeEventInvitation(id);
+      setPending(await listPendingInvitations(eventId));
+      setNotice('Invitación revocada');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
   };
 
   return (
@@ -290,6 +357,68 @@ export function LiveMembersPanel() {
           Solo el propietario puede invitar o cambiar roles.
         </Text>
       )}
+
+      {isOwner ? (
+        <View style={{ marginTop: 8 }}>
+          <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>
+            Invitar a alguien sin cuenta
+          </Text>
+          <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#888' }}>
+            Se genera un enlace. La persona lo abre con la cuenta de ese email y
+            queda como colaboradora.
+          </Text>
+          <TextInput
+            placeholder="nombre@dominio.com"
+            value={pendingEmail}
+            onChangeText={setPendingEmail}
+            autoCapitalize="none"
+            autoCorrect={false}
+            keyboardType="email-address"
+            style={inputStyle}
+          />
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <Button
+              title={inviteRole === 'staff' ? '✓ Staff' : 'Staff'}
+              onPress={() => setInviteRole('staff')}
+            />
+            <Button
+              title={inviteRole === 'manager' ? '✓ Gestor' : 'Gestor'}
+              onPress={() => setInviteRole('manager')}
+            />
+            <Button
+              title="Crear enlace"
+              disabled={busy !== null || fromCache || pendingEmail.trim() === ''}
+              onPress={onCreatePending}
+            />
+          </View>
+
+          {createdLink ? (
+            <Text selectable style={{ fontFamily: 'monospace', fontSize: 12, marginTop: 4 }}>
+              Enlace: {createdLink}
+            </Text>
+          ) : null}
+
+          {pending.length === 0 ? (
+            <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#888' }}>
+              Sin invitaciones pendientes
+            </Text>
+          ) : (
+            pending.map((inv) => (
+              <View key={inv.id} style={{ marginVertical: 4 }}>
+                <Text style={{ fontFamily: 'monospace', fontSize: 12 }}>
+                  {inv.email} · {memberRoleLabel(inv.role)} · vence{' '}
+                  {new Date(inv.expiresAt).toLocaleDateString()}
+                </Text>
+                <Button
+                  title="Revocar"
+                  disabled={busy !== null || fromCache}
+                  onPress={() => void onRevokePending(inv.id)}
+                />
+              </View>
+            ))
+          )}
+        </View>
+      ) : null}
     </View>
   );
 }

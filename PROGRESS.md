@@ -2829,3 +2829,118 @@ mensajes de error.
 - `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
 - Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
   `error.code` al usuario.
+
+## HITO 33 — Invitaciones para personas sin cuenta: COMPLETADO
+
+### El problema real
+
+El HITO 31 invita por email, pero solo funciona si la persona **ya está
+registrada**: resuelve `email -> user_id` con el Admin API y escribe
+`event_members`. El caso normal es el contrario: el organizador conoce el email y
+la persona todavía no tiene cuenta. Sin una invitación pendiente, ese flujo era
+imposible y el backend respondía `not_found`.
+
+### Decisión de diseño
+
+- **Tabla `event_invitations`** con `event_id`, `email` normalizado, `role`,
+  `token`, `created_by`, `expires_at` (14 días por defecto), `accepted_at/by`.
+  Restricciones: email en minúsculas y con formato, token `^[a-f0-9]{32}$`
+  (128 bits, mismo criterio que `guests.invite_slug` de 0009) y coherencia
+  `(accepted_at is null) = (accepted_by is null)`.
+- **RLS solo para el propietario**: SELECT/INSERT/UPDATE/DELETE exigen
+  `is_event_owner(event_id)`; INSERT además `created_by = auth.uid()`. El
+  invitado **no** lee la tabla, así no puede enumerar tokens.
+- **Aceptación por RPC `accept_event_invitation(token)`** SECURITY DEFINER:
+  exige sesión, compara el email de la invitación con el claim `email` del JWT
+  (`auth.jwt()`, nunca un parámetro del cliente), rechaza vencidas y reutilizadas,
+  e inserta la membresía con el rol de la invitación (`on conflict do nothing`).
+  Devuelve `jsonb {status, event_id?, role?}` para distinguir los casos sin
+  filtrar si el token existía para otra persona.
+- **Estados**: `accepted`, `already_owner`, `already_used`, `email_mismatch`,
+  `expired`, `not_found`, `unauthenticated`. Un reintento del mismo usuario es
+  idempotente y devuelve el rol real; el propietario recibe `already_owner` sin
+  crear una membresía redundante.
+- **`anon` sin acceso** a la tabla ni a la función. `service_role` conserva
+  acceso total (bypass RLS), pero no se usa en la app.
+- **Duplicados**: no se impone unicidad por `(event_id, email)`. Dos invitaciones
+  pendientes para el mismo email son inofensivas porque aceptar es idempotente;
+  imponer unicidad obligaría a revocar antes de re-invitar.
+
+### Archivos
+
+- `supabase/migrations/0013_event_invitations.sql` (nuevo): tabla, índices, RLS,
+  RPC de aceptación y privilegios. Aditivo e idempotente.
+- `src/lib/invitations.ts` (nuevo, puro): validación del token/enlace
+  (`parseInviteToken`, `buildInviteLink`), TTL, vencimiento, validación del
+  borrador y traducción de estados (`parseAcceptResult`, `acceptStatusMessage`).
+- `src/lib/invitationsClient.ts` (nuevo): crear/listar/revocar y aceptar por RPC.
+- `app/invite/[token].tsx` (nuevo): pantalla de aceptación; sin sesión pide login.
+- `src/live/LiveMembersPanel.tsx`: sección "Invitar a alguien sin cuenta" con
+  enlace generado y lista de pendientes con revocar.
+- `src/auth/AuthProvider.tsx`: el guard no redirige desde `invite/*` (si no,
+  borraría el token del enlace).
+- `app/_layout.tsx`: ruta `invite/[token]`.
+- `__tests__/invitations.test.ts` (nuevo, 34 casos) + `package.json` (`test:logic`).
+- Harnesses SQL: `auth.jwt()` en `bootstrap.sql`, `rls_isolation.mjs`,
+  `sync_two_users.mjs` y `lww_conflict.mjs`; `0013` agregada a las cuatro listas
+  de migraciones (`rls_isolation.mjs`, `sync_two_users.mjs`, `lww_conflict.mjs`,
+  `scripts/test-rls.sh`) y al bloque de idempotencia. `rls_isolation.sql` gana
+  un bloque de invitaciones (crear, aislar, aceptar, reutilizar).
+
+### Pruebas
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npx jest __tests__/invitations.test.ts` | **34/34** |
+| `npm run test:logic` | **274/274** (antes 240; +34) |
+| `npm run test:rls` (PGlite) | **103/103** (antes 79; +24) |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** |
+| `npm run test:lww` | **28/28** |
+| `npm run test:sync:pg` | **66/66** |
+| `npm run test:sync:wm` | **49/49** |
+
+Las pruebas SQL corren con `SET ROLE` y claims JWT reales (incluido `email`),
+nunca como superusuario. Cubren: creación por el propietario, aislamiento entre
+A y B, `created_by` no falsificable, revocación/modificación cruzada bloqueada,
+no enumeración por el invitado, no creación por no-propietario, aceptación
+correcta, email distinto, vencimiento, replay por tercero, idempotencia del
+propio token, token inexistente, propietario, `anon` sin tabla ni función y
+reaplicación idempotente de 0013.
+
+### Control negativo
+
+- `parseAcceptResult`: mapear un estado desconocido a `accepted` y sacar
+  `already_owner` de los éxitos → **2 fallos** (32/34). Restaurado: 34/34.
+- RPC sin la comparación `v_email <> inv.email` → **2 fallos** (101/103:
+  "a different email cannot accept" y "the mismatched email gets no
+  membership"). Restaurado: 103/103.
+- Política SELECT con `using (true)` → **2 fallos** (101/103: "owner B cannot
+  read another tenant's invitations" y "the invitee cannot enumerate
+  invitations"). Restaurado: 103/103.
+
+### Límites honestos
+
+- **El token no sobrevive el round-trip del magic link.** Si el invitado no tiene
+  sesión, la pantalla pide login y hay que reabrir el enlace después de entrar.
+  Persistir el token (AsyncStorage) y retomarlo en el dashboard queda pendiente.
+- **No hay test HTTP con Supabase real**: el RPC se prueba en PGlite y en
+  PostgreSQL 17 nativo, no contra PostgREST/Supabase Auth reales. Falta staging.
+- **La UI se valida con `tsc`**, no en dispositivo (Expo Go no incluye
+  WatermelonDB y no hay dev build en este entorno).
+- El propietario ve los tokens de sus propias invitaciones (los necesita para
+  compartir el enlace); el invitado no ve ninguno. Es intencional.
+- Un usuario `service_role` puede leer/escribir invitaciones (bypass RLS); el
+  backend no lo hace y la app nunca lo usa.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0013` a un Supabase de staging y reejecutar allí `test:rls:pg`,
+  `test:sync:pg` y un test HTTP real de `/members/invite`, `/ai/*` y aceptación.
+- Persistir el token de invitación entre el login y la aceptación.
+- `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
+- `event_members` sigue sin sincronizarse offline para ESCRITURA (por diseño:
+  plano de control). La lectura ya es offline vía HITO 30.
+- Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
+  `error.code` al usuario.
