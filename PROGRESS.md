@@ -5,6 +5,15 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 34)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `555bbca`
+  (HITOS 1–33 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- PostgreSQL nativo no fue necesario: el hito no toca SQL (sin migración nueva).
+  Las suites PGlite/PostgreSQL no cambiaron; `test:rls:pg` no se reejecutó.
+
 ## Estado del entorno (ejecución HITO 31)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -2942,5 +2951,90 @@ reaplicación idempotente de 0013.
 - `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
 - `event_members` sigue sin sincronizarse offline para ESCRITURA (por diseño:
   plano de control). La lectura ya es offline vía HITO 30.
+- Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
+  `error.code` al usuario.
+
+## HITO 34 — El token de invitación sobrevive al login: COMPLETADO
+
+### El problema real
+
+HITO 33 permite invitar a alguien sin cuenta, pero el flujo se cortaba justo en
+el login: `invite/[token]` pide iniciar sesión y el guard de `AuthProvider`
+reemplaza la ruta, así que el token del enlace se perdía. El invitado tenía que
+reabrir el enlace a mano después de entrar; si el magic link abría la app en
+login, no había forma de recuperarlo.
+
+### Decisión de diseño
+
+- **Persistir el token antes de salir de la ruta**: cuando la pantalla de
+  aceptación se abre sin sesión, guarda el token en AsyncStorage. Se escribe
+  antes de que el guard navegue, así no depende del orden de efectos.
+- **Retomar al volver la sesión**: el guard, al entrar en `(auth)` con sesión,
+  lee el pendiente y navega a `/invite/<token>` en vez del panel. Sin pendiente,
+  comportamiento anterior (`dashboard`).
+- **TTL de 7 días** (menor que los 14 de la invitación): si alguien no completa
+  el login en una semana, es mejor que reabra el enlace que arrastrar un token
+  viejo. Un pendiente vencido o corrupto se descarta al leerlo.
+- **Se limpia al aceptar con éxito**. Un `email_mismatch` o un vencimiento del
+  servidor **no** borran el pendiente: el usuario ve el mensaje y puede cambiar
+  de cuenta sin perder el token.
+- **El guard no se dispara dos veces**: un `useRef` (`resuming`) evita dobles
+  navegaciones mientras el `router.replace` cambia los segmentos.
+- **El storage nunca rompe el login**: `remember`/`read`/`clear` atrapan errores
+  de AsyncStorage y degradan a "sin pendiente".
+
+### Archivos
+
+- `src/lib/pendingInvite.ts` (nuevo): `serializePendingInvite`,
+  `parsePendingInvite` (forma, versión, TTL), `resolvePostLoginRoute` (puro),
+  y el ciclo `rememberPendingInvite` / `readPendingInvite` / `clearPendingInvite`.
+- `app/invite/[token].tsx`: persiste el token si no hay sesión; lo limpia al
+  aceptar; el texto de ayuda ya no pide reabrir el enlace.
+- `src/auth/AuthProvider.tsx`: resume el pendiente en lugar de ir siempre al panel.
+- `__tests__/pendingInvite.test.ts` (nuevo, 16 casos) + `package.json`
+  (`test:logic`).
+
+### Pruebas
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npx jest __tests__/pendingInvite.test.ts` | **16/16** |
+| `npm run test:logic` | **290/290** (antes 274; +16) |
+| `npm run test:sync:pg` | **66/66** (regresión del camino de compilación) |
+
+Los tests cubren: serialización con versión, rechazo de token/savedAt inválidos,
+parseo de JSON corrupto o de otra versión, vencimiento exacto en el borde del
+TTL, decisión de ruta post-login, y el ciclo real contra el mock oficial de
+AsyncStorage (guardar, leer, limpiar, vencido se descarta, corrupto se descarta,
+storage que falla no lanza).
+
+### Control negativo
+
+- Quitar la comprobación de TTL en `parsePendingInvite` → **2 fallos** (14/16:
+  "vence exactamente al cumplirse el TTL" y "leer un token vencido lo descarta").
+  Restaurado: 16/16.
+- `resolvePostLoginRoute` devolviendo siempre el panel → **1 fallo** (15/16:
+  "retoma la invitación con un token válido"). Restaurado: 16/16.
+
+### Límites honestos
+
+- **El guard no tiene test de componente**: el repo no trae
+  `@testing-library/react-native` ni `react-test-renderer`. La decisión de ruta
+  se prueba como función pura; el cableado en `AuthProvider` se valida con `tsc`.
+- **El token se guarda en AsyncStorage sin cifrar** (mismo criterio que la caché
+  de colaboradores). El token solo sirve con el email correcto en el JWT y vence
+  a los 14 días; no es una credencial de sesión.
+- **Sigue sin haber test HTTP real** contra Supabase/PostgREST: el RPC se prueba
+  en PGlite y PostgreSQL 17 nativo (HITO 33), no en staging.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0013` a un Supabase de staging y reejecutar allí `test:rls:pg`,
+  `test:sync:pg` y un test HTTP real de `/members/invite`, `/ai/*` y aceptación.
+- `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
+- `event_members` sigue sin sincronizarse offline para ESCRITURA (plano de
+  control; la lectura ya es offline vía HITO 30).
 - Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
   `error.code` al usuario.

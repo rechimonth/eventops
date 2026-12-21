@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, Button, Text, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useAuth } from '../../src/auth/AuthProvider';
 import { acceptStatusMessage, parseInviteToken } from '../../src/lib/invitations';
 import { acceptEventInvitation } from '../../src/lib/invitationsClient';
+import { clearPendingInvite, rememberPendingInvite } from '../../src/lib/pendingInvite';
 import { isMockMode } from '../../src/lib/env';
 
 // HITO 33: aceptación de una invitación por token.
@@ -22,6 +23,12 @@ export default function AcceptInvite() {
   const [outcome, setOutcome] = useState<{ ok: boolean; message: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // HITO 34: sin sesión, el guard va a reemplazar esta ruta por el login y el
+  // token del enlace se perdería. Se persiste para retomarlo al volver la sesión.
+  useEffect(() => {
+    if (token && !session) void rememberPendingInvite(token);
+  }, [token, session]);
+
   const accept = async () => {
     if (!token) return;
     setBusy(true);
@@ -30,6 +37,7 @@ export default function AcceptInvite() {
     try {
       const result = await acceptEventInvitation(token);
       setOutcome({ ok: result.ok, message: result.message });
+      if (result.ok) void clearPendingInvite();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -63,7 +71,7 @@ export default function AcceptInvite() {
                 onPress={() => router.replace('/(auth)/login' as never)}
               />
               <Text style={{ marginTop: 12, fontSize: 12, color: '#888' }}>
-                Después de entrar, volvé a abrir este enlace para aceptar.
+                Después de entrar vas a volver acá para aceptar la invitación.
               </Text>
             </View>
           ) : (

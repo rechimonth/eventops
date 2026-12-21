@@ -1,6 +1,7 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { useRouter, useSegments } from 'expo-router';
 import { supabase } from '../lib/supabase';
+import { readPendingInvite, resolvePostLoginRoute } from '../lib/pendingInvite';
 
 // Auth Flow protegido: Login -> Dashboard (organizador) vs Guest -> Kiosk.
 // Sin dependencias circulares: el guard vive solo aquí.
@@ -10,6 +11,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<any>(null);
   const router = useRouter();
   const segments = useSegments() as string[];
+  const resuming = useRef(false);
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => setSession(data.session ?? null));
@@ -23,8 +25,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // HITO 33: la aceptación de invitación se ve sin sesión (pide login desde la
     // propia pantalla); si no, el guard borraría el token del enlace.
     const inInvite = segments[0] === 'invite';
+    if (!inAuth) resuming.current = false;
     if (!session && !inAuth && !inGuest && !inInvite) router.replace('/(auth)/login' as any);
-    if (session && inAuth) router.replace('/(organizer)/dashboard' as any);
+    if (session && inAuth && !resuming.current) {
+      // HITO 34: si el usuario venía de una invitación, retomarla en vez de
+      // mandarlo al panel. `resuming` evita dobles navegaciones por el cambio
+      // de segmentos que dispara el propio replace.
+      resuming.current = true;
+      void readPendingInvite().then((token) => {
+        router.replace(resolvePostLoginRoute(token) as any);
+      });
+    }
   }, [session, segments]);
 
   return <Ctx.Provider value={{ session, role: session ? 'organizador' : 'invitado' }}>{children}</Ctx.Provider>;
