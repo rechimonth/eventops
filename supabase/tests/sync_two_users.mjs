@@ -125,6 +125,7 @@ await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
 await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
 await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
 await db.exec(readSql('supabase/migrations/0013_event_invitations.sql'));
+await db.exec(readSql('supabase/migrations/0014_provider_dependency_tenant_guard.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 

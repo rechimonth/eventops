@@ -3248,3 +3248,107 @@ Restaurado: 23/23.
 - Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
   `error.code` al usuario.
 
+
+---
+
+## HITO 37 — `providers.depends_on` no cruza de inquilino: COMPLETADO
+
+### Recuperación de esta sesión (para no repetir el error)
+
+El clon local era **shallow de `main`**, así que no mostraba la rama de trabajo.
+Antes de descubrirlo rehíce el HITO 1 en local (`0003` propio + suite psql). El
+`git push` fue rechazado por el remoto: la rama `openhands/eventops-sync-hardening`
+ya existía con los HITOs 1–36. Ese trabajo local quedó en la rama **local**
+`backup/hito1-local-facff99` (no pusheada) y **no se sobrescribió nada**. Se
+adoptó la rama remota y se continuó desde ella.
+
+Lección: en este repo, `git ls-remote --heads origin` (o `git fetch` de la rama)
+**antes** de escribir. `main` no refleja el estado real.
+
+### Problema
+
+`0003` valida que la fila cuelgue de un evento propio y `0005` cerró
+`timeline_nodes.provider_id`, pero `providers.depends_on` es un uuid libre sin
+guard. Verificado empíricamente: A podía crear y editar su provider apuntando al
+provider de B. Tres consecuencias reales:
+
+1. Referencia entre inquilinos, que cualquier join futuro sobre `depends_on`
+   convierte en fuga (mismo razonamiento que motivó `0005`).
+2. **Bloqueo del borrado de B**: `providers_depends_on_fkey` es NO ACTION.
+   Demostrado: con la referencia puesta, `delete from providers where id = <B>`
+   falla con "is still referenced from table providers".
+3. **Oráculo de UUID**: el error de FK confirma si un provider ajeno existe.
+
+### Decisión de diseño
+
+- **Política RESTRICTIVE, no permisiva.** El primer intento fue agregar la
+  condición a `providers_owner_insert/update` (el patrón de `0005`). El test
+  falló: `0010` agregó `providers_member_insert/update`, y las políticas
+  permisivas se combinan con **OR**, así que la condición quedaba evitable (un
+  manager podía colgar su provider del de otro inquilino). Una restrictiva se
+  combina con **AND** contra todas las permisivas y cubre también políticas
+  futuras. Ese fallo quedó como evidencia del modo de error.
+- **Helper `provider_in_my_tenant(uuid)` SECURITY DEFINER**: una política sobre
+  `providers` que consultara `providers` recursaría; el helper consulta como
+  dueño de la tabla y solo devuelve un booleano. Mismo patrón que
+  `is_event_owner`.
+- **`USING (true)` en UPDATE**: el dueño debe poder corregir una fila heredada con
+  `depends_on` inválido; lo que se exige es que el **resultado** sea válido.
+- **Alcance del tenancy, no del evento**: se permite depender de otro provider del
+  mismo inquilino; el requisito de seguridad es no cruzar de inquilino.
+
+### Archivos
+
+- `supabase/migrations/0014_provider_dependency_tenant_guard.sql` (nuevo):
+  helper + dos políticas restrictivas (`..._insert`, `..._update`), idempotente.
+- `supabase/tests/rls_isolation.mjs`: 4 casos nuevos y helper `denied()` que exige
+  **SQLSTATE 42501**, para que un error ajeno (FK, sintaxis) no cuente como
+  aislamiento verificado. Además `0014` se suma a la reaplicación de idempotencia.
+- `supabase/tests/rls_isolation.sql`: mismos 4 casos (2 denegaciones + 2 controles
+  positivos) en la suite psql.
+- `scripts/test-rls.sh`, `supabase/tests/lww_conflict.mjs`,
+  `supabase/tests/sync_two_users.mjs`: aplican `0014` (y la reaplican donde ya se
+  probaba la idempotencia de `0011`/`0012`).
+
+### Verificación ejecutada
+
+- **Rojo primero**: sin `0014`, `npm run test:rls` → `105 passed, 2 failed`, con
+  "expected denial, got success" en los dos casos nuevos.
+- **Verde**: `npm run test:rls` → **107 passed, 0 failed**; las denegaciones se
+  confirman por código `42501`.
+- `npm run test:rls:pg` → `RLS isolation suite: PASS` (clúster temporal, rol
+  `rls_tester` haciendo `SET ROLE`, nunca superusuario).
+- `npm run test:lww` → 28/28, incluida la reaplicación idempotente de `0011..0014`.
+- `npm run test:sync:pg` → 66/66.
+- `npx jest` → 30 suites, **388 tests** OK. `npx tsc --noEmit` → OK.
+
+### Control negativo
+
+- El propio paso en rojo (105/2) demuestra que los tests fallan sin el guard.
+- El caso permisivo descartado demuestra que la suite detecta una protección
+  evitable por otra política, no solo la ausencia total de protección.
+
+### Límites honestos
+
+- Todo se probó con **PGlite y PostgreSQL 17 local**, no contra un Supabase real:
+  los roles y `auth.uid()`/`auth.jwt()` se emulan con `bootstrap.sql` /
+  `bootstrap` del `.mjs`. La verificación en staging sigue pendiente (heredada).
+- Las filas heredadas con `depends_on` inválido **no se reparan**: la política solo
+  gobierna escrituras nuevas. Si en staging aparece alguna, hace falta una
+  migración de datos aparte.
+- `service_role` tiene BYPASSRLS por diseño (backend): el guard no aplica a
+  `functions/server.ts`, que es de confianza.
+- El borrado de un provider sigue siendo NO ACTION entre filas del mismo
+  inquilino; no se tocó esa semántica.
+
+### Pendientes (actualizados)
+
+- Aplicar `0003..0014` a un Supabase de staging y reejecutar allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` y un HTTP real de `/rsvp`, `/members/invite` y `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
+- Cablear `useAIAgents` en una pantalla (hoy no hay consumidor).
+- Revisar si queda algún otro uuid libre entre tablas (además de
+  `timeline_nodes.provider_id` y `providers.depends_on`, ya cubiertos):
+  `guests.table_id` es texto libre y podría referenciar mesas de otro inquilino.
+

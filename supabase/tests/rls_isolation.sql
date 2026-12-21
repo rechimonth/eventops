@@ -597,6 +597,44 @@ begin
   if n <> 0 then raise exception 'el intruso obtuvo membresía'; end if;
 end $$;
 
+-- ===========================================================================
+-- 0014: providers.depends_on no puede cruzar de inquilino
+-- ===========================================================================
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"11111111-1111-1111-1111-111111111111","role":"authenticated"}';
+do $$
+declare n int;
+begin
+  begin
+    insert into public.providers (event_id, category, name, qr_token, depends_on)
+    values ('a0000000-0000-0000-0000-000000000001', 'audio', 'Dep cruzada', 'qr-dep-cross',
+            'b2000000-0000-0000-0000-000000000001');
+    raise exception 'A: creó un provider dependiente del provider de B';
+  exception when insufficient_privilege then null;
+  end;
+
+  begin
+    update public.providers set depends_on = 'b2000000-0000-0000-0000-000000000001'
+     where id = 'a2000000-0000-0000-0000-000000000001';
+    raise exception 'A: movió su dependencia al provider de B';
+  exception when insufficient_privilege then null;
+  end;
+
+  -- Control positivo: no romper la dependencia legítima ni el caso nulo.
+  insert into public.providers (event_id, category, name, qr_token, depends_on)
+  values ('a0000000-0000-0000-0000-000000000001', 'audio', 'Dep propia', 'qr-dep-own',
+          'a2000000-0000-0000-0000-000000000001');
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'A: se rechazó una dependencia propia'; end if;
+
+  insert into public.providers (event_id, category, name, qr_token)
+  values ('a0000000-0000-0000-0000-000000000001', 'audio', 'Sin dependencia', 'qr-dep-null');
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'A: se rechazó un provider sin dependencia'; end if;
+
+  raise notice 'A: depends_on no cruza de inquilino OK';
+end $$;
+
 rollback;
 
 \echo 'RLS isolation suite: PASS'

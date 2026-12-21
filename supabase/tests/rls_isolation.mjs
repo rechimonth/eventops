@@ -54,6 +54,17 @@ async function noAccess(fn, name) {
   }
 }
 
+// Denegación de RLS comprobada por código: un error ajeno (FK, sintaxis) no
+// debe contar como "aislamiento verificado".
+async function denied(fn, name) {
+  try {
+    await fn();
+    ok(false, `${name} (expected denial, got success)`);
+  } catch (e) {
+    ok(e?.code === '42501', `${name} (42501, got ${e?.code ?? e?.message})`);
+  }
+}
+
 const sameSet = (actual, expected) => {
   const a = [...actual].sort().join('|');
   const b = [...expected].sort().join('|');
@@ -144,6 +155,7 @@ await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
 
 // HITO 33: invitaciones para personas sin cuenta.
 await db.exec(readSql('supabase/migrations/0013_event_invitations.sql'));
+await db.exec(readSql('supabase/migrations/0014_provider_dependency_tenant_guard.sql'));
 
 async function as(role, userId, fn, email) {
   await db.exec('reset role');
@@ -296,6 +308,33 @@ ok(
   (await as('authenticated', A, () => rows(
     'update public.timeline_nodes set provider_id = $1 where id = $2 returning id', [pA1, tA1]))).length === 1,
   'A can attach its own provider to its own timeline node',
+);
+
+// ---- 0014: providers.depends_on no cruza de inquilino ----------------------
+// Sin guard, A deja una referencia al provider de B: fuga latente para
+// cualquier join, bloqueo del borrado de B (FK NO ACTION) y oráculo de UUID.
+await denied(
+  () => as('authenticated', A, () => rows(
+    `insert into public.providers (event_id, category, name, qr_token, depends_on)
+     values ($1, 'audio', 'dep', 'qr-dep-cross', $2)`, [evA1, pB1])),
+  'A cannot create a provider depending on B provider',
+);
+await denied(
+  () => as('authenticated', A, () => rows(
+    'update public.providers set depends_on = $1 where id = $2', [pB1, pA1])),
+  'A cannot move its own provider dependency to B provider',
+);
+ok(
+  (await as('authenticated', A, () => rows(
+    `insert into public.providers (event_id, category, name, qr_token, depends_on)
+     values ($1, 'audio', 'dep-own', 'qr-dep-own', $2) returning id`, [evA1, pA1]))).length === 1,
+  'A can depend on its own provider',
+);
+ok(
+  (await as('authenticated', A, () => rows(
+    `insert into public.providers (event_id, category, name, qr_token, depends_on)
+     values ($1, 'audio', 'dep-null', 'qr-dep-null', null) returning id`, [evA1]))).length === 1,
+  'A can create a provider without dependency',
 );
 await rejects(
   () => as('authenticated', A, () => rows('update public.events set owner_id = $1 where id = $2', [B, evA2])),
@@ -858,10 +897,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
   await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
   await db.exec(readSql('supabase/migrations/0013_event_invitations.sql'));
+  await db.exec(readSql('supabase/migrations/0014_provider_dependency_tenant_guard.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0013 can be applied twice (idempotent)');
+ok(idempotent, '0003..0014 can be applied twice (idempotent)');
 
 await db.close();
 
