@@ -11,8 +11,11 @@ import {
   type EventMember,
   type MemberRow,
 } from './members';
+import { resolveMembersWithCache, type MembersFetchResult } from './membersCache';
 import { supabase } from './supabase';
 import type { MemberRole } from './team';
+
+export type { MembersFetchResult } from './membersCache';
 
 const TABLE = 'event_members';
 const COLUMNS = 'event_id,user_id,role,created_at';
@@ -39,6 +42,14 @@ export async function fetchEventMembers(eventId: string): Promise<EventMember[]>
     .order('created_at', { ascending: true });
   if (error) throw error;
   return ((data ?? []) as MemberRow[]).map(toEventMember);
+}
+
+/**
+ * HITO 30: lectura tolerante a fallos de red. Delega en `resolveMembersWithCache`
+ * (módulo puro, sin Supabase) para que la lógica se testee sin red.
+ */
+export function fetchEventMembersWithCache(eventId: string): Promise<MembersFetchResult> {
+  return resolveMembersWithCache(eventId, fetchEventMembers);
 }
 
 export async function addEventMember(

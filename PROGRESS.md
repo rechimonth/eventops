@@ -1,9 +1,18 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-20
+Actualizado: 2026-12-21
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
+
+## Estado del entorno (ejecución HITO 30)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `7e8b8e7`
+  (HITOS 1–29 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- PostgreSQL nativo no fue necesario: el hito no toca SQL (no hay migración
+  nueva). Las suites PGlite no cambiaron; `test:rls:pg` no se reejecutó.
 
 ## Estado del entorno (ejecución HITO 29)
 
@@ -2517,3 +2526,97 @@ veces.
 - Invitar por email/nombre: requiere directorio de usuarios (edge function con
   `service_role`) o flujo de invitación por email; hoy es por UUID.
 - `event_members` no se sincroniza offline (plano de control).
+
+## HITO 30 — Caché offline de la plantilla de colaboradores (lectura): COMPLETADO
+
+### El fallo real
+
+`event_members` es plano de control: sus ESCRITURAS exigen conexión (RLS de 0010
+solo deja gestionar al propietario autenticado; la tabla no tiene `id` ni
+`updated_at`, así que no encaja en el modelo de WatermelonDB). Eso está bien
+para escribir, pero el panel de colaboradores (`LiveMembersPanel`) también
+**leía** por red: sin conexión fallaba entero y el organizador no podía ver
+siquiera quién tenía acceso a su evento. En una app offline-first ese hueco de
+lectura es un defecto real, no una decisión de diseño.
+
+### Decisión de alcance
+
+- **No se sincroniza `event_members` por WatermelonDB.** Haría falta añadir
+  `id`/`updated_at`/`is_deleted` al esquema remoto y una PK sintética para el
+  par (event_id,user_id); además abriría un segundo camino de escritura que
+  choca con el cliente de control (y con RLS, que solo permite escribir al
+  propietario). El plano de control sigue siendo la única vía de escritura.
+- **Se cachea la LECTURA.** La última plantilla conocida por evento se guarda en
+  AsyncStorage y se sirve solo cuando falla la red. Las acciones que escriben
+  (invitar/rol/quitar) se deshabilitan mientras se muestra la copia.
+
+### Archivos
+
+- `src/lib/membersCache.ts` (nuevo): validación/serialización pura de la
+  instantánea + persistencia por evento en AsyncStorage + `resolveMembersWithCache`
+  (orquestación fetch→caché, inyectable).
+- `src/lib/membersClient.ts`: `fetchEventMembersWithCache` delega en
+  `resolveMembersWithCache` (mínimo cambio; `fetchEventMembers` intacto).
+- `src/live/LiveMembersPanel.tsx`: usa la lectura cacheada, muestra banner
+  "Sin conexión · copia guardada (fecha)" y deshabilita invitar/rol/quitar con
+  `fromCache`.
+- `__tests__/membersCache.test.ts` (nuevo) + `package.json` (`test:logic`).
+
+### Reglas de seguridad / corrección
+
+- **Solo la falta de RED cae a la caché.** Se reutiliza `classifySyncError`
+  (HITO 5): si el error es auth/RLS/esquema/conflicto, se propaga. Así un 403 de
+  RLS nunca se disfraza de "offline" mostrando datos viejos.
+- **Aislamiento por evento:** la clave es `@eventops/members-cache/<eventId>`; la
+  copia de un evento no rescata un fallo de otro.
+- **Instantánea tolerante a corrupción:** JSON inválido, versión desconocida o
+  `savedAt` no finito → se descarta la copia; filas individuales malformadas
+  (rol no de membresía, ids vacíos) se descartan sin invalidar el resto;
+  dedupe por (eventId,userId).
+- **Best-effort al guardar:** un fallo de AsyncStorage no rompe una lectura que
+  sí tuvo éxito.
+
+### Pruebas
+
+`npm run test:logic` → **206/206** (antes 189; +17 en `membersCache`). Cubren:
+round-trip; JSON inválido/versión/`savedAt` inválidos; descarte de filas y
+dedupe; persistencia por evento y aislamiento; `clear`; `eventId` vacío no
+escribe; TTL; y la política de fallback (red con/sin copia; RLS con copia
+presente **no** se oculta; copia de otro evento no rescata un fallo de red).
+
+### Control negativo
+
+- Reemplazando el guard por `if (false)` (caer a la caché ante CUALQUIER error)
+  falla exactamente el test "RLS con copia presente NO se oculta" (1/17).
+- Haciendo que `membersCacheKey` ignore el `eventId` fallan los 3 tests de
+  aislamiento por evento. Restaurado el código: 17/17.
+
+### Evidencia (2026-12-21)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **206/206** (antes 189; +17) |
+
+Sin migraciones nuevas. No se tocó `functions/server.ts` ni el esquema remoto.
+Las suites PGlite/PostgreSQL no cambiaron (el hito no toca SQL).
+
+### Límites honestos
+
+- Es una caché de **lectura**: la plantilla puede quedar desactualizada hasta el
+  próximo sync con red; el banner muestra la fecha de la copia.
+- La UI (banner y deshabilitado de acciones) se valida con `tsc` + tests de
+  lógica; no se montó en dispositivo (Expo Go no incluye WatermelonDB).
+- No hay TTL que borre la copia: se sobrescribe en cada lectura con red. El TTL
+  (`isMembersSnapshotStale`) existe para señalizar antigüedad, no para purgar.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0012` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` sigue sin sincronizarse offline para ESCRITURA (por diseño:
+  plano de control con RLS owner-only y sin PK apta para WatermelonDB). La
+  lectura ya es offline vía HITO 30.

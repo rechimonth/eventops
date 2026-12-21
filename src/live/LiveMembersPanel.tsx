@@ -3,7 +3,7 @@ import { ActivityIndicator, Button, Text, TextInput, View } from 'react-native';
 import { useAuth } from '../auth/AuthProvider';
 import {
   addEventMember,
-  fetchEventMembers,
+  fetchEventMembersWithCache,
   removeEventMember,
   setEventMemberRole,
 } from '../lib/membersClient';
@@ -46,17 +46,30 @@ export function LiveMembersPanel() {
   const [notice, setNotice] = useState<string | null>(null);
   const [inviteId, setInviteId] = useState('');
   const [inviteRole, setInviteRole] = useState<MemberRole>('staff');
+  // HITO 30: si la plantilla viene de la copia offline, las acciones que
+  // escriben (invitar/rol/quitar) se deshabilitan: el plano de control exige
+  // conexión y aquí solo hay una lectura guardada.
+  const [fromCache, setFromCache] = useState(false);
+  const [cachedAt, setCachedAt] = useState<number | null>(null);
 
   const reload = useCallback(async () => {
     if (!eventId) {
       setMembers([]);
+      setFromCache(false);
+      setCachedAt(null);
       return;
     }
     setLoading(true);
     setError(null);
     try {
-      setMembers(sortMembers(await fetchEventMembers(eventId)));
+      const result = await fetchEventMembersWithCache(eventId);
+      setMembers(sortMembers(result.members));
+      setFromCache(result.fromCache);
+      setCachedAt(result.fromCache ? result.savedAt ?? null : null);
     } catch (e) {
+      setMembers([]);
+      setFromCache(false);
+      setCachedAt(null);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
@@ -91,6 +104,10 @@ export function LiveMembersPanel() {
   if (!eventId) return null;
 
   const onInvite = async () => {
+    if (fromCache) {
+      setError('Necesitás conexión para invitar colaboradores');
+      return;
+    }
     const parsed = parseMemberUserId(inviteId);
     if (!parsed) {
       setError('El ID de usuario no es un UUID válido');
@@ -121,6 +138,13 @@ export function LiveMembersPanel() {
       </Text>
 
       {loading ? <ActivityIndicator /> : null}
+      {fromCache ? (
+        <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#D29922' }}>
+          🟡 Sin conexión · mostrando copia guardada
+          {cachedAt ? ` (${new Date(cachedAt).toLocaleString()})` : ''}. Las
+          acciones requieren conexión.
+        </Text>
+      ) : null}
       {error ? (
         <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>{error}</Text>
       ) : null}
@@ -146,7 +170,7 @@ export function LiveMembersPanel() {
               {isOwner ? (
                 <Button
                   title={nextRole === 'manager' ? 'Hacer gestor' : 'Hacer staff'}
-                  disabled={busy !== null}
+                  disabled={busy !== null || fromCache}
                   onPress={() =>
                     run(
                       `role:${member.userId}`,
@@ -159,7 +183,7 @@ export function LiveMembersPanel() {
               {canRemove ? (
                 <Button
                   title={self ? 'Salir del evento' : 'Quitar'}
-                  disabled={busy !== null}
+                  disabled={busy !== null || fromCache}
                   onPress={() =>
                     run(
                       `del:${member.userId}`,
@@ -198,7 +222,7 @@ export function LiveMembersPanel() {
             />
             <Button
               title="Invitar"
-              disabled={busy !== null || inviteId.trim() === ''}
+              disabled={busy !== null || fromCache || inviteId.trim() === ''}
               onPress={onInvite}
             />
           </View>
