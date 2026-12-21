@@ -3038,3 +3038,109 @@ storage que falla no lanza).
   control; la lectura ya es offline vía HITO 30).
 - Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
   `error.code` al usuario.
+
+## HITO 35 — Escritura offline de colaboradores (outbox): COMPLETADO
+
+### Problema
+
+Hasta el HITO 30 la plantilla de `event_members` se podía **leer** sin conexión
+(caché en AsyncStorage), pero cualquier **escritura** exigía red: el panel
+deshabilitaba los botones de rol y de baja cuando servía la copia guardada. Eso
+rompe la promesa offline-first en el peor momento: un organizador sin cobertura
+no podía degradar el acceso de un colaborador ni abandonar un evento.
+
+### Decisión de diseño
+
+- **Cola de salida persistente (outbox)** para las escrituras que operan sobre un
+  colaborador YA existente: cambio de rol y baja/abandono. Se guardan en
+  AsyncStorage y se drenan al reconectar.
+- **El alta NO se encola offline.** El `user_id` es un UUID de Supabase Auth y la
+  FK solo la valida el servidor; encolar un UUID mal tipeado produciría un
+  `23503` (FK) que `classifySyncError` marca *reintentable* y **bloquearía la
+  cola para siempre**. Invitar sigue exigiendo conexión (honesto, no fingido).
+- **Dedupe por fila (eventId,userId)**: la última intención manda. Dos cambios de
+  rol dejan el último; una baja posterior al rol deja solo la baja; un rol
+  posterior a una baja **no resucita** al colaborador (intención vieja/fuera de
+  orden); solo un `upsert` explícito lo vuelve a agregar.
+- **Drenaje ordenado con dos políticas**: un fallo *reintentable* (red, 401, 5xx)
+  **detiene** y conserva la operación fallida y las de atrás para el próximo
+  intento; un fallo *permanente* (403/RLS, esquema, constraint) pasa a
+  **cuarentena** y el drenaje sigue, para no bloquear la cola por un registro
+  imposible. Se reutiliza `classifySyncError` (HITO 5) — sin duplicar criterios.
+- **Se drena al abrir el panel** (y en cada reload) antes de leer la plantilla,
+  de modo que la lectura refleje lo ya aplicado. Un fallo de drenaje no rompe la
+  lectura: la cola queda para el próximo intento.
+
+### Archivos
+
+- `src/lib/membersOutbox.ts` (nuevo): lógica pura + persistencia.
+  `normalizeMemberOp` (valida ids/kind/rol), `enqueueMemberOp` (coalescing por
+  fila con tope de cola), `serializeMemberOps`/`parseMemberOps` (versionado y
+  tolerante a filas rotas), `flushMemberOps` (cliente inyectado, reintentable vs
+  permanente), y los envoltorios `enqueueMemberOpPersistent`,
+  `pendingMemberOps(Count)`, `loadDeadMemberOps`/`saveDeadMemberOps`,
+  `clearMemberOps`.
+- `src/lib/membersClient.ts`: separa escrituras **remotas crudas**
+  (`addEventMemberRemote`, `setEventMemberRoleRemote`, `removeEventMemberRemote`)
+  de las **de la app**. `setEventMemberRole`/`removeEventMember` encolan si el
+  fallo es `offline` y devuelven `{queued:true}`; el resto de errores se
+  propagan. Nuevo `flushMembersOutbox()` que compone `flushMemberOps` con el
+  cliente Supabase y persiste pendientes y cuarentena.
+- `src/live/LiveMembersPanel.tsx`: rol y baja ya no se deshabilitan sin conexión;
+  `reload` drena la cola antes de leer; aviso "Sin conexión: el cambio se enviará
+  al reconectar" y contador "⏳ N cambios pendientes de envío". Invitar sigue
+  requiriendo conexión.
+- `__tests__/membersOutbox.test.ts` (nuevo, 26 casos) + `package.json`
+  (`test:logic`).
+
+### Pruebas
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npx jest __tests__/membersOutbox.test.ts` | **26/26** |
+| `npm run test:logic` | **316/316** (antes 290; +26) |
+| `npm run test:sync:pg` | **66/66** (regresión del camino de sincronización) |
+
+Los tests cubren: normalización (ids vacíos, kind desconocido, rol inválido,
+`remove` descarta rol, `queuedAt` por defecto); coalescing (último rol gana,
+upsert+role, role+remove, upsert+remove, **remove+role no resucita**,
+remove+upsert sí re-agrega, aislamiento por usuario/evento, tope de cola);
+(de)serialización (round-trip, filas inválidas descartadas, JSON corrupto,
+versión distinta); drenaje (éxito en orden, red detiene y conserva, RLS a
+cuarentena y sigue, 5xx detiene, cola vacía); y persistencia real contra el mock
+de AsyncStorage (encolar+dedupe, filtro por evento, resultado del drenaje
+persistido, cuarentena con tope, `clear`).
+
+### Control negativo
+
+- Cambiar el coalescing `remove`+`role` para que devuelva `role` (resucitar) →
+  **1 fallo** ("remove seguido de role NO resucita al colaborador"). Restaurado:
+  26/26.
+
+### Límites honestos
+
+- **Sin test de componente**: el repo no trae `@testing-library/react-native`.
+  El cableado de `run()`/`reload()` se valida con `tsc`; la lógica del outbox es
+  pura y está cubierta.
+- **El alta offline no existe por diseño** (ver arriba). Si se quisiera, haría
+  falta validar el `user_id` contra `auth.users` sin red, algo que el cliente no
+  puede hacer de forma segura.
+- **La cuarentena no tiene UI propia todavía**: se persiste y se recorta, pero el
+  panel no la muestra; un cambio permanente (p. ej. un 403 por haber perdido el
+  rol de owner) desaparece de la cola activa y queda en `members-outbox-dead`.
+  Siguiente paso natural: mostrarla y permitir reintentar/descartar (patrón del
+  HITO 27, ya aplicado a la cola de sync).
+- **Sin verificación contra Supabase real**: todo es lógica pura + mock de
+  AsyncStorage; la escritura real sigue pendiente de staging (ver pendientes).
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0013` a un Supabase de staging y reejecutar allí `test:rls:pg`,
+  `test:sync:pg` y un test HTTP real de `/members/invite`, `/ai/*`, aceptación y
+  escrituras de `event_members`.
+- UI de cuarentena para `members-outbox-dead` (mostrar/reintentar/descartar).
+- `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
+- Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
+  `error.code` al usuario.

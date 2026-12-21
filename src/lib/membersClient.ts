@@ -12,10 +12,23 @@ import {
   type MemberRow,
 } from './members';
 import { resolveMembersWithCache, type MembersFetchResult } from './membersCache';
+import {
+  enqueueMemberOpPersistent,
+  flushMemberOps,
+  loadDeadMemberOps,
+  loadMemberOps,
+  pendingMemberOpsCount,
+  saveDeadMemberOps,
+  saveMemberOps,
+  type MemberFlushSummary,
+} from './membersOutbox';
+import { classifySyncError } from '../sync/syncErrors';
 import { supabase } from './supabase';
 import type { MemberRole } from './team';
 
 export type { MembersFetchResult } from './membersCache';
+export type { MemberFlushSummary, MemberOp } from './membersOutbox';
+export { pendingMemberOpsCount } from './membersOutbox';
 
 const TABLE = 'event_members';
 const COLUMNS = 'event_id,user_id,role,created_at';
@@ -52,7 +65,14 @@ export function fetchEventMembersWithCache(eventId: string): Promise<MembersFetc
   return resolveMembersWithCache(eventId, fetchEventMembers);
 }
 
-export async function addEventMember(
+export interface MemberWriteOutcome {
+  /** true si el cambio quedó en la cola offline y se enviará al reconectar. */
+  queued: boolean;
+}
+
+// --- Escrituras remotas crudas (siempre requieren red) ---------------------
+
+async function addEventMemberRemote(
   eventId: string,
   userId: string,
   role: MemberRole,
@@ -62,7 +82,7 @@ export async function addEventMember(
   if (error) throw error;
 }
 
-export async function setEventMemberRole(
+async function setEventMemberRoleRemote(
   eventId: string,
   userId: string,
   role: MemberRole,
@@ -76,7 +96,7 @@ export async function setEventMemberRole(
   if (error) throw error;
 }
 
-export async function removeEventMember(eventId: string, userId: string): Promise<void> {
+async function removeEventMemberRemote(eventId: string, userId: string): Promise<void> {
   const { event_id, user_id } = assertIds(eventId, userId);
   const { error } = await supabase
     .from(TABLE)
@@ -84,6 +104,88 @@ export async function removeEventMember(eventId: string, userId: string): Promis
     .eq('event_id', event_id)
     .eq('user_id', user_id);
   if (error) throw error;
+}
+
+// --- Escrituras de la app (offline-first) ----------------------------------
+//
+// HITO 35: el alta exige conexión (el `user_id` es un UUID de Auth que solo el
+// servidor valida con la FK); encolarla offline solo generaría cuarentena por
+// UUIDs mal tipeados. El cambio de rol y la baja sí se encolan: operan sobre un
+// colaborador ya existente y son las acciones que un organizador necesita sin
+// cobertura. Al reconectar, `flushMembersOutbox` las drena en orden.
+
+export async function addEventMember(
+  eventId: string,
+  userId: string,
+  role: MemberRole,
+): Promise<MemberWriteOutcome> {
+  await addEventMemberRemote(eventId, userId, role);
+  return { queued: false };
+}
+
+export async function setEventMemberRole(
+  eventId: string,
+  userId: string,
+  role: MemberRole,
+): Promise<MemberWriteOutcome> {
+  const payload = assertMember(eventId, userId, role);
+  try {
+    await setEventMemberRoleRemote(payload.event_id, payload.user_id, payload.role);
+    return { queued: false };
+  } catch (error) {
+    if (classifySyncError(error).kind !== 'offline') throw error;
+    await enqueueMemberOpPersistent({
+      eventId: payload.event_id,
+      userId: payload.user_id,
+      kind: 'role',
+      role: payload.role,
+      queuedAt: Date.now(),
+    });
+    return { queued: true };
+  }
+}
+
+export async function removeEventMember(
+  eventId: string,
+  userId: string,
+): Promise<MemberWriteOutcome> {
+  const { event_id, user_id } = assertIds(eventId, userId);
+  try {
+    await removeEventMemberRemote(event_id, user_id);
+    return { queued: false };
+  } catch (error) {
+    if (classifySyncError(error).kind !== 'offline') throw error;
+    await enqueueMemberOpPersistent({
+      eventId: event_id,
+      userId: user_id,
+      kind: 'remove',
+      queuedAt: Date.now(),
+    });
+    return { queued: true };
+  }
+}
+
+/**
+ * HITO 35: drena la cola offline. Devuelve el resumen (aplicadas, pendientes,
+ * cuarentena). Un fallo reintentable conserva el resto; uno permanente pasa a
+ * cuarentena. Se llama al abrir el panel y al reconectar.
+ */
+export async function flushMembersOutbox(): Promise<MemberFlushSummary> {
+  const ops = await loadMemberOps();
+  if (ops.length === 0) {
+    return { applied: 0, remaining: [], dead: [], failures: [], stopped: false };
+  }
+  const summary = await flushMemberOps(ops, {
+    upsert: (eventId, userId, role) => addEventMemberRemote(eventId, userId, role),
+    setRole: (eventId, userId, role) => setEventMemberRoleRemote(eventId, userId, role),
+    remove: (eventId, userId) => removeEventMemberRemote(eventId, userId),
+  });
+  await saveMemberOps(summary.remaining);
+  if (summary.dead.length > 0) {
+    const dead = await loadDeadMemberOps();
+    await saveDeadMemberOps([...dead, ...summary.dead]);
+  }
+  return summary;
 }
 
 // HITO 31: el organizador invita por email. La resolución email -> user_id y la

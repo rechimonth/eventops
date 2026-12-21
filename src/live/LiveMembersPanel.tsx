@@ -4,7 +4,9 @@ import { useAuth } from '../auth/AuthProvider';
 import {
   addEventMember,
   fetchEventMembersWithCache,
+  flushMembersOutbox,
   inviteEventMemberByEmail,
+  pendingMemberOpsCount,
   removeEventMember,
   setEventMemberRole,
 } from '../lib/membersClient';
@@ -61,6 +63,8 @@ export function LiveMembersPanel() {
   // conexión y aquí solo hay una lectura guardada.
   const [fromCache, setFromCache] = useState(false);
   const [cachedAt, setCachedAt] = useState<number | null>(null);
+  // HITO 35: cambios de rol/baja guardados sin conexión, pendientes de envío.
+  const [pendingOps, setPendingOps] = useState(0);
   // HITO 33: invitaciones para personas sin cuenta.
   const [pending, setPending] = useState<PendingInvitation[]>([]);
   const [pendingEmail, setPendingEmail] = useState('');
@@ -71,10 +75,20 @@ export function LiveMembersPanel() {
       setMembers([]);
       setFromCache(false);
       setCachedAt(null);
+      setPendingOps(0);
       return;
     }
     setLoading(true);
     setError(null);
+    // HITO 35: al abrir el panel (o al reconectar) drenamos los cambios de rol y
+    // baja que quedaron encolados sin conexión antes de leer la plantilla, para
+    // que la lectura refleje lo ya aplicado. Un fallo de drenaje no rompe la
+    // lectura: la cola queda para el próximo intento.
+    try {
+      await flushMembersOutbox();
+    } catch {
+      // best-effort: la cola se reintenta en el próximo reload
+    }
     try {
       const result = await fetchEventMembersWithCache(eventId);
       setMembers(sortMembers(result.members));
@@ -86,6 +100,11 @@ export function LiveMembersPanel() {
       setCachedAt(null);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      try {
+        setPendingOps(await pendingMemberOpsCount(eventId));
+      } catch {
+        setPendingOps(0);
+      }
       setLoading(false);
     }
   }, [eventId]);
@@ -113,15 +132,22 @@ export function LiveMembersPanel() {
 
   const run = async (
     key: string,
-    action: () => Promise<void>,
+    action: () => Promise<unknown>,
     success?: string,
   ): Promise<boolean> => {
     setError(null);
     setNotice(null);
     setBusy(key);
     try {
-      await action();
-      if (success) setNotice(success);
+      const result = await action();
+      // HITO 35: si el cambio se guardó sin conexión, el aviso lo dice en vez de
+      // fingir que ya se aplicó en el servidor.
+      const queued = !!result && typeof result === 'object' && (result as { queued?: boolean }).queued;
+      if (queued) {
+        setNotice('Sin conexión: el cambio se enviará al reconectar');
+      } else if (success) {
+        setNotice(success);
+      }
       await reload();
       return true;
     } catch (e) {
@@ -223,16 +249,21 @@ export function LiveMembersPanel() {
     <View style={{ marginTop: 16 }}>
       <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>COLABORADORES</Text>
       <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#888' }}>
-        Control de acceso (requiere conexión). El evento y sus datos se comparten por
-        sincronización.
+        Control de acceso. Los cambios de rol y las bajas funcionan sin conexión y
+        se envían al reconectar; invitar requiere conexión.
       </Text>
 
       {loading ? <ActivityIndicator /> : null}
       {fromCache ? (
         <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#D29922' }}>
           🟡 Sin conexión · mostrando copia guardada
-          {cachedAt ? ` (${new Date(cachedAt).toLocaleString()})` : ''}. Las
-          acciones requieren conexión.
+          {cachedAt ? ` (${new Date(cachedAt).toLocaleString()})` : ''}.
+        </Text>
+      ) : null}
+      {pendingOps > 0 ? (
+        <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#D29922' }}>
+          ⏳ {pendingOps} cambio{pendingOps === 1 ? '' : 's'} pendiente
+          {pendingOps === 1 ? '' : 's'} de envío
         </Text>
       ) : null}
       {error ? (
@@ -260,7 +291,7 @@ export function LiveMembersPanel() {
               {isOwner ? (
                 <Button
                   title={nextRole === 'manager' ? 'Hacer gestor' : 'Hacer staff'}
-                  disabled={busy !== null || fromCache}
+                  disabled={busy !== null}
                   onPress={() =>
                     run(
                       `role:${member.userId}`,
@@ -273,7 +304,7 @@ export function LiveMembersPanel() {
               {canRemove ? (
                 <Button
                   title={self ? 'Salir del evento' : 'Quitar'}
-                  disabled={busy !== null || fromCache}
+                  disabled={busy !== null}
                   onPress={() =>
                     run(
                       `del:${member.userId}`,
