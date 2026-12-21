@@ -2747,3 +2747,85 @@ PGlite/PostgreSQL no cambiaron (el hito no toca SQL).
 - Inconsistencia detectada (fuera de alcance): `useAIAgents.ts` llama a `/ai/*`
   sin `Authorization: Bearer`, pero `requireUser` exige JWT → esas llamadas
   devuelven 401. Candidato a hito de corrección.
+
+## HITO 32 — `/ai/*` autenticado y fallos visibles: COMPLETADO
+
+### El fallo real
+
+`functions/server.ts` monta `requireUser` (JWT de Supabase como `Bearer`) en
+`/ai/boundary`, `/ai/scraper` y `/ai/rsvp-chase`. `src/hooks/useAIAgents.ts`
+hacía `fetch` **sin** `Authorization`, así que el backend devolvía 401 en todas
+las llamadas y el `catch` las convertía en respuestas mock. Resultado: la app
+mostraba datos inventados (presupuestos, conteos de pendientes) como si los
+hubiera producido la IA, y el fallo real nunca se veía. Es la misma clase de
+problema que el HITO 5 corrigió en sync: no disfrazar un error concreto de
+"sin conexión" o de éxito.
+
+### Decisión de diseño
+
+- **La lógica se saca del hook a un módulo puro** (`src/lib/aiClient.ts`) con
+  `fetch`, `getToken`, `refreshToken` y temporizadores inyectados. Así el borde
+  HTTP se testea sin React ni red (misma convención que `inviteMember`).
+- **Nunca se finge una respuesta cuando hay backend configurado.** Con
+  `EXPO_PUBLIC_AI_API` presente, un 401/403/429/5xx/red/timeout se devuelve como
+  `{ok:false, code}`; el hook expone `error` para que la UI lo muestre. Los mocks
+  solo aplican si no hay backend (modo demo de desarrollo) o si
+  `EXPO_PUBLIC_USE_MOCKS=true`, y en ambos casos van marcados `source:'mock'`.
+- **Sin sesión no se llama al backend** (`no_session`): evita un 401 inútil y
+  deja claro que hay que iniciar sesión.
+- **Un 401 se reintenta una sola vez tras `refreshSession()`.** Si el refresco
+  falla o devuelve el mismo token, se reporta `unauthorized` (sin bucles).
+- **Sin fuga de credenciales:** el token solo viaja en el header; los mensajes de
+  error son fijos y no interpolan la respuesta del servidor.
+
+### Archivos
+
+- `src/lib/aiClient.ts` (nuevo): `requestAi` (clasificación
+  `no_backend|no_session|unauthorized|forbidden|rate_limited|server|client|network|timeout|bad_response`),
+  `mockAiResponse` (respuestas quemadas, siempre `mock: true`), normalización de
+  la barra final del base.
+- `src/hooks/useAIAgents.ts`: wrapper fino; inyecta el JWT de Supabase y
+  `refreshSession`, devuelve `AiResult<T>` y expone `loading`/`error`/`resetError`.
+- `__tests__/aiClient.test.ts` (nuevo, 20 casos) + `package.json` (`test:logic`).
+
+### Pruebas
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npx jest __tests__/aiClient.test.ts` | **20/20** |
+| `npm run test:logic` | **240/240** (antes 220; +20) |
+| `tsc functions/server.ts … --strict` | exit 0 |
+| Smoke HTTP (`PORT=8799`, Supabase dummy) | `/ai/boundary` sin header → **401**; con `Bearer` inválido → **401**; `/ai/rsvp-chase` sin header → **401** (auth antes de validar body); `/nope` → **404** |
+
+Los tests cubren: header `Bearer` + cuerpo JSON + URL; `no_session` sin llamar a
+`fetch`; refresco y reintento único en 401 (y los dos casos en que **no** debe
+reintentar); 403/429/5xx/4xx como códigos distintos; red vs timeout; 2xx sin JSON;
+`no_backend`; mocks marcados y sin tocar la red; barra final; token ausente de los
+mensajes de error.
+
+### Control negativo
+
+- Quitando el header `Authorization` de `attempt()` fallan exactamente 2 tests
+  (el del header y el del reintento con token refrescado): 18/20. Restaurado:
+  20/20.
+
+### Límites honestos
+
+- **No hay JWT real en este entorno**, así que el smoke prueba que la ruta exige
+  autenticación (401), no el camino autenticado completo. La correspondencia
+  header→backend se prueba en el módulo puro (mismo header que `membersClient`).
+- **`useAIAgents` sigue sin consumidores en la app**: no existe pantalla de IA.
+  El hook queda correcto y tipado para cuando se cablee; no se inventó UI.
+- El timeout del cliente (8 s) es menor que el del backend (15 s) a propósito:
+  el cliente corta antes y muestra `timeout` en vez de esperar.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0012` a un Supabase de staging y reejecutar allí `test:rls:pg`,
+  `test:sync:pg` y un test HTTP real de `/members/invite` y `/ai/*`.
+- Invitación a personas **sin cuenta**: token + aceptación (`event_invitations`).
+- `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
+- Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
+  `error.code` al usuario.

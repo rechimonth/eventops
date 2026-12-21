@@ -1,64 +1,93 @@
-import { useState } from 'react';
+// HITO 32: hooks a microservicios IA. Toda la lógica vive en `lib/aiClient`
+// (pura y testeada); acá solo se inyectan el token de Supabase y `fetch`.
+//
+// Un fallo ya no se disfraza de respuesta: el método devuelve `{ok:false,code}`
+// y el hook expone `error` para que la UI lo muestre. Los mocks solo se usan si
+// el backend no está configurado o si EXPO_PUBLIC_USE_MOCKS=true.
 
-// FASE 5 + FASE 8: hooks a microservicios IA con fallback offline.
-// Sin keys/backend: respuestas quemadas tras 2s para desarrollar la UI.
+import { useCallback, useMemo, useState } from 'react';
+import { requestAi, type AiDeps, type AiError, type AiPath, type AiResult } from '../lib/aiClient';
+import { supabase } from '../lib/supabase';
+
 const API = process.env.EXPO_PUBLIC_AI_API ?? '';
 const MOCK_AI = (process.env.EXPO_PUBLIC_USE_MOCKS ?? 'false').toLowerCase() === 'true';
 
-const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-const FALLBACK = {
-  boundary: (input: string) => ({
-    mock: true as const,
-    options: [
-      `Firme: "Gracias por tu mensaje. Ya decidimos: ${input.slice(0, 40)}… no habrá cambios."`,
-      `Cálida: "¡Te queremos! Por logística no podemos sumar más, pero te guardamos un lugar especial en la fiesta."`,
-      `Neutra: "Anotado. Lo evaluamos con el/la planner y te confirmamos por este medio."`,
-    ],
-  }),
-  scraper: (query: string) => ({ query, avgRange: 'USD 400-1200', source: 'mock offline', mock: true as const }),
-  rsvpChase: (eventId: string) => ({ eventId, chased: 9, note: 'mock: 9 pendientes con recordatorio programado', mock: true as const }),
-};
-
-async function post(path: string, body: any) {
-  if (!API || MOCK_AI) {
-    await wait(2000);
-    if (path === '/ai/boundary') return FALLBACK.boundary(String(body.input ?? ''));
-    if (path === '/ai/scraper') return FALLBACK.scraper(String(body.query ?? ''));
-    return FALLBACK.rsvpChase(String(body.eventId ?? ''));
-  }
+async function currentToken(): Promise<string | null> {
   try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 8000);
-    const r = await fetch(`${API}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctrl.signal });
-    clearTimeout(t);
-    if (!r.ok) throw new Error(`AI ${path}: ${r.status}`);
-    return r.json();
+    const { data } = await supabase.auth.getSession();
+    return data.session?.access_token ?? null;
   } catch {
-    await wait(2000); // red inestable => fallback quemado, la UI sigue viva
-    if (path === '/ai/boundary') return FALLBACK.boundary(String(body.input ?? ''));
-    if (path === '/ai/scraper') return FALLBACK.scraper(String(body.query ?? ''));
-    return FALLBACK.rsvpChase(String(body.eventId ?? ''));
+    return null;
   }
+}
+
+async function renewedToken(): Promise<string | null> {
+  try {
+    const { data, error } = await supabase.auth.refreshSession();
+    if (error) return null;
+    return data.session?.access_token ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export interface BoundaryReply {
+  options: string | string[];
+  mock?: true;
+}
+
+export interface ScraperReply {
+  query: string;
+  hint?: string;
+  avgRange?: string;
+  provisional?: boolean;
+  mock?: true;
+}
+
+export interface RsvpChaseReply {
+  eventId: string;
+  pending?: number;
+  sent?: number;
+  chased?: number;
+  note?: string;
+  mock?: true;
 }
 
 export function useAIAgents() {
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<AiError | null>(null);
 
-  const boundary = async (input: string) => {
-    setLoading(true);
-    try { return await post('/ai/boundary', { input }); }
-    finally { setLoading(false); }
+  const deps = useMemo<AiDeps>(
+    () => ({
+      apiBase: API,
+      useMocks: MOCK_AI,
+      getToken: currentToken,
+      refreshToken: renewedToken,
+      fetch: (url, init) => fetch(url, init),
+    }),
+    [],
+  );
+
+  const run = useCallback(
+    async <T,>(path: AiPath, body: Record<string, unknown>): Promise<AiResult<T>> => {
+      setLoading(true);
+      try {
+        const result = await requestAi<T>(deps, path, body);
+        setError(result.ok ? null : result);
+        return result;
+      } finally {
+        setLoading(false);
+      }
+    },
+    [deps],
+  );
+
+  return {
+    loading,
+    error,
+    resetError: useCallback(() => setError(null), []),
+    boundary: (input: string) => run<BoundaryReply>('/ai/boundary', { input }),
+    scraper: (query: string) => run<ScraperReply>('/ai/scraper', { query }),
+    rsvpChase: (eventId: string) => run<RsvpChaseReply>('/ai/rsvp-chase', { eventId }),
   };
-  const scraper = async (query: string) => {
-    setLoading(true);
-    try { return await post('/ai/scraper', { query }); }
-    finally { setLoading(false); }
-  };
-  const rsvpChase = async (eventId: string) => {
-    setLoading(true);
-    try { return await post('/ai/rsvp-chase', { eventId }); }
-    finally { setLoading(false); }
-  };
-  return { loading, boundary, scraper, rsvpChase };
 }
