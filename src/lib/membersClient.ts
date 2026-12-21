@@ -85,3 +85,37 @@ export async function removeEventMember(eventId: string, userId: string): Promis
     .eq('user_id', user_id);
   if (error) throw error;
 }
+
+// HITO 31: el organizador invita por email. La resolución email -> user_id y la
+// autorización (¿es el propietario?) viven en el backend con `service_role`;
+// aquí solo se manda el JWT de la sesión.
+const API = process.env.EXPO_PUBLIC_AI_API ?? '';
+
+export async function inviteEventMemberByEmail(
+  eventId: string,
+  email: string,
+  role: MemberRole,
+): Promise<string> {
+  if (!API) throw new Error('El backend no está configurado (EXPO_PUBLIC_AI_API)');
+  const { data } = await supabase.auth.getSession();
+  const token = data.session?.access_token;
+  if (!token) throw new Error('Necesitás iniciar sesión para invitar');
+
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const r = await fetch(`${API}/members/invite`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ eventId: eventId.trim(), email, role }),
+      signal: ctrl.signal,
+    });
+    const body = (await r.json().catch(() => null)) as { ok?: boolean; userId?: string; error?: string } | null;
+    if (!r.ok || !body?.ok) {
+      throw new Error(body?.error ?? 'No se pudo completar la invitación');
+    }
+    return String(body.userId ?? '');
+  } finally {
+    clearTimeout(t);
+  }
+}

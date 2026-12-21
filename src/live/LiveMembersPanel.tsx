@@ -4,9 +4,11 @@ import { useAuth } from '../auth/AuthProvider';
 import {
   addEventMember,
   fetchEventMembersWithCache,
+  inviteEventMemberByEmail,
   removeEventMember,
   setEventMemberRole,
 } from '../lib/membersClient';
+import { normalizeEmail } from '../lib/inviteMember';
 import {
   canRemoveMember,
   isSelf,
@@ -45,6 +47,7 @@ export function LiveMembersPanel() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [inviteId, setInviteId] = useState('');
+  const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<MemberRole>('staff');
   // HITO 30: si la plantilla viene de la copia offline, las acciones que
   // escriben (invitar/rol/quitar) se deshabilitan: el plano de control exige
@@ -129,6 +132,26 @@ export function LiveMembersPanel() {
     if (ok) setInviteId('');
   };
 
+  const onInviteByEmail = async () => {
+    if (fromCache) {
+      setError('Necesitás conexión para invitar colaboradores');
+      return;
+    }
+    const email = normalizeEmail(inviteEmail);
+    if (!email) {
+      setError('Email inválido');
+      return;
+    }
+    const ok = await run(
+      'invite-email',
+      async () => {
+        await inviteEventMemberByEmail(eventId, email, inviteRole);
+      },
+      'Colaborador agregado',
+    );
+    if (ok) setInviteEmail('');
+  };
+
   return (
     <View style={{ marginTop: 16 }}>
       <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>COLABORADORES</Text>
@@ -197,6 +220,41 @@ export function LiveMembersPanel() {
           </View>
         );
       })}
+
+      {isOwner ? (
+        <View style={{ marginTop: 8 }}>
+          <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>
+            Invitar por email
+          </Text>
+          <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#888' }}>
+            La persona debe tener una cuenta creada con ese email.
+          </Text>
+          <TextInput
+            placeholder="nombre@dominio.com"
+            value={inviteEmail}
+            onChangeText={setInviteEmail}
+            autoCapitalize="none"
+            autoCorrect={false}
+            keyboardType="email-address"
+            style={inputStyle}
+          />
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <Button
+              title={inviteRole === 'staff' ? '✓ Staff' : 'Staff'}
+              onPress={() => setInviteRole('staff')}
+            />
+            <Button
+              title={inviteRole === 'manager' ? '✓ Gestor' : 'Gestor'}
+              onPress={() => setInviteRole('manager')}
+            />
+            <Button
+              title="Invitar por email"
+              disabled={busy !== null || fromCache || inviteEmail.trim() === ''}
+              onPress={onInviteByEmail}
+            />
+          </View>
+        </View>
+      ) : null}
 
       {isOwner ? (
         <View style={{ marginTop: 8 }}>

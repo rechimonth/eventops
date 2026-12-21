@@ -1,4 +1,5 @@
 import express, { Request, Response, NextFunction } from 'express';
+import { inviteMemberByEmail, type InviteFailureCode } from '../src/lib/inviteMember';
 
 // EventOps AI/ops backend (Node ligero). Endurecido sin dependencias extra:
 // - body 10kb, timeout 15s, rate-limit en memoria, CORS allowlist para la landing
@@ -168,6 +169,82 @@ app.post('/rsvp', limiter(20), async (req: Request, res: Response) => {
     res.json({ ok: true });
   } catch {
     res.status(500).json({ ok: false });
+  }
+});
+
+// El Admin API no expone "buscar por email": se pagina `listUsers`. Se corta a
+// 20 páginas (20k usuarios) para acotar latencia; más allá se responde not_found.
+async function findUserIdByEmail(sb: any, email: string): Promise<string | null> {
+  const perPage = 1000;
+  for (let page = 1; page <= 20; page++) {
+    const { data, error } = await sb.auth.admin.listUsers({ page, perPage });
+    if (error) throw error;
+    const users: any[] = data?.users ?? [];
+    const hit = users.find((u) => typeof u.email === 'string' && u.email.trim().toLowerCase() === email);
+    if (hit) return hit.id;
+    if (users.length < perPage) return null;
+  }
+  return null;
+}
+
+const INVITE_STATUS: Record<InviteFailureCode, number> = {
+  invalid_input: 400,
+  // 404 tanto para "no es tuyo" como para "no existe": no se filtra la existencia.
+  not_owner: 404,
+  not_found: 404,
+  self: 409,
+  already_member: 409,
+  error: 500,
+};
+
+// HITO 31: invitar colaboradores por email. El organizador conoce emails, no
+// UUIDs. La autorización se decide en `inviteMemberByEmail` ANTES de tocar el
+// directorio, así que un tercero no puede usar el endpoint para enumerar
+// cuentas. `service_role` vive solo aquí, nunca en la app móvil.
+app.post('/members/invite', limiter(10), requireUser, async (req: Request, res: Response) => {
+  try {
+    const { createClient } = await import('@supabase/supabase-js');
+    const sb = createClient(SUPABASE_URL!, SUPABASE_SERVICE_ROLE_KEY!, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+
+    const result = await inviteMemberByEmail(
+      {
+        getEventOwner: async (eventId) => {
+          const { data, error } = await sb
+            .from('events').select('owner_id').eq('id', eventId).maybeSingle();
+          if (error) throw error;
+          return (data?.owner_id as string | undefined) ?? null;
+        },
+        lookupUserIdByEmail: (email) => findUserIdByEmail(sb, email),
+        isMember: async (eventId, userId) => {
+          const { data, error } = await sb
+            .from('event_members').select('user_id')
+            .eq('event_id', eventId).eq('user_id', userId).maybeSingle();
+          if (error) throw error;
+          return !!data;
+        },
+        addMember: async (eventId, userId, role) => {
+          const { error } = await sb
+            .from('event_members').insert({ event_id: eventId, user_id: userId, role });
+          if (error) throw error;
+        },
+      },
+      {
+        eventId: String(req.body?.eventId ?? ''),
+        email: String(req.body?.email ?? ''),
+        role: req.body?.role,
+        callerId: String(res.locals.userId ?? ''),
+      },
+    );
+
+    if (!result.ok) {
+      res.status(INVITE_STATUS[result.code]).json({ ok: false, code: result.code, error: result.message });
+      return;
+    }
+    res.json({ ok: true, userId: result.userId });
+  } catch {
+    res.status(500).json({ ok: false, code: 'error', error: 'No se pudo completar la invitación' });
   }
 });
 

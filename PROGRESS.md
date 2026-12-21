@@ -5,6 +5,15 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 31)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `4828731`
+  (HITOS 1–30 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (18 s).
+- PostgreSQL nativo no fue necesario: el hito no toca SQL (no hay migración
+  nueva). Las suites PGlite/PostgreSQL no cambiaron; `test:rls:pg` no se reejecutó.
+
 ## Estado del entorno (ejecución HITO 30)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -2620,3 +2629,121 @@ Las suites PGlite/PostgreSQL no cambiaron (el hito no toca SQL).
 - `event_members` sigue sin sincronizarse offline para ESCRITURA (por diseño:
   plano de control con RLS owner-only y sin PK apta para WatermelonDB). La
   lectura ya es offline vía HITO 30.
+
+## HITO 31 — Invitación de colaboradores por email: COMPLETADO
+
+### El fallo real
+
+`event_members` referencia `user_id` (UUID de Supabase Auth), pero el
+organizador conoce a las personas por su **email**. La UI obligaba a pegar un
+UUID, que nadie tiene a mano: en la práctica la función de colaboradores era
+inutilizable sin que el invitado te mandara su `auth.uid()`. Esto era el último
+pendiente funcional del roadmap (no un problema de sincronización).
+
+### Decisión de diseño
+
+- **El backend resuelve email → user_id**, no la app. El Admin API exige
+  `service_role`; la app móvil nunca la tiene (regla del proyecto). Nuevo
+  endpoint `POST /members/invite` en `functions/server.ts`, con el mismo patrón
+  ya usado en `/ai/rsvp-chase`: `requireUser` (JWT) + cliente `service_role` +
+  comprobación explícita de propiedad.
+- **La autorización se decide ANTES de consultar el directorio.** El orden es la
+  propiedad de seguridad: si se resolviera el email primero, cualquier usuario
+  autenticado podría usar el endpoint como oráculo para averiguar qué emails
+  tienen cuenta. Se prueba explícitamente (test que afirma `lookup` no llamado).
+- **No se filtra la existencia del evento.** "No es tuyo" y "no existe" devuelven
+  la misma respuesta (`not_owner`, HTTP 404), así que un tercero no puede
+  distinguir eventos reales de inventados.
+- **Sin tabla nueva ni migración.** La invitación crea la fila de `event_members`
+  que ya existe; no hay invitaciones pendientes con token (eso sería otro hito:
+  invitar a alguien *sin* cuenta requiere un flujo de aceptación y un token).
+- **Rechazos explícitos:** auto-invitación (`self`) y membresía duplicada
+  (`already_member`) se detectan antes de insertar; la RLS de 0010 sigue siendo
+  la última línea (el `service_role` la salta, por eso la comprobación en código).
+
+### Archivos
+
+- `src/lib/inviteMember.ts` (nuevo): módulo **puro** (sin Supabase ni React).
+  `normalizeEmail` (recorta, minúsculas, longitud ≤254, sin espacios),
+  `inviteMemberByEmail(deps, input)` con dependencias inyectadas
+  (`getEventOwner`, `lookupUserIdByEmail`, `isMember`, `addMember`) y resultado
+  discriminado `{ok:true,userId} | {ok:false,code,message}`.
+- `functions/server.ts`: `POST /members/invite` (`limiter(10)` + `requireUser`),
+  `findUserIdByEmail` (paginado sobre `auth.admin.listUsers`) y mapa
+  `code → HTTP` (400/404/409/500).
+- `src/lib/membersClient.ts`: `inviteEventMemberByEmail` manda el JWT de la
+  sesión; traduce la respuesta del backend a un `Error` con el mensaje en español.
+- `src/live/LiveMembersPanel.tsx`: bloque "Invitar por email" (input + rol
+  compartido + botón), deshabilitado con `fromCache` (sin conexión) y aviso de
+  que la persona debe tener cuenta.
+- `__tests__/inviteMember.test.ts` (nuevo) + `package.json` (`test:logic`).
+
+### Reglas de seguridad / corrección
+
+- El email se normaliza **antes** de buscar: `'  Ana@Example.COM '` consulta
+  `ana@example.com`.
+- Un fallo de infraestructura (directorio o insert) devuelve `error`, nunca
+  `not_found`: no se confunde "no existe" con "no pude preguntar".
+- El endpoint no devuelve el email en la respuesta (solo `userId`); no hay eco de
+  PII.
+- `service_role` vive solo en el backend; la app usa el JWT del usuario.
+
+### Pruebas
+
+`npm run test:logic` → **220/220** (antes 206; +14 en `inviteMember`). Cubren:
+normalización (incluye rechazos); validación sin tocar dependencias; rechazo a
+no-propietarios; equivalencia evento-ajeno/inexistente; **no consultar el
+directorio sin autorización**; email sin cuenta; auto-invitación; duplicado;
+normalización antes de la búsqueda; alta con el rol pedido; errores del
+directorio y del insert; mensajes por código.
+
+### Control negativo
+
+- Moviendo la consulta al directorio **antes** del chequeo de propiedad y
+  relajando el chequeo a `if (!owner)` fallan exactamente 3 tests (los de
+  autorización y orden); restaurado el código: 14/14.
+- El resto de la suite sigue verde (220/220).
+
+### Evidencia (2026-12-21)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **220/220** (antes 206; +14) |
+| `tsc functions/server.ts` (compilación del backend) | exit 0 |
+| Smoke HTTP del backend compilado (`PORT=8799`) | sin token → **401**; token falso → **401**; ruta inexistente → **404**; arranque OK |
+
+Sin migraciones nuevas. No se tocó el esquema remoto ni `main`. Las suites
+PGlite/PostgreSQL no cambiaron (el hito no toca SQL).
+
+### Límites honestos
+
+- **El Admin API no expone "buscar usuario por email":** `findUserIdByEmail`
+  pagina `listUsers` (1000/página, tope 20 páginas ≈ 20k usuarios). Más allá de
+  ese tope responde `not_found`. Es correcto pero O(n): en un proyecto grande
+  convendría un índice propio (tabla `user_directory` mantenida por trigger) o
+  un flujo de invitación por token.
+- **Solo invita a quien YA tiene cuenta.** Invitar a alguien sin cuenta requiere
+  un flujo de invitación con token y aceptación posterior (hito futuro).
+- **No hay test HTTP con Supabase real**: el smoke verifica routing y auth (401),
+  no el camino autenticado completo. El camino completo (resolver + insertar) se
+  prueba en el módulo puro con dobles del borde de I/O. Falta staging para
+  ejercitarlo de verdad.
+- La UI se valida con `tsc`; no se montó en dispositivo (Expo Go no incluye
+  WatermelonDB).
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0012` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg`, y ahora también un test HTTP real de
+  `/members/invite` (prohibido en producción; sin staging aún).
+- Invitación a personas **sin cuenta**: token + aceptación (tabla
+  `event_invitations` + RLS + pantalla de aceptación).
+- `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
+- `event_members` sigue sin sincronizarse offline para ESCRITURA (por diseño:
+  plano de control con RLS owner-only y sin PK apta para WatermelonDB). La
+  lectura ya es offline vía HITO 30.
+- Inconsistencia detectada (fuera de alcance): `useAIAgents.ts` llama a `/ai/*`
+  sin `Authorization: Bearer`, pero `requireUser` exige JWT → esas llamadas
+  devuelven 401. Candidato a hito de corrección.
