@@ -3144,3 +3144,107 @@ persistido, cuarentena con tope, `clear`).
 - `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
 - Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
   `error.code` al usuario.
+
+## HITO 36 — Cuarentena del outbox de colaboradores: COMPLETADO
+
+### Problema
+
+Hasta el HITO 35 un cambio de rol o una baja que fallaba de forma **permanente**
+(403/RLS, esquema, constraint) pasaba a `members-outbox-dead` y desaparecía de la
+vista: el panel solo contaba la cola activa (`pendingOps`). El organizador veía
+"0 pendientes" y creía que el cambio se había aplicado. Además se perdía el motivo
+real del rechazo y `flushMembersOutbox` **concatenaba** la cuarentena, así que
+reintentar y volver a fallar dejaba una fila duplicada por intento.
+
+### Decisión de diseño
+
+- Módulo puro + persistencia en `src/lib/membersDeadLetter.ts`, mismo patrón que
+  el HITO 27 para la cola de sincronización: reintentar devuelve la operación a la
+  cola activa; descartar exige claves explícitas.
+- **Identidad por fila** (`eventId:userId`), no por id de entrada: el outbox
+  deduplica por fila desde el HITO 35.
+- **Reintentar fija `queuedAt = now`** y limpia `reason`. No es cosmético: si
+  conservara la hora original, la entrada reintentada sería la más antigua y el
+  tope `MEMBERS_OUTBOX_MAX` la descartaría primero, justo después de que el
+  usuario pidiera reintentarla.
+- **Si la cola activa ya tiene una intención igual o más nueva** para la fila, la
+  entrada en cuarentena se omite (`skipped`) y **se conserva**: no se borra sola,
+  el descarte es explícito.
+- **Motivo visible** (`MemberOp.reason`, opcional y aditivo, sin cambiar la
+  versión del snapshot): el drenaje guarda `failure.kind` y la UI lo traduce
+  ("Sin permiso (RLS)", "Esquema desactualizado", …). Ataca el punto 10 del
+  diagnóstico (errores ocultos detrás de un `offline` genérico) sin abrir permisos.
+- **Fusión por fila al encolar cuarentena** (`mergeDeadMemberOps`): la intención
+  más nueva gana y se respeta `MEMBERS_OUTBOX_DEAD_MAX`; corrige la duplicación
+  por reintento heredada del HITO 35.
+- Reintentar desde el panel **drena de inmediato** (reutiliza `reload()`, que ya
+  llama a `flushMembersOutbox`), así que si vuelve a fallar reaparece con su
+  motivo en vez de esperar a la próxima apertura.
+
+### Archivos
+
+- `src/lib/membersDeadLetter.ts` (nuevo): `requeueDeadMemberOps`,
+  `discardDeadMemberOps`, `mergeDeadMemberOps`, `filterMemberOpsByEvent`,
+  `describeMemberOp`, `describeMemberOpReason`, `trimActive`, y los envoltorios
+  `listDeadMemberOps`, `deadMemberOpsCount`, `requeueDeadMemberOpsPersistent`,
+  `discardDeadMemberOpsPersistent`.
+- `src/lib/membersOutbox.ts`: `MemberOp.reason` opcional (validado contra
+  `SyncErrorKind`, descartado si es desconocido, limpiado al coalescer una
+  intención nueva); `flushMemberOps` adjunta `failure.kind` al pasar a cuarentena.
+- `src/lib/membersClient.ts`: `flushMembersOutbox` fusiona por fila en vez de
+  concatenar; re-exporta la API de cuarentena.
+- `src/live/LiveMembersPanel.tsx`: bloque "🧯 N cambios en cuarentena · revisar"
+  con motivo por fila, Reintentar/Descartar por entrada y "Reintentar todo" (solo
+  si hay más de una). Visible también para un colaborador que intentó salir.
+- `__tests__/membersDeadLetter.test.ts` (nuevo, 23 casos);
+  `__tests__/membersOutbox.test.ts` ajustado al nuevo `reason`;
+  `package.json` (`test:logic`).
+
+### Pruebas
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npx jest __tests__/membersDeadLetter.test.ts` | **23/23** |
+| `npm run test:logic` | **339/339** (antes 316; +23) |
+| `npm run test:sync:pg` | **66/66** |
+
+Cubren: reintento total/parcial/clave inexistente; conflicto contra la cola
+(obsoleta se omite y se conserva; más nueva reemplaza); tope de cola que descarta
+lo más antiguo y nunca lo reintentado; descarte explícito y su no-op; fusión por
+fila (la más nueva gana, el tope conserva lo nuevo); etiquetas y motivos; y el
+ciclo completo en AsyncStorage real: encolar → 403 → cuarentena con motivo →
+reintentar → aplicar → cuarentena vacía, más "reintentar y volver a fallar no
+duplica".
+
+### Control negativo
+
+- No refrescar `queuedAt` al reintentar → **3 fallos** (hora actual, tope de cola,
+  persistencia).
+- `mergeDeadMemberOps` con last-write-wins en vez de newest-wins → **1 fallo**
+  ("una entrada más vieja no pisa a la que ya estaba").
+Restaurado: 23/23.
+
+### Límites honestos
+
+- **Sin test de componente**: el repo no trae `@testing-library/react-native`. El
+  cableado del panel (estado, botones, orden requeue→reload) se valida con `tsc`;
+  la lógica está cubierta por tests puros y de persistencia.
+- **Sin verificación contra Supabase real**: el 403/42P01 se simulan con la forma
+  que produce PostgREST; el test de staging sigue pendiente (ver pendientes).
+- El motivo es un código (`SyncErrorKind`), no el mensaje crudo del servidor: se
+  evita exponer detalles internos y el texto queda traducible.
+- Reintentar **no** revalida permisos localmente; si el usuario perdió el rol de
+  owner, volverá a cuarentena con "Sin permiso (RLS)". Es lo correcto: el servidor
+  es la autoridad.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0013` a un Supabase de staging y reejecutar allí `test:rls:pg`,
+  `test:sync:pg` y un test HTTP real de `/members/invite`, `/ai/*`, aceptación y
+  escrituras de `event_members`.
+- `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
+- Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
+  `error.code` al usuario.
+

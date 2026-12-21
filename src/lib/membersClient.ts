@@ -22,13 +22,23 @@ import {
   saveMemberOps,
   type MemberFlushSummary,
 } from './membersOutbox';
+import { mergeDeadMemberOps } from './membersDeadLetter';
 import { classifySyncError } from '../sync/syncErrors';
 import { supabase } from './supabase';
 import type { MemberRole } from './team';
 
 export type { MembersFetchResult } from './membersCache';
 export type { MemberFlushSummary, MemberOp } from './membersOutbox';
-export { pendingMemberOpsCount } from './membersOutbox';
+export { memberOpKey, pendingMemberOpsCount } from './membersOutbox';
+// HITO 36: la cuarentena se revisa desde el panel de colaboradores.
+export {
+  deadMemberOpsCount,
+  describeMemberOp,
+  describeMemberOpReason,
+  discardDeadMemberOpsPersistent,
+  listDeadMemberOps,
+  requeueDeadMemberOpsPersistent,
+} from './membersDeadLetter';
 
 const TABLE = 'event_members';
 const COLUMNS = 'event_id,user_id,role,created_at';
@@ -183,7 +193,9 @@ export async function flushMembersOutbox(): Promise<MemberFlushSummary> {
   await saveMemberOps(summary.remaining);
   if (summary.dead.length > 0) {
     const dead = await loadDeadMemberOps();
-    await saveDeadMemberOps([...dead, ...summary.dead]);
+    // HITO 36: fusionar por fila. Antes se concatenaba, así que reintentar y
+    // volver a fallar dejaba una entrada duplicada por intento en cuarentena.
+    await saveDeadMemberOps(mergeDeadMemberOps(dead, summary.dead));
   }
   return summary;
 }

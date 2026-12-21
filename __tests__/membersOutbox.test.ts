@@ -228,7 +228,8 @@ describe('flushMemberOps', () => {
 
     expect(summary.applied).toBe(2);
     expect(summary.stopped).toBe(false);
-    expect(summary.dead).toEqual([ops[1]]);
+    // HITO 36: la cuarentena conserva el motivo real del rechazo.
+    expect(summary.dead).toEqual([{ ...ops[1], reason: 'forbidden' }]);
     expect(summary.remaining).toEqual([]);
     expect(summary.failures[0].failure.kind).toBe('forbidden');
     expect(client.remove).toHaveBeenCalledWith(EV_A, U1);

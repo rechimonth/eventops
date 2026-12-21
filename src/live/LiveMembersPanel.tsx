@@ -1,14 +1,21 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Button, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Button, Pressable, Text, TextInput, View } from 'react-native';
 import { useAuth } from '../auth/AuthProvider';
 import {
   addEventMember,
+  describeMemberOp,
+  describeMemberOpReason,
+  discardDeadMemberOpsPersistent,
   fetchEventMembersWithCache,
   flushMembersOutbox,
   inviteEventMemberByEmail,
+  listDeadMemberOps,
+  memberOpKey,
   pendingMemberOpsCount,
   removeEventMember,
+  requeueDeadMemberOpsPersistent,
   setEventMemberRole,
+  type MemberOp,
 } from '../lib/membersClient';
 import {
   createEventInvitation,
@@ -65,6 +72,9 @@ export function LiveMembersPanel() {
   const [cachedAt, setCachedAt] = useState<number | null>(null);
   // HITO 35: cambios de rol/baja guardados sin conexión, pendientes de envío.
   const [pendingOps, setPendingOps] = useState(0);
+  // HITO 36: cambios que el servidor rechazó de forma permanente (cuarentena).
+  const [deadOps, setDeadOps] = useState<MemberOp[]>([]);
+  const [quarantineOpen, setQuarantineOpen] = useState(false);
   // HITO 33: invitaciones para personas sin cuenta.
   const [pending, setPending] = useState<PendingInvitation[]>([]);
   const [pendingEmail, setPendingEmail] = useState('');
@@ -76,6 +86,7 @@ export function LiveMembersPanel() {
       setFromCache(false);
       setCachedAt(null);
       setPendingOps(0);
+      setDeadOps([]);
       return;
     }
     setLoading(true);
@@ -104,6 +115,12 @@ export function LiveMembersPanel() {
         setPendingOps(await pendingMemberOpsCount(eventId));
       } catch {
         setPendingOps(0);
+      }
+      // HITO 36: el drenaje puede haber movido cambios a cuarentena.
+      try {
+        setDeadOps(await listDeadMemberOps(eventId));
+      } catch {
+        setDeadOps([]);
       }
       setLoading(false);
     }
@@ -245,6 +262,49 @@ export function LiveMembersPanel() {
     }
   };
 
+  // HITO 36: reintentar devuelve la operación a la cola activa (con la hora
+  // actual, para que el tope de cola no la descarte primero) y drena de
+  // inmediato. Si vuelve a fallar de forma permanente, reaparece aquí con su
+  // motivo: no se pierde ni se duplica.
+  const onRetryQuarantine = async (keys: string[]) => {
+    if (busy !== null) return;
+    setBusy('quarantine');
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await requeueDeadMemberOpsPersistent(keys);
+      if (result.requeued.length === 0) {
+        setNotice('Nada que reintentar: ya hay una versión más nueva en cola');
+      } else {
+        setNotice(`Reintentando ${result.requeued.length} cambio(s)…`);
+      }
+      // `reload` drena el outbox y vuelve a leer la cuarentena.
+      await reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const onDiscardQuarantine = async (keys: string[]) => {
+    if (busy !== null) return;
+    setBusy('quarantine');
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await discardDeadMemberOpsPersistent(keys);
+      setNotice(
+        `Descartado${result.discarded.length === 1 ? '' : 's'} ${result.discarded.length} cambio(s) del dispositivo`,
+      );
+      setDeadOps(await listDeadMemberOps(eventId));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   return (
     <View style={{ marginTop: 16 }}>
       <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>COLABORADORES</Text>
@@ -266,6 +326,62 @@ export function LiveMembersPanel() {
           {pendingOps === 1 ? '' : 's'} de envío
         </Text>
       ) : null}
+
+      {deadOps.length > 0 ? (
+        <View style={{ marginTop: 4 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Revisar ${deadOps.length} cambios en cuarentena`}
+            onPress={() => setQuarantineOpen((v) => !v)}
+          >
+            <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#F0B429' }}>
+              🧯 {deadOps.length} cambio{deadOps.length === 1 ? '' : 's'} en cuarentena ·{' '}
+              {quarantineOpen ? 'ocultar' : 'revisar'}
+            </Text>
+          </Pressable>
+
+          {quarantineOpen ? (
+            <View style={{ paddingVertical: 4 }}>
+              <Text style={{ fontFamily: 'monospace', fontSize: 11, color: '#888' }}>
+                El servidor rechazó estos cambios y reintentar no los arregla solo.
+                Reintentar los vuelve a encolar; descartar los elimina del dispositivo.
+              </Text>
+              {deadOps.map((op) => {
+                const key = memberOpKey(op);
+                const reason = describeMemberOpReason(op.reason);
+                return (
+                  <View key={key} style={{ marginVertical: 4 }}>
+                    <Text style={{ fontFamily: 'monospace', fontSize: 12 }}>
+                      {describeMemberOp(op)} · {shortUserId(op.userId)}
+                      {reason ? ` · ${reason}` : ''}
+                    </Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                      <Button
+                        title="Reintentar"
+                        disabled={busy !== null}
+                        onPress={() => void onRetryQuarantine([key])}
+                      />
+                      <Button
+                        title="Descartar"
+                        disabled={busy !== null}
+                        onPress={() => void onDiscardQuarantine([key])}
+                      />
+                    </View>
+                  </View>
+                );
+              })}
+              {deadOps.length > 1 ? (
+                <Button
+                  title="Reintentar todo"
+                  disabled={busy !== null}
+                  onPress={() => void onRetryQuarantine(deadOps.map(memberOpKey))}
+                />
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
       {error ? (
         <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>{error}</Text>
       ) : null}

@@ -24,7 +24,7 @@
 //   poder testearla en CI sin red ni Supabase.
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { classifySyncError, type SyncFailure } from '../sync/syncErrors';
+import { classifySyncError, type SyncErrorKind, type SyncFailure } from '../sync/syncErrors';
 import { isMemberRole, type MemberRole } from './team';
 
 export type MemberOpKind = 'upsert' | 'role' | 'remove';
@@ -37,6 +37,26 @@ export interface MemberOp {
   role?: MemberRole;
   /** Momento de encolado (epoch ms); desempata y ordena. */
   queuedAt: number;
+  /**
+   * HITO 36: motivo por el que la operación fue a cuarentena. Solo lo escribe el
+   * drenaje al descartarla de la cola activa; una intención nueva del usuario no
+   * lo lleva, así que reintentar y volver a fallar lo recalcula.
+   */
+  reason?: SyncErrorKind;
+}
+
+const REASON_KINDS: readonly SyncErrorKind[] = [
+  'offline',
+  'auth',
+  'forbidden',
+  'schema',
+  'conflict',
+  'server',
+  'unknown',
+];
+
+function isReasonKind(value: unknown): value is SyncErrorKind {
+  return typeof value === 'string' && (REASON_KINDS as readonly string[]).includes(value);
 }
 
 const SNAPSHOT_VERSION = 1;
@@ -70,16 +90,25 @@ export function normalizeMemberOp(input: unknown, now: number = Date.now()): Mem
 
   const queuedAt =
     typeof raw.queuedAt === 'number' && Number.isFinite(raw.queuedAt) ? raw.queuedAt : now;
+  // El motivo es opcional: una intención nueva no lo trae y una fila vieja
+  // tampoco. Un valor desconocido se descarta en vez de invalidar la operación.
+  const reason = isReasonKind(raw.reason) ? raw.reason : undefined;
 
   if (raw.kind === 'remove') {
-    return { eventId, userId, kind: 'remove', queuedAt };
+    return reason
+      ? { eventId, userId, kind: 'remove', queuedAt, reason }
+      : { eventId, userId, kind: 'remove', queuedAt };
   }
   if (!isMemberRole(raw.role)) return null;
-  return { eventId, userId, kind: raw.kind, role: raw.role, queuedAt };
+  return reason
+    ? { eventId, userId, kind: raw.kind, role: raw.role, queuedAt, reason }
+    : { eventId, userId, kind: raw.kind, role: raw.role, queuedAt };
 }
 
 /** Combina la intención nueva con la que ya estaba en cola para la misma fila. */
 function coalesce(existing: MemberOp, incoming: MemberOp): MemberOp {
+  // `base` omite `reason` a propósito: una intención nueva del usuario todavía no
+  // falló, así que heredar el motivo de cuarentena de la anterior mentiría.
   const base = { eventId: incoming.eventId, userId: incoming.userId, queuedAt: incoming.queuedAt };
 
   if (incoming.kind === 'remove') {
@@ -213,7 +242,9 @@ export async function flushMemberOps(
         stopped = true;
         break;
       }
-      dead.push(op);
+      // HITO 36: la cuarentena guarda el motivo real (RLS, esquema, constraint)
+      // para que la UI pueda explicarlo en vez de mostrar un genérico.
+      dead.push({ ...op, reason: failure.kind });
     }
   }
 
