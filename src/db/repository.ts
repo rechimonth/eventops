@@ -3,7 +3,7 @@ import type { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
 import { newUuid } from '../lib/uuid';
 import { generateInviteSlug, isValidInviteSlug } from '../lib/inviteSlug';
-import { nextProviderStatus, PROVIDER_FLOW, type ProviderStatus } from '../logistics/dispatch';
+import { checkInKind, nextProviderStatus, PROVIDER_FLOW, type ProviderStatus } from '../logistics/dispatch';
 import {
   BudgetItemModel,
   EventModel,
@@ -539,6 +539,59 @@ export async function advanceProvider(
       if (writer !== undefined) p.lastWriter = writer;
     }),
   );
+}
+
+/**
+ * Busca un proveedor por su token de QR dentro de un evento. Acotado al evento
+ * para que un token de otro evento (u otro inquilino) no se pueda operar desde
+ * acá; el pull ya filtra por RLS, pero la búsqueda no debe ampliar el alcance.
+ */
+export async function findProviderByQrToken(
+  db: Database,
+  eventId: string,
+  qrToken: string,
+): Promise<ProviderModel | null> {
+  const token = qrToken.trim();
+  if (!token) return null;
+  const rows = await db
+    .get<ProviderModel>('providers')
+    .query(
+      Q.where('event_id', eventId),
+      Q.where('qr_token', token),
+      Q.where('is_deleted', false),
+    )
+    .fetch();
+  return rows[0] ?? null;
+}
+
+export type QrCheckInResult =
+  | { ok: true; kind: 'advance' | 'done'; status: string; provider: ProviderModel }
+  | { ok: false; reason: 'not_found' | 'terminal' | 'unknown'; status?: string };
+
+/**
+ * Check-in por QR, offline-first: escribe en WatermelonDB y el syncEngine lo
+ * empuja después. `late`/`cancelled` (y cualquier estado desconocido) no se
+ * avanzan: se reportan para que una persona decida.
+ */
+export async function checkInProviderByQr(
+  db: Database,
+  eventId: string,
+  qrToken: string,
+  writer?: string,
+): Promise<QrCheckInResult> {
+  const provider = await findProviderByQrToken(db, eventId, qrToken);
+  if (!provider) return { ok: false, reason: 'not_found' };
+
+  const kind = checkInKind(provider.status);
+  if (kind === 'terminal' || kind === 'unknown') {
+    return { ok: false, reason: kind, status: provider.status };
+  }
+  if (kind === 'done') {
+    return { ok: true, kind: 'done', status: provider.status, provider };
+  }
+
+  const updated = await advanceProvider(db, provider.id, writer);
+  return { ok: true, kind: 'advance', status: updated.status, provider: updated };
 }
 
 export interface NewBudgetItemInput {

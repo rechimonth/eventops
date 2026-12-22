@@ -55,7 +55,7 @@ flowchart LR
 |---|---|
 | Logistics Engine | Gantt que recalcula dependientes y marca colisiones; si maquillaje +30 min, avisa al fotógrafo |
 | Shadow Budgeting | +20 % imprevistos + IVA real por gasto (`src/logistics/budget.ts`) |
-| QR Check-in | Proveedores avanzan `pending → … → load_in → live → load_out → done` |
+| QR Check-in | Proveedores avanzan `pending → … → load_in → live → load_out → done`; escribe en WatermelonDB (offline-first) y `late`/`cancelled` no se reinician |
 | Cotizador Inverso | Briefing estandarizado (texto + PDF + link) que obliga al proveedor a responder si entra en presupuesto |
 | Info Diet | Roles: presupuesto y timeline interno ocultos a familia/invitados |
 | Seating Plan | Asignación a mesas con control de sobrecupo (misma data en nativo y web) |

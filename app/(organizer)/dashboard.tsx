@@ -6,6 +6,7 @@ import { MockProvider, useMockDB } from '../../src/mocks/MockProvider';
 import { LiveProvider, useLiveDB, type LiveBudgetRow, type LiveGuest, type LiveProviderRow } from '../../src/live/LiveProvider';
 import { LiveMembersPanel } from '../../src/live/LiveMembersPanel';
 import { LiveAIPanel } from '../../src/live/LiveAIPanel';
+import { QrCheckin } from '../../src/providers/QrCheckin';
 import { GanttChart } from '../../src/components/GanttChart';
 import { BudgetBoard } from '../../src/components/BudgetBoard';
 import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
@@ -843,6 +844,7 @@ function DashboardLive() {
           <LiveManagePanel />
           <LiveMembersPanel key={`members:${eventId}`} />
           <LiveAIPanel key={`ai:${eventId}`} />
+          <QrCheckin key={`qr:${eventId}`} eventId={eventId} />
         </>
       }
     />

@@ -3497,3 +3497,97 @@ había `RefreshControl` ni otro disparador de `fullSync`.
 - Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
 - Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
 - Background fetch/task real para pull con la app cerrada, si se requiere.
+
+
+## HITO 40 — Check-in por QR: estados terminales y escritura offline-first: COMPLETADO
+
+### Problema
+
+`src/providers/QrCheckin.tsx` era el único camino de check-in de proveedores y
+tenía dos defectos:
+
+1. **Iba directo a Supabase** (`select` + `update` sobre `providers`). En la
+   puerta del salón, sin Wi-Fi, el check-in fallaba; y el `update` no tocaba
+   `last_write_at`/`last_writer`, así que el cambio no llevaba sello LWW y otro
+   dispositivo podía pisarlo.
+2. Estaba **sin montar**: nadie lo renderizaba, así que la app no tenía
+   check-in por QR (solo el botón «›» de avance por id).
+
+Además, la lógica compartida `nextProviderStatus` trataba **cualquier** estado
+fuera del flujo como `pending`. El esquema remoto admite `late` y `cancelled`
+(`schema.sql`), de modo que avanzar un proveedor cancelado lo **resucitaba a
+`pending`**: el despacho cancelado volvía a la cola como si nada.
+
+### Decisión de diseño
+
+- `src/logistics/dispatch.ts` gana `TERMINAL_PROVIDER_STATUSES`
+  (`late`, `cancelled`), `isTerminalProviderStatus`, `isProviderStatus` y
+  `checkInKind(current) → 'advance' | 'done' | 'terminal' | 'unknown'`.
+  `nextProviderStatus` devuelve **el mismo valor** para terminal/desconocido:
+  nunca reinicia. Cambiar un estado terminal es una decisión humana explícita.
+- `src/logistics/checkin.ts` (nuevo, puro): `normalizeQrToken` (trim) y
+  `describeCheckIn(outcome) → { tone, text }` para `advance`/`done`/`terminal`/
+  `unknown`/`not_found`. Mismo patrón que `aiPanel.ts`: la UI solo cablea.
+- `repo.findProviderByQrToken(db, eventId, token)`: búsqueda **local** acotada al
+  evento (no amplía el alcance; un token de otro evento/inquilino da
+  `not_found`) e ignora soft deletes.
+- `repo.checkInProviderByQr(db, eventId, token, writer)`: escribe en
+  WatermelonDB vía `advanceProvider` (sella `last_write_at`/`last_writer`), así
+  que el `syncEngine` lo empuja después. Devuelve unión discriminada con
+  `reason: 'not_found' | 'terminal' | 'unknown'`.
+- `QrCheckin` se reescribe con `TextInput` + botón (no hay escáner de cámara en
+  el proyecto), usa el repositorio y se monta en el dashboard LIVE con el
+  `eventId` real. Sin `supabase.from` en la ruta de datos.
+
+### Archivos
+
+- `src/logistics/dispatch.ts`: estados terminales, `checkInKind`, contrato nuevo.
+- `src/logistics/checkin.ts` (nuevo): normalización + presentación pura.
+- `src/db/repository.ts`: `findProviderByQrToken`, `QrCheckInResult`,
+  `checkInProviderByQr`.
+- `src/providers/QrCheckin.tsx`: reescrito offline-first, prop `eventId`.
+- `app/(organizer)/dashboard.tsx`: monta `<QrCheckin eventId={eventId} />`.
+- `__tests__/dispatch.test.ts`: +3 tests (terminal, desconocido, `checkInKind`).
+- `__tests__/checkin.test.ts` (nuevo, 9): presentación pura + contrato de
+  cableado (sin `supabase.from`, montado con `eventId`).
+- `__tests__/checkin.wm.test.ts` (nuevo, 8): WatermelonDB real (LokiJS).
+- `package.json`: `test:logic` y `test:sync:wm` incluyen las suites nuevas.
+- `README.md`: la fila QR Check-in refleja el camino offline-first.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest` → 33 suites, **428 tests** (antes 408; +20).
+- `npm run test:logic` → 29 suites, **371** tests OK.
+- `npm run test:sync:wm` → 4 suites, **57** tests OK (antes 49; +8).
+- `npm run test:rls` → 107/107; `npm run test:lww` → 28/28;
+  `npm run test:sync:pg` → 66/66 (sin cambios: el HITO no toca SQL ni sync).
+
+### Control negativo
+
+- Se revirtió `nextProviderStatus` a la versión anterior (fuera de flujo →
+  `pending`) y la corrida dio **2 tests fallidos** (`late`/`cancelled` se
+  avanzaban y el `wm` los veía como `pending`); restaurado, 14/14. Es el bug que
+  este HITO cierra, no una aserción decorativa.
+- El contrato estático falla si `QrCheckin` vuelve a llamar `supabase.from(...)`
+  o si el dashboard deja de montarlo con `eventId`.
+
+### Límites honestos
+
+- No se ejecutó en dispositivo ni con Supabase real: la evidencia es
+  WatermelonDB/LokiJS real + gates. El escaneo con cámara no está implementado;
+  el token se teclea/pega (no hay `expo-camera` en las dependencias).
+- `checkInProviderByQr` no es atómico frente a dos check-ins simultáneos del
+  mismo token: el `busy` de la UI evita el doble toque en un dispositivo, pero
+  dos dispositivos podrían avanzar dos pasos. El LWW no lo impide (ambos son
+  escrituras válidas); queda anotado.
+- El modo mock no muestra check-in (el demo usa el botón «›»).
+
+### Pendientes (actualizados)
+
+- Aplicar `0003..0014` a staging Supabase y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Escáner de cámara (`expo-camera`) para el QR, si se quiere evitar teclear.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch real para pull con la app cerrada, si se requiere.
