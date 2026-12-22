@@ -13,7 +13,7 @@ import {
   type PushBatchClient,
   type SoftDeleteClient,
 } from './pushBatch';
-import { orderedPushableChanges } from './pushOrder';
+import { orderRowsForPush, orderedPushableChanges } from './pushOrder';
 import type { RawRow, SyncTable } from './mapping';
 import type { RetryOp } from './retryDrain';
 
@@ -70,7 +70,10 @@ export async function pushAllChanges(
   let deletes = 0;
 
   for (const [table, set] of ordered) {
-    const upserts = [...(set.created ?? []), ...(set.updated ?? [])];
+    const upserts = orderRowsForPush(table, [
+      ...(set.created ?? []),
+      ...(set.updated ?? []),
+    ]);
 
     if (upserts.length > 0) {
       const result = await pushRowsBatched(client, table, upserts, {

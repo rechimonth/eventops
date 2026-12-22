@@ -174,4 +174,18 @@ describe('drenaje de la cola de reintentos (HITO 4)', () => {
     expect(calls.map((c) => c.args[0])).toEqual(['events', 'guests']);
     expect(state.active).toHaveLength(0);
   });
+
+  test('HITO 43: drena providers por depends_on dentro de la misma tabla', async () => {
+    const { store, state } = fakeStore([
+      rec({ id: 'q1', table: 'providers', payload: { id: 'p2', depends_on: 'p1' } }),
+      rec({ id: 'q2', table: 'providers', payload: { id: 'p1' } }),
+    ]);
+    const { client, calls } = fakeClient();
+
+    const res = await drainRetryQueue(store, client, NOW);
+
+    expect(res.succeeded).toBe(2);
+    expect(calls.map((c) => c.args[1].id)).toEqual(['p1', 'p2']);
+    expect(state.active).toHaveLength(0);
+  });
 });

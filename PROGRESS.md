@@ -1,6 +1,6 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-21
+Actualizado: 2026-12-22
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
@@ -3807,4 +3807,102 @@ detalle accidental.
 - Escáner de cámara (`expo-camera`) para el QR.
 - Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
 - Background fetch real para pull con la app cerrada.
-- Reordenar `providers` por `depends_on` si se supera el tamaño de lote.
+
+---
+
+## HITO 43 — `providers.depends_on`: orden intra-tabla en push y drenaje: COMPLETADO
+
+### Estado del entorno (ejecución HITO 43)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `4f1c52a`
+  (HITOS 1–42 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (18 s).
+- PostgreSQL nativo no fue necesario: el hito no toca SQL (sin migración nueva).
+  Las suites PGlite (`test:rls`, `test:lww`) se reejecutaron igual → PASS.
+
+### Problema
+
+El HITO 42 ordena el push **entre** tablas (padre → hijo) pero no **dentro** de
+una tabla. `providers.depends_on` es una FK auto-referenciada: un proveedor
+puede depender de otro proveedor de la misma tabla. Postgres valida la FK al
+final de la sentencia, así que dentro de un mismo lote entra bien; pero si el
+padre cae en un lote posterior (más de `PUSH_BATCH_SIZE` = 500 filas) el hijo
+falla con `23503`, el lote se encola y el push aborta. Lo mismo aplicaba al
+drenaje de reintentos: `orderRecordsForDrain` solo ordenaba por tabla, así que
+un `providers` hijo encolado antes que su padre gastaba intentos contra una FK
+inexistente. Era el límite declarado en "Límites honestos" del HITO 42.
+
+### Decisión de diseño
+
+- **`TABLE_SELF_REFERENCES`** (`src/sync/pushOrder.ts`): declara la
+  auto-referencia por tabla. Hoy solo `providers: 'depends_on'`. Un test
+  contrasta que la columna exista en `TABLE_COLUMNS`.
+- **`orderSelfReferencedRows(rows, parentColumn)`**: orden topológico intra-tabla
+  por DFS. Estable (los independientes conservan su orden de entrada), un padre
+  ausente del conjunto no reordena nada (ya está sincronizado) y un ciclo —dato
+  del usuario, no error de programación— **no se lanza**: se corta en la
+  repetición y se emiten todas las filas una vez, para no bloquear el push.
+- **`orderRowsForPush(table, rows)`**: aplica el orden intra-tabla solo cuando la
+  tabla tiene auto-referencia; el resto se devuelve tal cual.
+- **`pushAllChanges`**: ordena `created + updated` con `orderRowsForPush` antes de
+  `pushRowsBatched`, así el orden sobrevive al troceado en lotes.
+- **`orderRecordsForDrain`**: agrupa por tabla (preservando el FIFO entre tablas)
+  y, dentro de una tabla con auto-referencia, ordena por `payload.depends_on`.
+  Los `soft-delete` (payload `{ id }`, sin `depends_on`) no se reordenan.
+
+### Archivos
+
+- `src/sync/pushOrder.ts`: `TABLE_SELF_REFERENCES`, `orderSelfReferencedRows`,
+  `orderRowsForPush`, `orderDrainGroup` y `orderRecordsForDrain` reescrito con
+  agrupación por tabla + orden intra-tabla.
+- `src/sync/pushAll.ts`: `orderRowsForPush(table, [...created, ...updated])`
+  antes del upsert por lote.
+- `__tests__/pushOrder.test.ts` (+7): auto-referencia declarada, padre antes que
+  hijo, estabilidad, padre ausente, ciclo sin lanzar, `orderRowsForPush` aplica
+  solo a `providers`, drenaje de `providers` por `depends_on`.
+- `__tests__/pushAll.test.ts` (+1): con `batchSize: 1` y un cliente que aplica la
+  FK entre requests, el hijo creado primero sube después del padre
+  (`pushedIds = [p1, p2, p3]`).
+- `__tests__/pushAll.wm.test.ts` (+2, WatermelonDB real): control negativo con
+  `child._raw` primero → `23503`; `pushAllChanges` lo reordena y sube
+  `[parent, child]`; más un `synchronize()` completo con `batchSize: 1`.
+- `__tests__/retryDrain.test.ts` (+1): el drenaje reintenta `p1` antes que `p2`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest` → 38 suites, **482 tests** (antes 471; +11).
+- `npm run test:logic` → 32 suites, **416** tests (antes 407; +9).
+- `npm run test:sync:wm` → 6 suites, **66** tests (antes 64; +2).
+- `npm run test:rls` → 109/109; `npm run test:lww` → 28/28 (sin cambios: el hito
+  no toca SQL).
+
+### Control negativo
+
+- Se reemplazó el cuerpo de `orderRowsForPush` por `return [...rows]` y la corrida
+  dio **2 tests fallidos** en `pushOrder/pushAll/retryDrain` y **2 fallidos** en
+  `pushAll.wm` (los cuatro nuevos escenarios). Restaurado, todo verde.
+
+### Límites honestos
+
+- No se ejecutó contra Supabase/PostgREST real: la FK de `depends_on` se simula
+  con un cliente que rechaza hijos sin padre. El orden que produce PostgREST al
+  insertar varias filas en un `upsert` no se probó por HTTP.
+- El orden intra-tabla cubre solo las auto-referencias declaradas en
+  `TABLE_SELF_REFERENCES` (hoy `providers.depends_on`). Una auto-referencia nueva
+  debe declararse acá; un test de contrato obliga a que la columna exista, pero
+  no puede leer el DDL remoto.
+- Un ciclo real de `depends_on` no se rechaza: se emite en un orden determinista
+  y, si Postgres lo rechaza, el lote se reintenta hasta la cuarentena (no hay
+  validación de ciclos en la UI).
+- `npm run test:rls:pg` no se re-ejecutó en esta sesión (el hito no modifica SQL).
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Escáner de cámara (`expo-camera`) para el QR.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch real para pull con la app cerrada.

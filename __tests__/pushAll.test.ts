@@ -146,4 +146,46 @@ describe('push completo ordenado (HITO 42)', () => {
     expect(upserts.map((u) => u.rows.length)).toEqual([2, 2, 1]);
     expect(result).toMatchObject({ rows: 5, tables: ['guests'] });
   });
+
+  test('HITO 43: ordena providers por depends_on aunque el padre caiga en un lote posterior', async () => {
+    // Cliente que aplica la FK de `providers.depends_on` entre lotes.
+    const seenProviders = new Set<string>();
+    const pushedIds: string[] = [];
+    const client: PushAllClient = {
+      upsert: async (table, rows) => {
+        if (table === 'providers') {
+          for (const row of rows) {
+            const dep = row.depends_on;
+            if (typeof dep === 'string' && !seenProviders.has(dep)) {
+              return { error: { code: '23503', message: 'FK providers.depends_on' } };
+            }
+          }
+          for (const row of rows) {
+            seenProviders.add(String(row.id));
+            pushedIds.push(String(row.id));
+          }
+        }
+        return { error: null };
+      },
+      softDelete: async () => ({ error: null }),
+    };
+
+    // El hijo se creó primero en local: llega antes que su padre.
+    const providers = [
+      { id: 'p3', event_id: 'e1', depends_on: 'p2' },
+      { id: 'p1', event_id: 'e1' },
+      { id: 'p2', event_id: 'e1', depends_on: 'p1' },
+    ];
+
+    // batchSize 1 fuerza que cada proveedor viaje en su propio request: sin el
+    // orden intra-tabla, `p3` fallaría contra `p2` todavía inexistente.
+    const result = await pushAllChanges(
+      { events: { created: [{ id: 'e1', owner_id: 'u1' }] }, providers: { created: providers } },
+      client,
+      { now: NOW, userId: 'u1', batchSize: 1 },
+    );
+
+    expect(pushedIds).toEqual(['p1', 'p2', 'p3']);
+    expect(result).toMatchObject({ rows: 4 });
+  });
 });

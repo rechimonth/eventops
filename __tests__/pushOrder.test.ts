@@ -1,8 +1,11 @@
 import {
   TABLE_DEPENDENCIES,
   TABLE_PUSH_RANK,
+  TABLE_SELF_REFERENCES,
   computePushRanks,
   orderRecordsForDrain,
+  orderRowsForPush,
+  orderSelfReferencedRows,
   orderTablesForPush,
   orderedPushableChanges,
   pushRankOf,
@@ -126,5 +129,83 @@ describe('orden de push padre → hijo (HITO 42)', () => {
       'q3',
       'q4',
     ]);
+  });
+});
+
+describe('orden intra-tabla por auto-referencia (HITO 43)', () => {
+  test('providers declara depends_on como auto-referencia y las demás tablas no', () => {
+    expect(TABLE_SELF_REFERENCES.providers).toBe('depends_on');
+    for (const table of SYNC_TABLES) {
+      if (table !== 'providers') expect(TABLE_SELF_REFERENCES[table]).toBeUndefined();
+    }
+    // La columna declarada existe realmente en el esquema local.
+    expect(TABLE_COLUMNS.providers).toContain(TABLE_SELF_REFERENCES.providers);
+  });
+
+  test('emite el padre antes que el hijo aunque llegue al revés', () => {
+    const rows = [
+      { id: 'p3', depends_on: 'p2' },
+      { id: 'p1', depends_on: null },
+      { id: 'p2', depends_on: 'p1' },
+    ];
+    expect(orderSelfReferencedRows(rows, 'depends_on').map((r) => r.id)).toEqual([
+      'p1',
+      'p2',
+      'p3',
+    ]);
+  });
+
+  test('es estable: los independientes conservan el orden de entrada', () => {
+    const rows = [
+      { id: 'b', depends_on: null },
+      { id: 'a', depends_on: null },
+      { id: 'c', depends_on: 'a' },
+    ];
+    expect(orderSelfReferencedRows(rows, 'depends_on').map((r) => r.id)).toEqual([
+      'b',
+      'a',
+      'c',
+    ]);
+  });
+
+  test('un padre ausente del conjunto no reordena (ya está sincronizado)', () => {
+    const rows = [
+      { id: 'child', depends_on: 'remote-only' },
+      { id: 'other', depends_on: null },
+    ];
+    expect(orderSelfReferencedRows(rows, 'depends_on').map((r) => r.id)).toEqual([
+      'child',
+      'other',
+    ]);
+  });
+
+  test('un ciclo no se lanza: se corta y emite todas las filas una vez', () => {
+    const rows = [
+      { id: 'a', depends_on: 'b' },
+      { id: 'b', depends_on: 'a' },
+    ];
+    const ordered = orderSelfReferencedRows(rows, 'depends_on');
+    expect(ordered.map((r) => r.id).sort()).toEqual(['a', 'b']);
+    expect(new Set(ordered.map((r) => r.id)).size).toBe(2);
+  });
+
+  test('orderRowsForPush aplica solo a tablas con auto-referencia', () => {
+    const providers = [
+      { id: 'p2', depends_on: 'p1' },
+      { id: 'p1', depends_on: null },
+    ];
+    expect(orderRowsForPush('providers', providers).map((r) => r.id)).toEqual(['p1', 'p2']);
+
+    const events = [{ id: 'e2' }, { id: 'e1' }];
+    expect(orderRowsForPush('events', events)).toEqual(events);
+  });
+
+  test('el drenaje ordena providers por depends_on dentro de la misma tabla', () => {
+    const records = [
+      { id: 'q1', table: 'providers', payload: { id: 'p2', depends_on: 'p1' } },
+      { id: 'q2', table: 'providers', payload: { id: 'p1' } },
+      { id: 'q3', table: 'providers', payload: { id: 'p3', depends_on: 'p2' } },
+    ];
+    expect(orderRecordsForDrain(records).map((r) => r.id)).toEqual(['q2', 'q1', 'q3']);
   });
 });

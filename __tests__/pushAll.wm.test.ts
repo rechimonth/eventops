@@ -194,3 +194,91 @@ describe('push con FK reales sobre WatermelonDB (HITO 42)', () => {
     expect(ordered.seen.get('guests')!.has('g1')).toBe(true);
   });
 });
+
+describe('push de providers con depends_on sobre WatermelonDB (HITO 43)', () => {
+  /** Cliente que aplica solo la FK `providers.depends_on` entre requests. */
+  function dependsOnClient() {
+    const seen = new Set<string>();
+    const pushed: string[] = [];
+    const client: PushAllClient = {
+      upsert: async (table, rows) => {
+        if (table === 'providers') {
+          for (const row of rows) {
+            const dep = row.depends_on;
+            if (typeof dep === 'string' && !seen.has(dep)) {
+              return { error: fkError('providers', 'depends_on') };
+            }
+          }
+          for (const row of rows) {
+            seen.add(String(row.id));
+            pushed.push(String(row.id));
+          }
+        }
+        return { error: null };
+      },
+      softDelete: async () => ({ error: null }),
+    };
+    return { client, seen, pushed };
+  }
+
+  async function seedDependentProviders(db: Database) {
+    const event = await repo.createEvent(
+      db,
+      { ownerId: 'u1', name: 'Congreso', eventDate: new Date(1000) },
+      'u1',
+    );
+    const parent = await repo.createProvider(
+      db,
+      { eventId: event.id, name: 'Escenario', category: 'Montaje' },
+      'u1',
+    );
+    const child = await repo.createProvider(
+      db,
+      { eventId: event.id, name: 'Sonido', category: 'Audio', dependsOn: parent.id },
+      'u1',
+    );
+    return { event, parent, child };
+  }
+
+  test('control negativo y reordenado: el hijo primero falla, pushAllChanges sube padre antes', async () => {
+    const db = makeDb();
+    const { parent, child } = await seedDependentProviders(db);
+
+    // Con batchSize 1, el hijo creado primero falla si se empuja sin ordenar.
+    const raw = dependsOnClient();
+    const { error } = await raw.client.upsert('providers', [child._raw as unknown as RawRow]);
+    expect(error).toMatchObject({ code: '23503' });
+
+    const ordered = dependsOnClient();
+    await pushAllChanges(
+      { providers: { created: [child._raw, parent._raw] as unknown as RawRow[] } },
+      ordered.client,
+      { now: NOW, writer: 'u1', userId: 'u1', batchSize: 1 },
+    );
+    expect(ordered.pushed).toEqual([parent.id, child.id]);
+    expect(ordered.seen.has(parent.id) && ordered.seen.has(child.id)).toBe(true);
+  });
+
+  test('un sync real de WatermelonDB sube evento y ambos proveedores con depends_on', async () => {
+    const db = makeDb();
+    const { event, parent, child } = await seedDependentProviders(db);
+    const { client, seen } = dependsOnClient();
+
+    await synchronize({
+      database: db,
+      pullChanges: async () => ({ changes: emptyRemoteChanges() as never, timestamp: 1 }),
+      pushChanges: async ({ changes }) => {
+        await pushAllChanges(changes as unknown as Record<string, ChangeSet>, client, {
+          now: NOW,
+          writer: 'u1',
+          userId: 'u1',
+          batchSize: 1,
+        });
+      },
+    });
+
+    expect(seen.has(parent.id)).toBe(true);
+    expect(seen.has(child.id)).toBe(true);
+    expect(seen.has(event.id)).toBe(false); // el cliente solo rastrea providers
+  });
+});
