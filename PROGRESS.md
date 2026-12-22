@@ -5,6 +5,15 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 45)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `b667370`
+  (HITOS 1–44 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Este hito no toca SQL: `test:rls` y `test:lww` no cambiaron y no se
+  reejecutaron. `test:rls:pg` no se reejecutó (sin migración nueva).
+
 ## Estado del entorno (ejecución HITO 34)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -4001,3 +4010,93 @@ La auditoría de seguridad se detenía en el servidor y no cubría el dispositiv
 - Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
 - Background fetch real para pull con la app cerrada.
 - Aviso/bloqueo de logout con cambios sin subir; cifrado local en reposo.
+
+---
+
+## HITO 45 — Cierre de sesión con cambios sin subir: aviso y confirmación: COMPLETADO
+
+### Problema
+
+El HITO 44 purga el almacenamiento local cuando entra un usuario **distinto**
+en el mismo dispositivo. Cerrar sesión, por sí solo, no borra nada (decisión
+offline-first). Pero la app **no tenía botón de cerrar sesión**: el usuario no
+podía salir desde la UI y, cuando se agregara, nada impedía que saliera con
+cambios pendientes y que la siguiente persona borrara ese trabajo al iniciar
+sesión. Además el usuario cree que lo que ve está guardado en el servidor
+cuando en realidad solo está en el teléfono.
+
+### Decisión de diseño
+
+- `src/auth/logoutGuard.ts` (puro, dependencias inyectadas):
+  - `summarizeUnsynced(input)` normaliza cuatro fuentes: cola de reintentos,
+    cuarentena de sync, outbox de colaboradores y cuarentena de colaboradores.
+    Separa `pending` (activo, el próximo drenaje lo enviaría) de `quarantined`
+    (requiere decisión manual) y arma líneas humanas en orden estable.
+  - `decideLogout(summary, confirmed)`: sin trabajo pendiente → `proceed`;
+    con trabajo y sin confirmar → `warn`; con trabajo confirmado → `proceed`.
+  - `signOutWithGuard(deps, {confirmed})` recolecta, decide y solo entonces
+    llama a `signOut`. Un `throw` o un `{ error }` de Supabase devuelve
+    `sign-out-failed` con el error: nunca se finge que la sesión se cerró.
+  - `collectUnsyncedWork(readers)` protege cada fuente por separado. Si una
+    lectura falla, marca `readFailed`: el logout **pide confirmación** en vez de
+    asumir que no hay nada que perder (fail closed). Las fuentes que sí
+    respondieron se conservan.
+- `src/auth/LogoutButton.tsx`: botón «Cerrar sesión». Al pulsarlo recolecta; si
+  hay trabajo sin subir muestra el resumen y dos acciones explícitas
+  («Cerrar sesión igual» / «Cancelar»). Muestra el error si el `signOut` falla.
+- `app/(organizer)/dashboard.tsx`: renderiza `<LogoutButton />` en la vista live
+  (después de auditoría) y en la pantalla «Sin eventos», para que se pueda salir
+  aunque todavía no haya un evento.
+
+### Archivos
+
+- `src/auth/logoutGuard.ts` (nuevo): resumen, decisión, guard y cableado real
+  (`defaultLogoutDeps` importa `supabase` de forma diferida).
+- `src/auth/LogoutButton.tsx` (nuevo): UI con confirmación.
+- `app/(organizer)/dashboard.tsx`: import + dos puntos de montaje.
+- `__tests__/logoutGuard.test.ts` (+22): normalización, totales, singular/plural,
+  tabla de decisión, guard (bloqueo sin confirmar, salida confirmada, throw,
+  `{error}`), integración con AsyncStorage real del mock oficial (cola +
+  outbox + cuarentenas), lector que falla → `readFailed`, y contrato estático
+  (el guard es la única vía de `signOut`; el dashboard monta el botón).
+- `package.json`: suite registrada en `test:logic`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest __tests__/logoutGuard.test.ts` → 22/22.
+- `npm run test:logic` → 34 suites, **453** tests (antes 431; +22).
+- `npx jest --forceExit` → 41 suites, **522** tests (antes 500; +22), 0 fallos.
+
+### Control negativo
+
+- Se reemplazó el cuerpo de `decideLogout` por `return 'proceed'` (ignora
+  pendientes y confirmación): **3 tests fallidos** (tabla de decisión + los dos
+  escenarios de bloqueo del guard). Restaurado, 22/22 verde.
+
+### Límites honestos
+
+- No se verificó en dispositivo/dev build: el botón se monta en React Native
+  real pero esta imagen no ejecuta la app. Los tests cubren la lógica pura, la
+  integración con las colas reales sobre AsyncStorage y el contrato estático.
+- Cerrar sesión **no** borra nada (coherente con el HITO 44). El aviso protege
+  del caso destructivo (otra persona entra después y dispara el `wipe`), pero
+  entre el logout y el próximo login los datos siguen en disco sin cifrar.
+- No se intenta un «flush» final antes de salir: si hay red, el semáforo ya
+  drena; el guard no fuerza un `synchronize()` extra. Queda como mejora.
+- La confirmación es un aviso, no un bloqueo duro: el usuario puede salir
+  igual. Se prioriza no secuestrar la sesión de alguien que necesita salir.
+- No hay test de render del componente (no hay `@testing-library/react-native`
+  en el proyecto); el cableado se verifica por contrato estático, como el resto
+  de paneles de la UI.
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB),
+  incluido el reset local del HITO 44 con SQLite y el nuevo botón de logout.
+- Escáner de cámara (`expo-camera`) para el QR.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch real para pull con la app cerrada.
+- Cifrado local en reposo; intento de drenaje final antes de cerrar sesión.

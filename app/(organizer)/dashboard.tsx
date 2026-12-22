@@ -11,6 +11,7 @@ import { AuditList } from '../../src/audit/AuditList';
 import { GanttChart } from '../../src/components/GanttChart';
 import { BudgetBoard } from '../../src/components/BudgetBoard';
 import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
+import { LogoutButton } from '../../src/auth/LogoutButton';
 import type { TNode } from '../../src/logistics/gantt';
 
 // Mission Control: Gantt + QR/despacho + Shadow Budget + semáforo.
@@ -831,6 +832,7 @@ function DashboardLive() {
         />
         <Button title={creating ? 'Creando…' : 'Crear evento'} onPress={onCreate} disabled={creating} />
         {createError ? <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>{createError}</Text> : null}
+        <LogoutButton />
       </View>
     );
   }
@@ -850,6 +852,7 @@ function DashboardLive() {
             AUDITORÍA
           </Text>
           <AuditList key={`audit:${eventId}`} eventId={eventId} />
+          <LogoutButton />
         </>
       }
     />
