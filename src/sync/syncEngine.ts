@@ -1,16 +1,11 @@
 import { synchronize } from '@nozbe/watermelondb/sync';
-import type { SyncPullResult, SyncTableChangeSet } from '@nozbe/watermelondb/sync';
+import type { SyncPullResult } from '@nozbe/watermelondb/sync';
 import { database } from '../db/database';
 import { SYNC_TABLES } from '../db/watermelonSchema';
 import { supabase } from '../lib/supabase';
 import { enqueueFailed, RetryRecord } from '../sync/RetryQueue';
-import { type RawRow, type TableChanges } from './mapping';
-import {
-  pushRowsBatched,
-  softDeleteRowsBatched,
-  type PushBatchClient,
-  type SoftDeleteClient,
-} from './pushBatch';
+import { type TableChanges } from './mapping';
+import { pushAllChanges, type ChangeSet, type PushAllClient } from './pushAll';
 import { buildTablePull } from './pullPlan';
 import { pullSinceMs } from './cursor';
 import {
@@ -26,7 +21,6 @@ import {
   type SyncFailureStatus,
 } from './syncErrors';
 import { createSingleFlight } from './singleFlight';
-import { pushableChanges } from './tableScope';
 
 // FASE 9/HITO 3: sync() real bidireccional con WatermelonDB.
 // - pullChanges: trae TODAS las tablas (incluida la raíz `events`) desde
@@ -91,71 +85,37 @@ async function runSync(): Promise<SyncOutcome> {
       pushChanges: async ({ changes }) => {
         const userId = await currentUserId();
         const nowIso = new Date().toISOString();
-        const pushClient: PushBatchClient = {
+        const pushClient: PushAllClient = {
           upsert: (table, rows) =>
             supabase.from(table).upsert(rows) as unknown as Promise<{ error: unknown }>,
+          softDelete: (target, ids, patch) =>
+            supabase
+              .from(target)
+              .update(patch)
+              .in('id', ids) as unknown as Promise<{ error: unknown }>,
         };
 
-        // HITO 41: audit_logs es pull-only. Se filtra acá para que un cambio
-        // local accidental no tumbe el push completo por RLS (el cliente no
-        // tiene política de escritura sobre la bitácora).
-        for (const [table, set] of pushableChanges(
-          changes as Record<string, SyncTableChangeSet>,
-        )) {
-          const rows = [...(set.created ?? []), ...(set.updated ?? [])];
-
-          // HITO 24: un upsert por lote (no por fila). Un fallo de lote se
-          // encola completo si es reintentable y aborta el push.
-          if (rows.length > 0) {
-            await pushRowsBatched(pushClient, table, rows as RawRow[], {
-              now: nowIso,
-              writer: userId,
-              userId,
-              onRetriableFailure: async (failedTable, failedRows) => {
-                for (const row of failedRows) {
-                  const rec: RetryRecord = {
-                    id: `${failedTable}:${row.id}:${Date.now()}`,
-                    table: failedTable,
-                    op: 'upsert',
-                    payload: row,
-                    attempts: 0,
-                    nextRetryAt: Date.now(),
-                  };
-                  await enqueueFailed(rec);
-                }
-              },
-            });
-          }
-
-          // Soft delete: nunca DELETE; se propaga como update { is_deleted: true }
-          // en lotes por id (HITO 25). Un lote fallido se encola completo si es
-          // reintentable y aborta el push para que Watermelon reintente.
-          const deletedIds = set.deleted ?? [];
-          if (deletedIds.length > 0) {
-            const softDeleteClient: SoftDeleteClient = {
-              softDelete: (target, ids, patch) =>
-                supabase
-                  .from(target)
-                  .update(patch)
-                  .in('id', ids) as unknown as Promise<{ error: unknown }>,
-            };
-            await softDeleteRowsBatched(softDeleteClient, table, deletedIds, {
-              now: nowIso,
-              onRetriableFailure: async (failedTable, failedIds) => {
-                for (const id of failedIds) {
-                  await enqueueFailed({
-                    id: `${failedTable}:${id}:del:${Date.now()}`,
-                    table: failedTable,
-                    op: 'soft-delete',
-                    payload: { id },
-                    attempts: 0,
-                    nextRetryAt: Date.now(),
-                  });
-                }
-              },
-            });
-          }
-        }
+        // HITO 42: el push va ordenado padre → hijo (events antes que sus hijos)
+        // y filtra audit_logs (pull-only). Antes, el orden dependía del orden de
+        // las colecciones: si un hijo se empujaba primero, la FK abortaba el
+        // sync completo y el ciclo siguiente repetía el mismo orden (livelock).
+        await pushAllChanges(
+          changes as unknown as Record<string, ChangeSet>,
+          pushClient,
+          {
+            now: nowIso,
+            writer: userId,
+            userId,
+            enqueue: async (record) => {
+              const rec: RetryRecord = {
+                ...record,
+                attempts: 0,
+                nextRetryAt: Date.now(),
+              };
+              await enqueueFailed(rec);
+            },
+          },
+        );
       },
     });
     return { status: 'ok' };

@@ -3700,3 +3700,111 @@ el producto no la mostraba:
 - Escáner de cámara (`expo-camera`) para el QR.
 - Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
 - Background fetch real para pull con la app cerrada.
+
+## HITO 42 — El push respeta las FK: orden padre → hijo determinista: COMPLETADO
+
+### Problema
+
+`syncEngine.pushChanges` iteraba los cambios locales con
+`Object.entries(changes)`, es decir, en el orden en que WatermelonDB arma el
+objeto de cambios: el orden de las colecciones registradas en la `Database`.
+Ese orden no es un contrato de la librería. Si un hijo (`guests`, `providers`,
+`budget_items`, `timeline_nodes`) se empuja antes que su padre (`events`),
+PostgREST responde `23503` (violación de FK) y `synchronize()` aborta completo.
+Como WatermelonDB solo marca los cambios como sincronizados cuando el push
+termina bien, el ciclo siguiente repite exactamente el mismo orden: el alta
+offline de un evento con hijos **nunca sube** (livelock silencioso, clasificado
+como `conflict` reintentable en la UI).
+
+Hoy el orden de `modelClasses` en `src/db/database.ts` deja `events` primero,
+así que el bug no se dispara en la práctica: la corrección no depende de ese
+detalle accidental.
+
+### Decisión de diseño
+
+- **Grafo de dependencias explícito** (`src/sync/pushOrder.ts`):
+  `events` (raíz) → `providers` / `guests` / `budget_items` → `timeline_nodes`
+  (referencia evento y proveedor). El rango es la profundidad topológica; un
+  ciclo lanza error en vez de producir un orden arbitrario. Una tabla
+  desconocida queda al final.
+- **`orderedPushableChanges`**: reutiliza `pushableChanges` (filtra `audit_logs`
+  pull-only y tablas ajenas) y ordena el resultado. Una sola fuente de verdad.
+- **Push extraído del motor** (`src/sync/pushAll.ts`): `pushAllChanges` hace el
+  push completo — orden padre → hijo, upsert por lote (HITO 24), soft delete por
+  ids (HITO 25) y encolado de fallos reintentables — con cliente inyectable.
+  `syncEngine` queda como adaptador fino sobre Supabase + `enqueueFailed`. Antes
+  la orquestación estaba atada al singleton `database` + `supabase`, y el test
+  de integración tenía que copiar el código en vez de ejecutarlo.
+- **Drenaje ordenado** (`retryDrain`): la cola de reintentos se procesa también
+  padre → hijo (estable: FIFO dentro de cada tabla). Si un evento y su invitado
+  quedaron encolados juntos, el invitado no gasta intentos contra una FK que
+  todavía no existe.
+
+### Archivos
+
+- `src/sync/pushOrder.ts` (nuevo): `TABLE_DEPENDENCIES`, `computePushRanks`,
+  `TABLE_PUSH_RANK`, `orderTablesForPush`, `orderedPushableChanges`,
+  `orderRecordsForDrain`, `writableSyncTables`.
+- `src/sync/pushAll.ts` (nuevo): `pushAllChanges` + `PushAllClient`,
+  `PendingRetry`, `ChangeSet`.
+- `src/sync/syncEngine.ts`: el `pushChanges` delega en `pushAllChanges`
+  (imports de `pushBatch`/`pushableChanges` eliminados).
+- `src/sync/retryDrain.ts`: ordena `store.due(now)` con `orderRecordsForDrain`.
+- `__tests__/pushOrder.test.ts` (nuevo, 10): orden, estabilidad, tabla
+  desconocida, ciclo, grafo vs columnas FK, filtro pull-only, orden del drenaje.
+- `__tests__/pushAll.test.ts` (nuevo, 8): orden con entrada desordenada,
+  `audit_logs` fuera, `owner_id`, encolado por lote, RLS sin encolar,
+  soft delete y tamaño de lote.
+- `__tests__/pushAll.wm.test.ts` (nuevo, 2): WatermelonDB real (LokiJS) + cliente
+  falso que aplica las FK; alta de evento + proveedor + invitado + ítem + nodo
+  en un solo sync y control negativo con el hijo primero.
+- `__tests__/retryDrain.test.ts`: +1 (padre antes que hijo en el drenaje).
+- `__tests__/audit.test.ts`: el contrato de cableado apunta a
+  `pushAllChanges`/`orderedPushableChanges`/`pushableChanges`.
+- `package.json`: `test:logic` y `test:sync:wm` incluyen las suites nuevas.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest` → 38 suites, **471 tests** (antes 35/451; +3 suites, +20 tests).
+- `npm run test:logic` → 32 suites, **407** tests (antes 389).
+- `npm run test:sync:wm` → 6 suites, **64** tests (antes 62).
+- `npm run test:rls` → 109/109; `npm run test:lww` → 28/28;
+  `npm run test:sync:pg` → 66/66 (sin cambios: el HITO no toca SQL).
+
+### Control negativo
+
+- Se reemplazó `orderedPushableChanges(changes)` por
+  `Object.entries(changes)` en `pushAllChanges` y la corrida dio **3 tests
+  fallidos** (el orden padre → hijo en `pushAll.test`, el alta con hijos sobre
+  WatermelonDB real y el control de FK). Restaurado, 10/10 en esas suites.
+- `pushAll.wm.test.ts` incluye el control explícito: iterar el objeto con el
+  hijo primero devuelve `23503`; `pushAllChanges` sobre el mismo objeto ordena
+  `events` → `guests` y ambos entran.
+
+### Límites honestos
+
+- No se ejecutó contra Supabase/PostgREST real: la FK se simula con un cliente
+  que rechaza hijos sin padre (`23503`). El orden que produce PostgREST al
+  insertar varias filas en un `upsert` no se probó por HTTP.
+- El orden cubre las FK declaradas en `TABLE_DEPENDENCIES`; una FK nueva que no
+  se declare acá no se ordena. El test de contrato obliga a que cada tabla
+  sincronizada tenga entrada en el grafo y a que cada dependencia exista como
+  columna `<padre>_id`, pero no puede leer el DDL remoto.
+- `providers.depends_on` es una auto-referencia: dentro de un mismo lote entra
+  bien (la FK se chequea al final de la sentencia), pero si un proveedor depende
+  de otro que cae en un lote posterior (>500 filas) podría fallar y reintentarse;
+  no se reordena dentro de la tabla.
+- `npm run test:rls:pg` no se re-ejecutó en esta sesión (el HITO no modifica
+  SQL; el clúster temporal de HITO 41 sigue siendo la evidencia de PostgreSQL
+  real).
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Escáner de cámara (`expo-camera`) para el QR.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch real para pull con la app cerrada.
+- Reordenar `providers` por `depends_on` si se supera el tamaño de lote.

@@ -12,6 +12,7 @@
 //   (nunca DELETE real, coherente con el motor de sync).
 
 import { MAX_ATTEMPTS, scheduleNextPure } from './backoff';
+import { orderRecordsForDrain } from './pushOrder';
 
 export type RetryOp = 'upsert' | 'soft-delete';
 
@@ -93,7 +94,11 @@ export async function drainRetryQueue(
     errors: [],
   };
 
-  for (const rec of await store.due(now)) {
+  // HITO 42: padre → hijo también en el drenaje. Si un alta de evento y su
+  // invitado quedaron encoladas, reintentar el invitado primero gasta intentos
+  // contra una FK inexistente (y con MAX_ATTEMPTS acotado puede ir a cuarentena
+  // antes de que el padre suba).
+  for (const rec of orderRecordsForDrain(await store.due(now))) {
     result.attempted += 1;
 
     let error: unknown = null;

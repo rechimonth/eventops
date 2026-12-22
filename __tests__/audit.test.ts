@@ -101,11 +101,17 @@ describe('bitácora: alcance pull-only', () => {
 });
 
 describe('bitácora: contrato de cableado', () => {
-  test('el motor de sync filtra el push con pushableChanges', () => {
-    const src = read('src/sync/syncEngine.ts');
-    expect(src).toContain('pushableChanges(');
+  test('el motor de sync empuja vía pushAllChanges, sin iterar los cambios crudos', () => {
+    const engine = read('src/sync/syncEngine.ts');
+    const pushAll = read('src/sync/pushAll.ts');
+    const pushOrder = read('src/sync/pushOrder.ts');
+    // HITO 42: el motor delega el push; el filtro pull-only y el orden
+    // padre → hijo viven en pushAll/pushOrder.
+    expect(engine).toContain('pushAllChanges(');
+    expect(pushAll).toContain('orderedPushableChanges(');
+    expect(pushOrder).toContain('pushableChanges(');
     // El push no puede volver a iterar los cambios crudos de Watermelon.
-    expect(src).not.toMatch(/for \(const \[table, set\] of Object\.entries/);
+    expect(engine).not.toMatch(/for \(const \[table, set\] of Object\.entries/);
   });
 
   test('AuditList lee del espejo local, nunca directo a Supabase', () => {

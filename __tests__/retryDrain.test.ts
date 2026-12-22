@@ -160,4 +160,18 @@ describe('drenaje de la cola de reintentos (HITO 4)', () => {
     expect(res).toMatchObject({ attempted: 0, succeeded: 0 });
     expect(calls).toHaveLength(0);
   });
+
+  test('HITO 42: drena el padre antes que el hijo aunque el hijo esté primero', async () => {
+    const { store, state } = fakeStore([
+      rec({ id: 'child', table: 'guests', payload: { id: 'g1', event_id: 'e1' } }),
+      rec({ id: 'parent', table: 'events', payload: { id: 'e1' } }),
+    ]);
+    const { client, calls } = fakeClient();
+
+    const res = await drainRetryQueue(store, client, NOW);
+
+    expect(res.succeeded).toBe(2);
+    expect(calls.map((c) => c.args[0])).toEqual(['events', 'guests']);
+    expect(state.active).toHaveLength(0);
+  });
 });
