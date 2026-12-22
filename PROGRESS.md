@@ -4100,3 +4100,98 @@ cuando en realidad solo está en el teléfono.
 - Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
 - Background fetch real para pull con la app cerrada.
 - Cifrado local en reposo; intento de drenaje final antes de cerrar sesión.
+
+---
+
+## HITO 46 — Drenaje final antes de cerrar sesión: COMPLETADO
+
+### Estado del entorno (ejecución HITO 46)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `10a2300`
+  (HITOS 1–45 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Este hito no toca SQL: `test:rls:pg` no se reejecutó (sin migración nueva).
+  Sí corrieron `test:rls` (PGlite, 109) y `test:lww` (28) como control.
+
+### Problema
+
+El HITO 45 avisa si hay trabajo sin subir, pero no intenta enviarlo. Si la red
+volvió justo antes de salir (o el pull periódico aún no había corrido), el
+usuario veía el aviso y podía aceptar el cierre perdiendo cambios que ya se
+podían enviar. Faltaba un último intento best-effort.
+
+### Decisión de diseño
+
+- `src/sync/finalFlush.ts` (nuevo): `finalFlush()` hace dos pasos, cada uno
+  protegido por separado:
+  1. `flushMembersOutbox()` drena el outbox de colaboradores.
+  2. `getSharedLoop().syncNow()` drena la cola de reintentos y hace push/pull
+     completo (deduplicado por el `singleFlight` del bucle vivo).
+  Devuelve `{ ok, memberOpsRemaining, syncState, errors }`; nunca lanza.
+- `src/sync/sharedLoop.ts` (nuevo): se extrajo el singleton del bucle de
+  sincronización desde `SyncSemaphore.tsx` (que ahora lo importa). Así el
+  drenaje final no arrastra React y reutiliza la misma instancia (sin
+  `synchronize()` concurrentes).
+- `src/auth/logoutGuard.ts`:
+  - `LogoutDeps.flush?()` opcional; `LogoutOptions.flushTimeoutMs`.
+  - `signOutWithGuard` mide primero; solo intenta drenar si hay trabajo activo
+    (`pending > 0`) o si una lectura falló. La cuarentena no se drena: requiere
+    decisión manual.
+  - Tras el intento (éxito, fallo o timeout) **vuelve a medir**. Si quedó
+    limpio, el logout es silencioso; si no, avisa como antes.
+  - `withTimeout` (8 s por defecto) evita que un drenaje colgado secuestre el
+    cierre. Un fallo/timeout se trata como best-effort fallido, no como error
+    fatal.
+  - `defaultLogoutDeps` cablea `flush` con import diferido de `finalFlush`
+    (no carga RN/WatermelonDB en tests de lógica pura ni si no hay pendientes).
+- `LogoutButton` no cambia: ya usa `defaultLogoutDeps()`.
+
+### Archivos
+
+- `src/sync/finalFlush.ts` (nuevo).
+- `src/sync/sharedLoop.ts` (nuevo; código movido de `SyncSemaphore.tsx`).
+- `src/sync/SyncSemaphore.tsx`: importa `getSharedLoop`; sin cambios de UI.
+- `src/auth/logoutGuard.ts`: dep `flush`, timeout, re-medición, cableado.
+- `__tests__/logoutGuard.test.ts` (+8): 7 escenarios del drenaje final
+  (sin pendientes, drena y queda limpio, fallo, timeout, solo cuarentena,
+  lectura fallida recuperada, confirmado con fallo) + contrato estático del
+  cableado real.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest __tests__/logoutGuard.test.ts` → 30/30.
+- `npm run test:logic` → 34 suites, **461** tests (antes 453; +8).
+- `npx jest --forceExit` → 41 suites, **530** tests (antes 522; +8), 0 fallos.
+- `npm run test:rls` (PGlite) → **109** pasan; `npm run test:lww` → **28**.
+
+### Control negativo
+
+- Se eliminó la re-medición posterior al drenaje: el test «con pendientes drena
+  y, si queda limpio, no pide confirmación» **falla** (queda `blocked`).
+  Restaurado, 30/30 verde.
+
+### Límites honestos
+
+- No se verificó en dispositivo/dev build: el timeout y el drenaje real usan
+  red y WatermelonDB, que esta imagen no ejecuta. La lógica del guard y el
+  cableado se cubren con tests; `finalFlush` se valida por contrato estático.
+- El drenaje es best-effort: si tarda más de 8 s, el guard avisa y el usuario
+  decide. La promesa que quedó en vuelo puede seguir corriendo tras el
+  `signOut`; sus escrituras fallarán por sesión y la cola se conservará.
+- No se drena la cuarentena automáticamente (por diseño: requiere decisión).
+- Sigue sin haber cifrado local en reposo.
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Escáner de cámara (`expo-camera`) para el QR.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch real para pull con la app cerrada.
+- Cifrado local en reposo.
+- Mostrar en la UI que el cierre hizo un intento de drenaje (hoy es silencioso
+  por diseño si logra vaciar).
+

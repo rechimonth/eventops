@@ -1,61 +1,22 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { AppState, Pressable, Text, View } from 'react-native';
-import NetInfo from '@react-native-community/netinfo';
+import { Pressable, Text, View } from 'react-native';
 import { useSyncUI, SEMAPHORE } from './useSyncUI';
-import { fullSync } from './syncEngine';
 import {
-  asyncStorageRetryStore,
-  compactQueue,
-  pendingCount,
-  deadLetterCount,
   loadDeadLetters,
   requeueDeadLetters,
   discardDeadLetter,
 } from './RetryQueue';
-import { drainRetryQueue, type RetryRecord } from './retryDrain';
-import { createSupabaseRetryClient } from './retryClient';
-import { createSyncLoop, type SyncLoop } from './syncLoop';
+import type { RetryRecord } from './retryDrain';
+import { getSharedLoop } from './sharedLoop';
 
 // FASE 9/HITO 4: semáforo + NetInfo + drenaje EFECTIVO de la cola de reintentos.
-// HITO 26: el bucle vive en un coordinador único por proceso. El componente se
-// monta en el layout y en varias pantallas; si cada montaje arrancara su propio
-// bucle habría dos `synchronize()` concurrentes (WatermelonDB aborta el segundo)
-// y dos drenajes en paralelo.
+// HITO 26: el bucle vive en un coordinador único por proceso (sharedLoop). El
+// componente se monta en el layout y en varias pantallas; si cada montaje
+// arrancara su propio bucle habría dos `synchronize()` concurrentes
+// (WatermelonDB aborta el segundo) y dos drenajes en paralelo.
 // HITO 27: la cuarentena deja de ser solo un número. Se puede revisar y
 // reintentar (vuelve a la cola con intentos a cero) o descartar registro a
 // registro, de forma explícita.
-let sharedLoop: SyncLoop | null = null;
-
-function getSharedLoop(): SyncLoop {
-  if (sharedLoop) return sharedLoop;
-  const client = createSupabaseRetryClient();
-  sharedLoop = createSyncLoop({
-    sync: () => fullSync(),
-    drain: async () => {
-      // HITO 28: antes de drenar, colapsa entradas heredadas de la misma fila
-      // (una por cada fallo) en una sola, con el payload más nuevo.
-      await compactQueue();
-      const result = await drainRetryQueue(asyncStorageRetryStore, client);
-      if (result.deadLettered > 0) {
-        console.warn(
-          `[sync] ${result.deadLettered} cambio(s) agotaron los reintentos (dead-letter).`,
-        );
-      }
-    },
-    counts: async () => {
-      const [pending, dead] = await Promise.all([pendingCount(), deadLetterCount()]);
-      return { pending, dead };
-    },
-    publish: (next) => useSyncUI.getState().set(next),
-    watchNetwork: (onChange) =>
-      NetInfo.addEventListener((net) => onChange(Boolean(net.isConnected))),
-    watchAppState: (onChange) => {
-      const sub = AppState.addEventListener('change', (next) => onChange(next === 'active'));
-      return () => sub.remove();
-    },
-  });
-  return sharedLoop;
-}
 
 const monospace = { fontFamily: 'monospace' as const };
 

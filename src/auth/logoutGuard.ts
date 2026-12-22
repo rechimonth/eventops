@@ -116,6 +116,37 @@ export function decideLogout(summary: UnsyncedSummary, confirmed: boolean): Logo
 export interface LogoutDeps {
   collect: () => Promise<UnsyncedInput>;
   signOut: () => Promise<{ error?: unknown } | void>;
+  /**
+   * HITO 46: intento best-effort de enviar el trabajo pendiente antes de
+   * decidir. No debe lanzar; si lanza o supera el timeout, se trata como fallo
+   * y el guard vuelve a medir (pedirá confirmación si algo quedó).
+   */
+  flush?: () => Promise<unknown>;
+}
+
+export interface LogoutOptions {
+  confirmed?: boolean;
+  /** Tope para el drenaje final: nunca secuestra el cierre de sesión. */
+  flushTimeoutMs?: number;
+}
+
+/** 8 s: suficiente para un push pequeño; si no, se avisa y decide el usuario. */
+export const DEFAULT_FLUSH_TIMEOUT_MS = 8000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('flush-timeout')), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }
 
 export type LogoutOutcome =
@@ -125,14 +156,32 @@ export type LogoutOutcome =
 
 /**
  * Recolecta el trabajo local y ejecuta el logout solo si no hay pendientes o si
- * el llamador confirmó. Un fallo del propio `signOut` no se traga: se devuelve
- * para que la UI muestre el error y no deje al usuario creyendo que salió.
+ * el llamador confirmó. Antes de avisar, intenta un drenaje final best-effort
+ * (HITO 46): si logra vaciar las colas, el cierre es silencioso; si falla, se
+ * vuelve a medir y se pide confirmación como siempre. Un fallo del propio
+ * `signOut` no se traga: se devuelve para que la UI muestre el error.
  */
 export async function signOutWithGuard(
   deps: LogoutDeps,
-  options: { confirmed?: boolean } = {},
+  options: LogoutOptions = {},
 ): Promise<LogoutOutcome> {
-  const summary = summarizeUnsynced(await deps.collect());
+  let summary = summarizeUnsynced(await deps.collect());
+
+  // Solo vale la pena drenar si hay trabajo activo o si no pudimos leer las
+  // colas. La cuarentena requiere decisión manual: drenarla no la vacía.
+  if (deps.flush && (summary.pending > 0 || summary.readFailed)) {
+    try {
+      const flush = deps.flush;
+      await withTimeout(
+        Promise.resolve().then(() => flush()),
+        options.flushTimeoutMs ?? DEFAULT_FLUSH_TIMEOUT_MS,
+      );
+    } catch {
+      // Best-effort: el resumen re-colectado decide si hay que avisar.
+    }
+    summary = summarizeUnsynced(await deps.collect());
+  }
+
   if (decideLogout(summary, options.confirmed === true) === 'warn') {
     return { status: 'blocked', summary };
   }
@@ -204,6 +253,12 @@ export async function collectUnsyncedWork(
 export function defaultLogoutDeps(): LogoutDeps {
   return {
     collect: collectUnsyncedWork,
+    // Diferido: el drenaje real arrastra React Native/WatermelonDB y no debe
+    // cargarse en los tests de lógica pura ni si no hay nada que enviar.
+    flush: async () => {
+      const { finalFlush } = await import('../sync/finalFlush');
+      return finalFlush();
+    },
     signOut: async () => {
       const { supabase } = await import('../lib/supabase');
       return supabase.auth.signOut();

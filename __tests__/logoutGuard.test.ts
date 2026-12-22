@@ -155,6 +155,88 @@ describe('signOutWithGuard', () => {
   });
 });
 
+describe('signOutWithGuard — drenaje final (HITO 46)', () => {
+  test('sin pendientes no intenta drenar', async () => {
+    const flush = jest.fn(async () => {});
+    const signOut = jest.fn(async () => ({}));
+    const out = await signOutWithGuard({ collect: async () => ({}), signOut, flush });
+    expect(out.status).toBe('signed-out');
+    expect(flush).not.toHaveBeenCalled();
+  });
+
+  test('con pendientes drena y, si queda limpio, no pide confirmación', async () => {
+    let calls = 0;
+    const collect = async () => (++calls === 1 ? { retryQueue: 2 } : {});
+    const flush = jest.fn(async () => {});
+    const signOut = jest.fn(async () => ({}));
+    const out = await signOutWithGuard({ collect, signOut, flush });
+    expect(flush).toHaveBeenCalledTimes(1);
+    expect(out.status).toBe('signed-out');
+    expect(signOut).toHaveBeenCalledTimes(1);
+  });
+
+  test('si el drenaje falla, vuelve a pedir confirmación', async () => {
+    const flush = jest.fn(async () => {
+      throw new Error('offline');
+    });
+    const signOut = jest.fn(async () => ({}));
+    const out = await signOutWithGuard({
+      collect: async () => ({ retryQueue: 1 }),
+      signOut,
+      flush,
+    });
+    expect(out.status).toBe('blocked');
+    expect(signOut).not.toHaveBeenCalled();
+  });
+
+  test('un drenaje colgado no secuestra el logout', async () => {
+    const flush = jest.fn(() => new Promise<void>(() => {}));
+    const signOut = jest.fn(async () => ({}));
+    const started = Date.now();
+    const out = await signOutWithGuard(
+      { collect: async () => ({ retryQueue: 1 }), signOut, flush },
+      { flushTimeoutMs: 10 },
+    );
+    expect(out.status).toBe('blocked');
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(signOut).not.toHaveBeenCalled();
+  });
+
+  test('la cuarentena sola no se drena (requiere decisión manual)', async () => {
+    const flush = jest.fn(async () => {});
+    const signOut = jest.fn(async () => ({}));
+    const out = await signOutWithGuard({
+      collect: async () => ({ deadLetters: 1 }),
+      signOut,
+      flush,
+    });
+    expect(flush).not.toHaveBeenCalled();
+    expect(out.status).toBe('blocked');
+  });
+
+  test('una lectura fallida intenta drenar; si se recupera, sale sin aviso', async () => {
+    let calls = 0;
+    const collect = async () => (++calls === 1 ? { readFailed: true } : {});
+    const flush = jest.fn(async () => {});
+    const out = await signOutWithGuard({ collect, signOut: async () => ({}), flush });
+    expect(flush).toHaveBeenCalledTimes(1);
+    expect(out.status).toBe('signed-out');
+  });
+
+  test('confirmado, un drenaje fallido no impide salir', async () => {
+    const flush = jest.fn(async () => {
+      throw new Error('offline');
+    });
+    const signOut = jest.fn(async () => ({}));
+    const out = await signOutWithGuard(
+      { collect: async () => ({ retryQueue: 1 }), signOut, flush },
+      { confirmed: true },
+    );
+    expect(out.status).toBe('signed-out');
+    expect(signOut).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('collectUnsyncedWork (AsyncStorage real del mock oficial)', () => {
   beforeEach(async () => {
     await AsyncStorage.clear();
@@ -252,5 +334,14 @@ describe('cableado en la UI', () => {
     const src = read('app/(organizer)/dashboard.tsx');
     expect(src).toMatch(/import \{ LogoutButton \}/);
     expect(src).toMatch(/<LogoutButton \/>/);
+  });
+
+  test('el cableado real intenta un drenaje final antes de decidir', () => {
+    const guard = read('src/auth/logoutGuard.ts');
+    expect(guard).toMatch(/flush:\s*async/);
+    expect(guard).toMatch(/finalFlush/);
+    const flush = read('src/sync/finalFlush.ts');
+    expect(flush).toMatch(/flushMembersOutbox/);
+    expect(flush).toMatch(/syncNow/);
   });
 });
