@@ -5,6 +5,7 @@ import { isMockMode } from '../../src/lib/env';
 import { MockProvider, useMockDB } from '../../src/mocks/MockProvider';
 import { LiveProvider, useLiveDB, type LiveBudgetRow, type LiveGuest, type LiveProviderRow } from '../../src/live/LiveProvider';
 import { LiveMembersPanel } from '../../src/live/LiveMembersPanel';
+import { LiveAIPanel } from '../../src/live/LiveAIPanel';
 import { GanttChart } from '../../src/components/GanttChart';
 import { BudgetBoard } from '../../src/components/BudgetBoard';
 import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
@@ -841,6 +842,7 @@ function DashboardLive() {
           <LiveCreateForms />
           <LiveManagePanel />
           <LiveMembersPanel key={`members:${eventId}`} />
+          <LiveAIPanel key={`ai:${eventId}`} />
         </>
       }
     />

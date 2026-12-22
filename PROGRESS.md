@@ -3352,3 +3352,75 @@ provider de B. Tres consecuencias reales:
   `timeline_nodes.provider_id` y `providers.depends_on`, ya cubiertos):
   `guests.table_id` es texto libre y podría referenciar mesas de otro inquilino.
 
+
+## HITO 38 — Asistente IA en la UI live: COMPLETADO
+
+### Problema
+
+`useAIAgents` y `lib/aiClient` estaban implementados y testeados (HITO 32),
+pero **sin ningún consumidor**: el copiloto era inalcanzable desde la app. El
+HITO 32 endureció el cliente (JWT obligatorio, 401/403/429/red/timeout, mock
+solo si se pide) pero nadie lo montaba en una pantalla.
+
+### Decisión de diseño
+
+- **Lógica de presentación pura** en `src/live/aiPanel.ts`
+  (`boundaryDisplay`/`scraperDisplay`/`rsvpChaseDisplay`): traduce
+  `AiResult<T>` a `{ tone, badge, title, lines }`. Sin React ni red, se testea en
+  CI; mismo patrón que `src/invites/landing.ts`.
+- **Badge IA/DEMO/ERROR derivado de `result.source`/`result.ok`**: un mock nunca
+  se muestra como dato real; un error muestra el texto humano por código
+  (`AI_ERROR_TEXT`), no un "offline" genérico.
+- **`LiveAIPanel.tsx` solo cablea**: tres acciones contra los endpoints ya
+  autenticados (`/ai/boundary`, `/ai/scraper`, `/ai/rsvp-chase`), `loading`
+  compartido (`ai.loading`) y el `eventId` real para `rsvp-chase` (botón
+  deshabilitado sin evento). Se monta en `DashboardLive` (solo LIVE).
+
+### Archivos
+
+- `src/live/aiPanel.ts` (nuevo): helpers puros + `AI_ERROR_TEXT` (10 códigos).
+- `src/live/LiveAIPanel.tsx` (nuevo): componente con `useAIAgents`.
+- `app/(organizer)/dashboard.tsx`: importa y monta `<LiveAIPanel />`.
+- `__tests__/aiPanel.test.ts` (nuevo, 16 tests): helpers (éxito servidor/mock,
+  multilínea, sin datos, error por código, exhaustividad de `AI_ERROR_TEXT`) +
+  contrato de cableado (el panel usa las tres acciones; el dashboard lo monta).
+- `package.json`: `test:logic` incluye `aiPanel.test.ts` (es la lista que corre CI).
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest` → 31 suites, **404 tests** (antes 388; +16).
+- `npm run test:logic` → 28 suites, 355 tests OK.
+- `npm run test:rls` → 107/107; `npm run test:lww` → 28/28;
+  `npm run test:sync:pg` → 66/66 (sin cambios: el HITO no toca SQL ni sync).
+
+### Control negativo
+
+- Los tests de `aiPanel` afirman explícitamente que `source:'mock'` produce badge
+  DEMO y tono mock, y que cada `AiErrorCode` mapea a un texto humano no vacío:
+  una regresión que volviera a "disfrazar" un mock de dato real, o un error de
+  "offline" genérico, rompería esos asserts.
+- El contrato estático falla si `LiveAIPanel` deja de llamar a
+  `boundary`/`scraper`/`rsvpChase`, o si el dashboard deja de montarlo.
+
+### Límites honestos
+
+- No se ejecutó contra un backend IA real ni un Supabase real: los endpoints
+  `/ai/*` se verifican por contrato (`requireUser`, `limiter(10)`) y el cliente
+  por sus tests puros. La verificación HTTP real sigue pendiente (heredada).
+- `/ai/rsvp-chase` es **solo del dueño** (404 para miembros): un colaborador ve
+  el 404 mapeado a `client`, no el conteo. Es una limitación del endpoint.
+- El panel vive en la vista LIVE; en modo mock no se monta (no hay `useLiveDB`).
+
+### Pendientes (actualizados)
+
+- Aplicar `0003..0014` a staging Supabase y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- `findUserIdByEmail` acotado a 20 páginas (20k): índice de directorio si el
+  padrón crece más.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- **`guests.table_id` NO es una referencia entre inquilinos**: es una etiqueta
+  libre de mesa (M1/M2/M3) sin tabla `tables` en el esquema; el "hueco" anotado
+  en el HITO 37 era un falso positivo (verificado contra `schema.sql`,
+  `migrations/` y `src/seating/tables.ts`).
