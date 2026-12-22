@@ -4195,3 +4195,91 @@ podían enviar. Faltaba un último intento best-effort.
 - Mostrar en la UI que el cierre hizo un intento de drenaje (hoy es silencioso
   por diseño si logra vaciar).
 
+---
+
+## HITO 47 — Autorización de `/ai/rsvp-chase` por pertenencia al evento: COMPLETADO
+
+### Estado del entorno (ejecución HITO 47)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `487ac0d`
+  (HITOS 1–46 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Este hito no toca SQL: no hay migración nueva; `test:rls:pg` (PostgreSQL real)
+  no se reejecutó. Sí corrieron `test:rls` (PGlite, 109), `test:lww` (28),
+  `test:sync:pg` (66) y `test:sync:wm` (69) como control.
+
+### Problema
+
+`POST /ai/rsvp-chase` construía un cliente con `SUPABASE_SERVICE_ROLE_KEY` y
+contaba invitados pendientes para el `eventId` que mandara el cliente. El
+middleware `requireUser` solo verificaba que el JWT fuera válido, **no** que el
+evento perteneciera al usuario. El service_role salta RLS, así que cualquier
+usuario autenticado podía leer el conteo de RSVP pendientes de un evento ajeno
+(fuga de metadatos entre inquilinos). Contradecía el aislamiento que garantiza
+la base.
+
+### Decisión de diseño
+
+- El endpoint deja de usar service_role. Cuenta con el **JWT del llamador**
+  (`createUserClient(token)` = anon + `Authorization: Bearer`), así RLS decide
+  qué ve: el dueño y los colaboradores (`manager`/`staff`, políticas de la
+  migración 0010) sí ven el evento; el resto no.
+- Autorización explícita antes de contar:
+  `events.select('id').eq('id', eventId).maybeSingle()`. Sin fila visible →
+  **403**. Un error de RLS → 500 (no se finge `0`).
+- `service_role` queda solo donde corresponde: el RSVP público `POST /rsvp`
+  (capability por `invite_slug`, acotado al slug exacto).
+- Para probar todo esto sin un Supabase real, la lógica de rutas se extrajo de
+  `functions/server.ts` a `functions/app.ts` (`createApp(deps)`) con costuras
+  inyectables (`getUser`, `createUserClient`, `createServiceClient`, `llm`,
+  `fetchImpl`). `server.ts` queda como bootstrap (valida env y hace `listen`). No
+  se reconstruyó el backend: se movió el mismo código a una factory.
+
+### Archivos
+
+- `functions/app.ts` (nuevo): `createApp(deps)` con todas las rutas;
+  `/ai/rsvp-chase` autorizado por pertenencia y contado bajo RLS.
+- `functions/server.ts`: bootstrap delgado (misma validación de env + listen).
+- `__tests__/serverAuth.test.ts` (nuevo, +10): 401 sin/mal JWT, 400 eventId
+  inválido, 403 evento ajeno (y service_role sin crear), 200 dueño/colaborador
+  (conteo por cliente del usuario, `used=['events','guests']`), 500 ante error
+  de RLS, y regresiones (`/ai/boundary` exige JWT; `/rsvp` público usa
+  service_role acotado al slug; slug inválido no toca la base).
+- `package.json`: `serverAuth.test.ts` registrado en `test:logic`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest __tests__/serverAuth.test.ts` → 10/10.
+- `npm run test:logic` → 35 suites, **471** tests (antes 461; +10).
+- `npx jest --forceExit` → 42 suites, **540** tests (antes 530; +10), 0 fallos.
+- `npm run test:rls` → 109; `test:lww` → 28; `test:sync:pg` → 66; `test:sync:wm` → 69.
+
+### Control negativo
+
+- Se reemplazó `if (!event) …403` por `if (!event && false) …403`: falla
+  exactamente el test «evento no visible (ajeno) devuelve 403…» (9/10 verdes).
+  Restaurado, 10/10.
+
+### Límites honestos
+
+- El test usa costuras inyectadas: prueba la **lógica de autorización** y el
+  cableado HTTP del endpoint, no un Supabase real con RLS. La garantía de RLS en
+  sí la cubren `test:rls`/`test:sync:pg` (PGlite) y `test:rls:pg` (PostgreSQL,
+  no reejecutado aquí). Falta la verificación conjunta contra un Supabase
+  staging.
+- No se probó en dispositivo; `/ai/*` es backend Node.
+- La comprobación de visibilidad cuesta un request extra por llamada; aceptable
+  para un endpoint de operador invocado a mano.
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build.
+- Escáner de cámara (`expo-camera`) para el QR.
+- Background fetch real para pull con la app cerrada.
+- Cifrado local en reposo.
+- Mostrar en la UI que el cierre hizo un intento de drenaje.
+
