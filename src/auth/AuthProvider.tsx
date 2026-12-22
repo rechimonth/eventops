@@ -2,6 +2,7 @@ import React, { createContext, useContext, useEffect, useRef, useState } from 'r
 import { useRouter, useSegments } from 'expo-router';
 import { supabase } from '../lib/supabase';
 import { readPendingInvite, resolvePostLoginRoute } from '../lib/pendingInvite';
+import { applyTenantTransition, defaultTenantDeps } from '../db/localTenant';
 
 // Auth Flow protegido: Login -> Dashboard (organizador) vs Guest -> Kiosk.
 // Sin dependencias circulares: el guard vive solo aquí.
@@ -14,8 +15,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const resuming = useRef(false);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => setSession(data.session ?? null));
-    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
+    const deps = defaultTenantDeps();
+    // HITO 44: aislar el almacenamiento local ANTES de exponer la sesión. Si la
+    // purga del inquilino anterior falla, no se activa la sesión nueva (fail
+    // closed): es preferible negar el login a mostrar datos de otra persona.
+    const adoptSession = async (next: any) => {
+      try {
+        await applyTenantTransition(next?.user?.id ?? null, deps);
+      } catch (error) {
+        console.warn('[auth] aislamiento local falló; no se expone la sesión', error);
+        return;
+      }
+      setSession(next ?? null);
+    };
+    supabase.auth.getSession().then(({ data }) => void adoptSession(data.session));
+    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => void adoptSession(s));
     return () => sub.subscription.unsubscribe();
   }, []);
 

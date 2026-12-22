@@ -14,8 +14,10 @@ import { dedupeRecords } from './queueDedupe';
 export { MAX_ATTEMPTS };
 export type { RetryRecord, RetryOp } from './retryDrain';
 
-const KEY = '@eventops/retry-queue';
-const DEAD_KEY = '@eventops/retry-dead-letter';
+export const RETRY_QUEUE_KEY = '@eventops/retry-queue';
+export const RETRY_DEAD_KEY = '@eventops/retry-dead-letter';
+const KEY = RETRY_QUEUE_KEY;
+const DEAD_KEY = RETRY_DEAD_KEY;
 
 async function readList(key: string): Promise<RetryRecord[]> {
   try {

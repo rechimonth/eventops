@@ -3906,3 +3906,98 @@ inexistente. Era el límite declarado en "Límites honestos" del HITO 42.
 - Escáner de cámara (`expo-camera`) para el QR.
 - Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
 - Background fetch real para pull con la app cerrada.
+
+---
+
+## HITO 44 — Aislamiento de datos locales al cambiar de usuario: COMPLETADO
+
+### Entorno
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `b768c3a`
+  (HITOS 1–43 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Este hito no toca SQL: `test:rls` y `test:lww` se corrieron igual (sin cambios)
+  → 109/109 y 28/28. `test:rls:pg` no se reejecutó.
+
+### Problema
+
+RLS protege el servidor, pero el almacenamiento local vive en el dispositivo.
+Si el usuario A cerraba sesión y B entraba en el mismo teléfono, B heredaba la
+base WatermelonDB de A, la cola de reintentos, el outbox de colaboradores, la
+caché de plantillas y la invitación pendiente de A. Podía leerlos sin conexión y
+hasta empujar operaciones de A bajo la sesión de B (el push usa el JWT actual).
+La auditoría de seguridad se detenía en el servidor y no cubría el dispositivo.
+
+### Decisión de diseño
+
+- `src/db/localTenant.ts` con una función pura `decideTenantTransition(prev, next)`:
+  - `next` vacío (sesión cerrada) → `keep` (offline-first: el mismo usuario
+    conserva su caché y sus cambios sin subir al volver a entrar).
+  - sin `prev` conocido → `adopt` (primer login del dispositivo, no borra).
+  - `prev === next` (normalizado) → `keep`.
+  - `prev !== next` → `wipe` (purga el rastro del inquilino anterior).
+- `wipeLocalTenantData` borra las claves exactas de inquilino
+  (`retry-queue`, `retry-dead-letter`, `members-outbox`, `members-outbox-dead`,
+  `pending-invite`) y todas las de prefijo `@eventops/members-cache/`, y luego
+  resetea WatermelonDB con `database.write(() => database.unsafeResetDatabase())`.
+  Las claves se exportan desde sus módulos para no duplicar literales.
+- `applyTenantTransition` lee el usuario guardado (`@eventops/last-user-id`),
+  decide, purga si corresponde y recién al final persiste el nuevo usuario.
+- `AuthProvider` ejecuta la transición **antes** de `setSession`, en
+  `getSession()` y en `onAuthStateChange`. Si la purga falla, **no** expone la
+  sesión nueva (fail closed): mejor negar el login que mostrar datos ajenos.
+
+### Archivos
+
+- `src/db/localTenant.ts` (nuevo): decisión pura, purga inyectable, transición y
+  dependencias de producción (AsyncStorage + base real).
+- `src/auth/AuthProvider.tsx`: `adoptSession` corre la transición antes de
+  `setSession`; fail closed ante error.
+- `src/sync/RetryQueue.ts`: `RETRY_QUEUE_KEY` / `RETRY_DEAD_KEY` exportadas.
+- `__tests__/localTenant.test.ts` (+15): tabla de decisión, adopt/keep/wipe,
+  claves ajenas intactas, integración con el mock oficial de AsyncStorage.
+- `__tests__/localTenant.wm.test.ts` (+3, WatermelonDB real): un usuario
+  distinto vacía `events`/`guests`; el mismo los conserva; cerrar sesión no borra
+  y el siguiente usuario distinto sí.
+- `package.json`: ambas suites registradas en `test:logic` y `test:sync:wm`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest` → 40 suites, **500 tests** (antes 482; +18).
+- `npm run test:logic` → 33 suites, **431** tests (antes 416; +15).
+- `npm run test:sync:wm` → 7 suites, **69** tests (antes 66; +3).
+- `npm run test:rls` → 109/109; `npm run test:lww` → 28/28 (sin cambios).
+
+### Control negativo
+
+- Se reemplazó `return 'wipe'` por `return 'keep'` en `decideTenantTransition`:
+  la corrida dio **6 tests fallidos** (3 de lógica + 3 de WatermelonDB).
+  Restaurado, 18/18 verde y `tsc` OK.
+
+### Límites honestos
+
+- No se verificó en un dev build nativo: `unsafeResetDatabase` se probó con
+  WatermelonDB real sobre LokiJS (mismo código de base, adaptador distinto).
+  Falta confirmarlo en dispositivo con el adaptador SQLite.
+- Cerrar sesión no borra (decisión offline-first). El rastro se purga recién
+  cuando entra un usuario **distinto**. En un dispositivo compartido, entre el
+  logout y el próximo login los datos siguen en disco; la UI los oculta (guard de
+  auth) pero no están cifrados en reposo. Cifrado local queda fuera de alcance.
+- Si A cierra sesión con cambios sin subir y luego entra B, esos cambios de A se
+  pierden (no se pueden empujar como B). No hay aviso de "pendientes" en el
+  logout todavía.
+- El `last-user-id` se persiste best-effort: si AsyncStorage falla, el próximo
+  login se trata como `adopt` (conserva) en vez de `wipe`.
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB),
+  incluido el reset local del HITO 44 con SQLite.
+- Escáner de cámara (`expo-camera`) para el QR.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch real para pull con la app cerrada.
+- Aviso/bloqueo de logout con cambios sin subir; cifrado local en reposo.
