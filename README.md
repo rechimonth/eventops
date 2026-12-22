@@ -58,6 +58,7 @@ flowchart LR
 | QR Check-in | Proveedores avanzan `pending → … → load_in → live → load_out → done`; escribe en WatermelonDB (offline-first) y `late`/`cancelled` no se reinician |
 | Cotizador Inverso | Briefing estandarizado (texto + PDF + link) que obliga al proveedor a responder si entra en presupuesto |
 | Info Diet | Roles: presupuesto y timeline interno ocultos a familia/invitados |
+| Auditoría | Bitácora de cada alta/edición/baja escrita por triggers en Postgres; viaja al espejo local por pull (pull-only) y se consulta sin red |
 | Seating Plan | Asignación a mesas con control de sobrecupo (misma data en nativo y web) |
 | Boundary Manager | 3 respuestas diplomáticas ante familiares/proveedores difíciles |
 | WhatsApp Ops | Persigue RSVP pendientes; `"Voy, soy celíaco"` → DB vía `POST /rsvp` |

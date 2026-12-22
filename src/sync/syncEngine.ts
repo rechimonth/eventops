@@ -4,11 +4,7 @@ import { database } from '../db/database';
 import { SYNC_TABLES } from '../db/watermelonSchema';
 import { supabase } from '../lib/supabase';
 import { enqueueFailed, RetryRecord } from '../sync/RetryQueue';
-import {
-  type RawRow,
-  type SyncTable,
-  type TableChanges,
-} from './mapping';
+import { type RawRow, type TableChanges } from './mapping';
 import {
   pushRowsBatched,
   softDeleteRowsBatched,
@@ -30,6 +26,7 @@ import {
   type SyncFailureStatus,
 } from './syncErrors';
 import { createSingleFlight } from './singleFlight';
+import { pushableChanges } from './tableScope';
 
 // FASE 9/HITO 3: sync() real bidireccional con WatermelonDB.
 // - pullChanges: trae TODAS las tablas (incluida la raíz `events`) desde
@@ -99,16 +96,18 @@ async function runSync(): Promise<SyncOutcome> {
             supabase.from(table).upsert(rows) as unknown as Promise<{ error: unknown }>,
         };
 
-        for (const [table, set] of Object.entries(
+        // HITO 41: audit_logs es pull-only. Se filtra acá para que un cambio
+        // local accidental no tumbe el push completo por RLS (el cliente no
+        // tiene política de escritura sobre la bitácora).
+        for (const [table, set] of pushableChanges(
           changes as Record<string, SyncTableChangeSet>,
         )) {
-          const typedTable = table as SyncTable;
           const rows = [...(set.created ?? []), ...(set.updated ?? [])];
 
           // HITO 24: un upsert por lote (no por fila). Un fallo de lote se
           // encola completo si es reintentable y aborta el push.
           if (rows.length > 0) {
-            await pushRowsBatched(pushClient, typedTable, rows as RawRow[], {
+            await pushRowsBatched(pushClient, table, rows as RawRow[], {
               now: nowIso,
               writer: userId,
               userId,
@@ -140,7 +139,7 @@ async function runSync(): Promise<SyncOutcome> {
                   .update(patch)
                   .in('id', ids) as unknown as Promise<{ error: unknown }>,
             };
-            await softDeleteRowsBatched(softDeleteClient, typedTable, deletedIds, {
+            await softDeleteRowsBatched(softDeleteClient, table, deletedIds, {
               now: nowIso,
               onRetriableFailure: async (failedTable, failedIds) => {
                 for (const id of failedIds) {

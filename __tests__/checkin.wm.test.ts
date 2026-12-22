@@ -2,6 +2,7 @@ import { Database } from '@nozbe/watermelondb';
 import LokiJSAdapter from '@nozbe/watermelondb/adapters/lokijs';
 import { schema } from '../src/db/watermelonSchema';
 import {
+  AuditLogModel,
   BudgetItemModel,
   EventModel,
   GuestModel,
@@ -21,7 +22,14 @@ function makeDb(): Database {
       useWebWorker: false,
       useIncrementalIndexedDB: false,
     }),
-    modelClasses: [EventModel, GuestModel, ProviderModel, BudgetItemModel, TimelineNodeModel],
+    modelClasses: [
+      EventModel,
+      GuestModel,
+      ProviderModel,
+      BudgetItemModel,
+      TimelineNodeModel,
+      AuditLogModel,
+    ],
   });
 }
 

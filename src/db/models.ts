@@ -84,3 +84,17 @@ export class TimelineNodeModel extends Model {
   @readonly @date('created_at') createdAt!: Date;
   @readonly @date('updated_at') updatedAt!: Date;
 }
+
+// Bitácora de auditoría: la escribe el trigger de Postgres, el cliente solo la
+// lee. `diff` es jsonb remoto y texto JSON local.
+export class AuditLogModel extends Model {
+  static table = 'audit_logs';
+  @field('event_id') eventId?: string;
+  @field('actor') actor!: string;
+  @field('action') action!: string;
+  @field('entity') entity!: string;
+  @field('entity_id') entityId!: string;
+  @field('diff') diff?: string;
+  @readonly @date('created_at') createdAt!: Date;
+  @readonly @date('updated_at') updatedAt!: Date;
+}

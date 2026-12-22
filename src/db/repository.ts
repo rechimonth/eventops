@@ -5,6 +5,7 @@ import { newUuid } from '../lib/uuid';
 import { generateInviteSlug, isValidInviteSlug } from '../lib/inviteSlug';
 import { checkInKind, nextProviderStatus, PROVIDER_FLOW, type ProviderStatus } from '../logistics/dispatch';
 import {
+  AuditLogModel,
   BudgetItemModel,
   EventModel,
   GuestModel,
@@ -58,6 +59,23 @@ export function observeBudget(db: Database, eventId: string): Observable<BudgetI
   return db
     .get<BudgetItemModel>('budget_items')
     .query(Q.where('event_id', eventId), Q.where('is_deleted', false))
+    .observe();
+}
+
+/**
+ * HITO 41: bitácora local del evento, más reciente primero. La llena el pull
+ * (`audit_logs` es pull-only); acá solo se lee. El tope evita renderizar miles
+ * de filas en el teléfono.
+ */
+export function observeAuditLogs(
+  db: Database,
+  eventId: string,
+  limit = 50,
+): Observable<AuditLogModel[]> {
+  const capped = Math.max(1, Math.min(Math.floor(limit) || 50, 200));
+  return db
+    .get<AuditLogModel>('audit_logs')
+    .query(Q.where('event_id', eventId), Q.sortBy('updated_at', Q.desc), Q.take(capped))
     .observe();
 }
 

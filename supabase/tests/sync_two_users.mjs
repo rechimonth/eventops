@@ -126,6 +126,8 @@ await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
 await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
 await db.exec(readSql('supabase/migrations/0013_event_invitations.sql'));
 await db.exec(readSql('supabase/migrations/0014_provider_dependency_tenant_guard.sql'));
+// HITO 41: reloj de pull para audit_logs.
+await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 

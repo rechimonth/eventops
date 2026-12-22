@@ -157,6 +157,27 @@ await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
 await db.exec(readSql('supabase/migrations/0013_event_invitations.sql'));
 await db.exec(readSql('supabase/migrations/0014_provider_dependency_tenant_guard.sql'));
 
+// HITO 41: fila de auditoría anterior a 0015 (sin reloj de pull) para probar el
+// backfill: si la migración la fechara "ahora", un dispositivo nuevo perdería
+// toda la historia previa.
+const legacyAudit = randomUUID();
+await db.query(
+  `insert into public.audit_logs (id, event_id, actor, action, entity, entity_id, created_at)
+   values ($1, $2, 'legacy', 'INSERT', 'guests', 'g-legacy', '2020-01-02T03:04:05Z')`,
+  [legacyAudit, legacyEvent],
+);
+// HITO 41: la bitácora de auditoría se trae por pull (updated_at).
+await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
+
+const backfilled = (
+  await db.query(
+    `select extract(epoch from updated_at)::bigint as u, extract(epoch from created_at)::bigint as c
+       from public.audit_logs where id = $1`,
+    [legacyAudit],
+  )
+).rows;
+ok(backfilled[0].u === backfilled[0].c, 'HITO 41: 0015 backfills updated_at from created_at');
+
 async function as(role, userId, fn, email) {
   await db.exec('reset role');
   const claims = userId
@@ -402,6 +423,10 @@ await rejects(
     ),
   'A cannot write audit logs directly',
 );
+const auditClock = (
+  await db.query('select count(*)::int as n from public.audit_logs where updated_at is null')
+).rows[0].n;
+ok(auditClock === 0, 'HITO 41: every audit row carries a pull clock (updated_at)');
 
 // ---- HITO 10: every entity is audited (INSERT/UPDATE/DELETE) --------------
 async function auditCount(entity, entityId, action) {
@@ -898,10 +923,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
   await db.exec(readSql('supabase/migrations/0013_event_invitations.sql'));
   await db.exec(readSql('supabase/migrations/0014_provider_dependency_tenant_guard.sql'));
+  await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0014 can be applied twice (idempotent)');
+ok(idempotent, '0003..0015 can be applied twice (idempotent)');
 
 await db.close();
 

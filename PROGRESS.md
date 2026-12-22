@@ -3591,3 +3591,112 @@ fuera del flujo como `pending`. El esquema remoto admite `late` y `cancelled`
 - Escáner de cámara (`expo-camera`) para el QR, si se quiere evitar teclear.
 - Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
 - Background fetch real para pull con la app cerrada, si se requiere.
+
+## HITO 41 — La bitácora de auditoría se ve (offline) y viaja por pull: COMPLETADO
+
+### Problema
+
+La auditoría existía a medias. `0008` engancha un trigger en las cinco tablas y
+`0003`/`0010` dejan leer la bitácora al propietario y a los colaboradores, pero
+el producto no la mostraba:
+
+1. `src/audit/AuditList.tsx` consultaba **Supabase directo**
+   (`supabase.from('audit_logs')...`). Sin Wi-Fi no mostraba nada y ni siquiera
+   estaba montado: era código muerto.
+2. `audit_logs` no existía en el espejo local (`watermelonSchema`), así que el
+   pull no la traía y no había forma offline de leerla.
+3. Empujarla no es una opción: no hay política de INSERT/UPDATE/DELETE (solo la
+   escribe el trigger `SECURITY DEFINER`). Un intento de push haría fallar el
+   sync completo por RLS.
+
+### Decisión de diseño
+
+- **Pull-only explícito**: `src/sync/tableScope.ts` declara
+  `PULL_ONLY_TABLES = ['audit_logs']` y `pushableChanges()` filtra lo que el
+  motor puede empujar. `syncEngine` ya no itera los cambios crudos de
+  Watermelon: si un bug futuro escribiera una fila local de auditoría, se
+  descarta en vez de tumbar todo el push. La tabla se suma a `SYNC_TABLES`, así
+  que el pull la trae (Watermelon exige cambios para toda tabla del esquema).
+- **Reloj de pull sin mutar la bitácora**: `0015` agrega
+  `updated_at timestamptz not null default now()` (el pull pagina por esa
+  columna desde `0007`) y un índice `(event_id, updated_at)`. No agrega
+  `is_deleted` ni `last_write_at` ni políticas de escritura: sigue append-only.
+  El backfill copia `created_at` a las filas históricas; sin eso la migración
+  las fecharía "ahora" y un dispositivo nuevo perdería la historia previa.
+- **`diff` jsonb → texto JSON**: WatermelonDB solo tiene columnas
+  string/number/boolean. `mapping.ts` gana `JSON_COLUMNS` y convierte en ambos
+  sentidos. `created_at` es nullable en Postgres y Watermelon exige number: se
+  normaliza a `updated_at` antes de escribir el registro local.
+- **UI offline**: `AuditList` observa el repositorio local
+  (`observeAuditLogs`, orden por reloj descendente, tope 200) y el dashboard
+  live la monta bajo «AUDITORÍA». El formato (`src/audit/format.ts`) es puro y
+  testeable. El RLS decide qué eventos ve cada rol; la UI no filtra por usuario.
+
+### Archivos
+
+- `supabase/migrations/0015_audit_logs_pull.sql` (nuevo).
+- `src/sync/tableScope.ts` (nuevo): alcance pull-only + `pushableChanges`.
+- `src/audit/format.ts` (nuevo): presentación pura de la bitácora.
+- `src/audit/AuditList.tsx`: reescrito contra el espejo local (sin Supabase).
+- `src/sync/syncEngine.ts`: el push usa `pushableChanges`.
+- `src/sync/mapping.ts`: `audit_logs` + `JSON_COLUMNS` + normalización de fechas.
+- `src/db/watermelonSchema.ts` / `src/db/migrations.ts`: esquema v5 con
+  `audit_logs` (y migración v4→v5).
+- `src/db/models.ts` / `src/db/database.ts`: `AuditLogModel` registrado.
+- `src/db/repository.ts`: `observeAuditLogs(db, eventId, limit)`.
+- `app/(organizer)/dashboard.tsx`: monta `<AuditList eventId={eventId} />`.
+- `scripts/test-rls.sh` y `supabase/tests/{rls_isolation,lww_conflict,sync_two_users}.mjs`:
+  aplican `0015` (y la suite de idempotencia ahora llega a 0015).
+- `supabase/tests/rls_isolation.{mjs,sql}`: backfill de 0015 + reloj de pull +
+  staff lee la bitácora de su evento y no puede escribirla.
+- `__tests__/audit.test.ts` (nuevo, 16) y `__tests__/audit.wm.test.ts`
+  (nuevo, 5, WatermelonDB real). `__tests__/storage.test.ts` separa tablas
+  escribibles de pull-only (v5).
+- `package.json`: `test:logic` y `test:sync:wm` incluyen las suites nuevas.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest` → 35 suites, **451 tests** (antes 428).
+- `npm run test:logic` → 389; `npm run test:sync:wm` → 62 (antes 57).
+- `npm run test:rls` → **109** (antes 107); `npm run test:lww` → 28;
+  `npm run test:sync:pg` → 66.
+- **`npm run test:rls:pg` → PASS sobre PostgreSQL 17.12 real** (clúster temporal,
+  rol `rls_tester` no superusuario). Es la primera vez que la suite corre contra
+  un servidor PostgreSQL de verdad: antes solo existía PGlite. Cierra el
+  pendiente de «aplicar las migraciones a un Postgres real»; queda Supabase
+  staging y el HTTP real.
+
+### Control negativo
+
+- Se quitó el backfill de `0015` (`update ... set updated_at = created_at`) y
+  `test:rls` dio **1 fallo**: «HITO 41: 0015 backfills updated_at from
+  created_at». Restaurado, 109/109.
+- Se vació `PULL_ONLY_TABLES` → **4 tests fallidos** (`audit.test` +
+  `storage.test`: la bitácora volvía a considerarse escribible). Restaurado,
+  28/28 en esas suites.
+- Se vació `JSON_COLUMNS` → **2 tests fallidos** (el `diff` quedaba como objeto
+  y Watermelon no puede guardarlo). Restaurado, 21/21.
+
+### Límites honestos
+
+- No se ejecutó contra Supabase real: la evidencia es PGlite + PostgreSQL 17
+  local + WatermelonDB/LokiJS real. El pull de `audit_logs` a través de
+  PostgREST (tope de filas, RLS con JWT) no se probó por HTTP.
+- La bitácora crece sin límite: el pull es incremental (por `updated_at`) y la
+  UI muestra las últimas 50, pero no hay retención ni compactación.
+- `audit_logs` no se pagina distinto de las demás tablas; con miles de filas
+  nuevas por pull el costo es una página de 500 por vez (ya paginado desde
+  HITO 23).
+- El `diff` se muestra solo como datos guardados: la UI lista acción/entidad/
+  autor, no un diff visual campo por campo.
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`
+  (PostgreSQL 17 local ya validó el SQL).
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Escáner de cámara (`expo-camera`) para el QR.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch real para pull con la app cerrada.

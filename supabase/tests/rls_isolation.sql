@@ -458,6 +458,22 @@ begin
   select count(*) into n from public.event_members;
   if n < 2 then raise exception 'D staff: no ve la plantilla (% filas)', n; end if;
 
+  -- HITO 41: la bitácora de su evento sí se lee; escribirla sigue prohibido.
+  select count(*) into n from public.audit_logs
+   where event_id = 'a0000000-0000-0000-0000-000000000001';
+  if n < 1 then raise exception 'D staff: no ve la auditoría de su evento'; end if;
+
+  select count(*) into n from public.audit_logs where updated_at is null;
+  if n <> 0 then raise exception 'D staff: auditoría sin reloj de pull (%)', n; end if;
+
+  begin
+    insert into public.audit_logs(event_id, actor, action, entity, entity_id)
+    values ('a0000000-0000-0000-0000-000000000001', 'D', 'INSERT', 'guests', 'x');
+    raise exception 'D staff pudo escribir audit_logs';
+  exception when insufficient_privilege then
+    raise notice 'D staff: escritura de audit_logs denegada OK';
+  end;
+
   raise notice 'D staff: solo lectura OK';
 end $$;
 

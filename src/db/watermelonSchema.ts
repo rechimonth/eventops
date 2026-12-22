@@ -6,8 +6,9 @@ import { appSchema, tableSchema } from '@nozbe/watermelondb';
 //
 // v4: se agregaron is_deleted, last_write_at, last_writer, owner_id y
 // timestamps que faltaban (ver src/db/migrations.ts).
+// v5: audit_logs (pull-only: la escribe el trigger en Postgres, nunca la app).
 export const schema = appSchema({
-  version: 4,
+  version: 5,
   tables: [
     tableSchema({ name: 'events', columns: [
       { name: 'owner_id', type: 'string', isIndexed: true },
@@ -79,7 +80,22 @@ export const schema = appSchema({
       { name: 'created_at', type: 'number' },
       { name: 'updated_at', type: 'number' },
     ]}),
+    // Bitácora: solo lectura local. `diff` llega como jsonb y se guarda como
+    // texto JSON (WatermelonDB no tiene columnas JSON). Sin is_deleted ni
+    // last_write_at: es append-only y no se empuja.
+    tableSchema({ name: 'audit_logs', columns: [
+      { name: 'event_id', type: 'string', isIndexed: true, isOptional: true },
+      { name: 'actor', type: 'string' },
+      { name: 'action', type: 'string' },
+      { name: 'entity', type: 'string' },
+      { name: 'entity_id', type: 'string' },
+      { name: 'diff', type: 'string', isOptional: true },
+      { name: 'created_at', type: 'number' },
+      { name: 'updated_at', type: 'number' },
+    ]}),
   ],
 });
 
-export const SYNC_TABLES = ['events', 'guests', 'providers', 'budget_items', 'timeline_nodes'] as const;
+export const SYNC_TABLES = [
+  'events', 'guests', 'providers', 'budget_items', 'timeline_nodes', 'audit_logs',
+] as const;

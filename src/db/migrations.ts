@@ -1,4 +1,4 @@
-import { schemaMigrations, addColumns } from '@nozbe/watermelondb/Schema/migrations';
+import { schemaMigrations, addColumns, createTable } from '@nozbe/watermelondb/Schema/migrations';
 
 // Migraciones locales de WatermelonDB. v3 -> v4: completar el espejo de
 // Supabase (soft delete, LWW y columnas que faltaban). Los valores por defecto
@@ -57,6 +57,25 @@ export const migrations = schemaMigrations({
             { name: 'is_deleted', type: 'boolean' },
             { name: 'last_write_at', type: 'number' },
             { name: 'last_writer', type: 'string', isOptional: true },
+            { name: 'created_at', type: 'number' },
+            { name: 'updated_at', type: 'number' },
+          ],
+        }),
+      ],
+    },
+    {
+      // HITO 41: espejo local de la bitácora (pull-only).
+      toVersion: 5,
+      steps: [
+        createTable({
+          name: 'audit_logs',
+          columns: [
+            { name: 'event_id', type: 'string', isIndexed: true, isOptional: true },
+            { name: 'actor', type: 'string' },
+            { name: 'action', type: 'string' },
+            { name: 'entity', type: 'string' },
+            { name: 'entity_id', type: 'string' },
+            { name: 'diff', type: 'string', isOptional: true },
             { name: 'created_at', type: 'number' },
             { name: 'updated_at', type: 'number' },
           ],

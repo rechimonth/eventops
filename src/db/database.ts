@@ -11,6 +11,7 @@ import {
   ProviderModel,
   BudgetItemModel,
   TimelineNodeModel,
+  AuditLogModel,
 } from './models';
 
 const DB_NAME = 'eventops';
@@ -68,5 +69,12 @@ export const storageMode = resolveStorageMode({
 
 export const database = new Database({
   adapter: createAdapter(storageMode),
-  modelClasses: [EventModel, GuestModel, ProviderModel, BudgetItemModel, TimelineNodeModel],
+  modelClasses: [
+    EventModel,
+    GuestModel,
+    ProviderModel,
+    BudgetItemModel,
+    TimelineNodeModel,
+    AuditLogModel,
+  ],
 });

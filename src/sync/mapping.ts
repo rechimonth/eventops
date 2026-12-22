@@ -11,11 +11,12 @@ export const SYNC_TABLES = [
   'providers',
   'budget_items',
   'timeline_nodes',
+  'audit_logs',
 ] as const;
 
 export type SyncTable = (typeof SYNC_TABLES)[number];
 
-// Columnas por tabla: exactamente las del esquema local (schema v4).
+// Columnas por tabla: exactamente las del esquema local (schema v5).
 export const TABLE_COLUMNS: Record<SyncTable, readonly string[]> = {
   events: [
     'id', 'owner_id', 'name', 'event_date', 'venue', 'venue_lat', 'venue_lng',
@@ -39,6 +40,10 @@ export const TABLE_COLUMNS: Record<SyncTable, readonly string[]> = {
   timeline_nodes: [
     'id', 'event_id', 'provider_id', 'title', 'starts_at', 'ends_at',
     'sort_order', 'is_deleted', 'last_write_at', 'last_writer',
+    'created_at', 'updated_at',
+  ],
+  audit_logs: [
+    'id', 'event_id', 'actor', 'action', 'entity', 'entity_id', 'diff',
     'created_at', 'updated_at',
   ],
 };
@@ -67,6 +72,10 @@ export const NUMBER_COLUMNS: ReadonlySet<string> = new Set([
 
 const BOOLEAN_COLUMNS: ReadonlySet<string> = new Set(['is_deleted']);
 
+// Columnas jsonb en Supabase. WatermelonDB solo guarda string/number/boolean,
+// así que la bitácora guarda su `diff` como texto JSON.
+export const JSON_COLUMNS: ReadonlySet<string> = new Set(['diff']);
+
 export type RawRow = Record<string, unknown>;
 
 export interface TableChanges {
@@ -92,6 +101,10 @@ export function msToIso(value: unknown): string | null {
 }
 
 function coerce(column: string, value: unknown): unknown {
+  if (JSON_COLUMNS.has(column)) {
+    if (value === null || value === undefined) return null;
+    return typeof value === 'string' ? value : JSON.stringify(value);
+  }
   if (DATE_COLUMNS.has(column)) return isoToMs(value);
   if (BOOLEAN_COLUMNS.has(column)) return value === null || value === undefined ? false : Boolean(value);
   if (NUMBER_COLUMNS.has(column)) return value === null || value === undefined ? null : Number(value);
@@ -104,6 +117,16 @@ export function remoteToLocal(table: SyncTable, row: RawRow): RawRow {
   for (const column of TABLE_COLUMNS[table]) {
     if (!(column in row)) continue;
     out[column] = column === 'id' ? row[column] : coerce(column, row[column]);
+  }
+  // `audit_logs.created_at` es nullable en Postgres y WatermelonDB exige number
+  // en sus columnas de fecha: una fila sin created_at usaría el reloj de pull.
+  if (table === 'audit_logs') {
+    if (out.updated_at === null || out.updated_at === undefined) {
+      out.updated_at = out.created_at ?? 0;
+    }
+    if (out.created_at === null || out.created_at === undefined) {
+      out.created_at = out.updated_at;
+    }
   }
   return out;
 }
@@ -120,6 +143,8 @@ export function localToRemote(table: SyncTable, row: RawRow, clock: PushClock = 
     if (!(column in row)) continue;
     if (column === 'id') {
       out.id = row[column];
+    } else if (JSON_COLUMNS.has(column)) {
+      out[column] = typeof row[column] === 'string' ? JSON.parse(row[column] as string) : row[column];
     } else if (DATE_COLUMNS.has(column)) {
       out[column] = msToIso(row[column]);
     } else {

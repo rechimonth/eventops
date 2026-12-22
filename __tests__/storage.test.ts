@@ -1,6 +1,7 @@
 import { resolveStorageMode, isPersistentStorage } from '../src/db/storageMode';
 import { schema, SYNC_TABLES } from '../src/db/watermelonSchema';
 import { migrations } from '../src/db/migrations';
+import { PULL_ONLY_TABLES, isPullOnlyTable } from '../src/sync/tableScope';
 
 const native = (isMock: boolean, forceSqlite = false) =>
   resolveStorageMode({ platform: 'android', isMock, forceSqlite });
@@ -36,15 +37,27 @@ describe('espejo local del esquema remoto', () => {
     (schema.tables as unknown as Record<string, { columnArray: { name: string }[] }>)[table]
       .columnArray.map((c) => c.name);
 
-  test('v4 y migraciones cubren la actualización desde v3', () => {
-    expect(schema.version).toBe(4);
+  const writableTables = SYNC_TABLES.filter((table) => !isPullOnlyTable(table));
+
+  test('v5 y migraciones cubren la actualización desde v3', () => {
+    expect(schema.version).toBe(5);
     expect(migrations.maxVersion).toBe(schema.version);
     expect(migrations.minVersion).toBe(3);
   });
 
-  test.each([...SYNC_TABLES])('%s tiene columnas de soft delete y LWW', (table) => {
+  test.each([...writableTables])('%s tiene columnas de soft delete y LWW', (table) => {
     const names = columnsOf(table);
     expect(names).toEqual(expect.arrayContaining(['is_deleted', 'last_write_at', 'last_writer']));
+  });
+
+  // HITO 41: la bitácora la escribe el trigger en Postgres. El cliente solo la
+  // trae por pull, así que no lleva tombstone ni reloj de edición.
+  test.each([...PULL_ONLY_TABLES])('%s es pull-only: reloj de pull, sin soft delete', (table) => {
+    const names = columnsOf(table);
+    expect(names).toContain('updated_at');
+    expect(names).not.toContain('is_deleted');
+    expect(names).not.toContain('last_write_at');
+    expect(SYNC_TABLES).toContain(table);
   });
 
   test('events incluye owner_id (raíz de propiedad)', () => {
