@@ -3424,3 +3424,76 @@ solo si se pide) pero nadie lo montaba en una pantalla.
   libre de mesa (M1/M2/M3) sin tabla `tables` en el esquema; el "hueco" anotado
   en el HITO 37 era un falso positivo (verificado contra `schema.sql`,
   `migrations/` y `src/seating/tables.ts`).
+
+
+## HITO 39 — Pull periódico y al volver a primer plano: COMPLETADO
+
+### Problema
+
+La sincronización bidireccional dependía de que cambiara la red. `createSyncLoop`
+sincronizaba al montar (NetInfo emite el estado actual al suscribirse) y en cada
+reconexión, pero su temporizador de 60 s **solo drenaba la cola de reintentos**.
+Una sesión que permanecía online no volvía a hacer pull: los cambios hechos en
+otro dispositivo no llegaban hasta reiniciar la app o perder/recuperar red. No
+había `RefreshControl` ni otro disparador de `fullSync`.
+
+### Decisión de diseño
+
+- Se separan dos cadencias: el **drenaje** sigue a 60 s (barato, solo outbox) y
+  el **pull completo** corre cada `DEFAULT_SYNC_INTERVAL_MS` (5 min). Un
+  `synchronize()` cada minuto sería innecesario y gastaría batería/datos.
+- Se añade `watchAppState` inyectable (AppState en React Native): al volver del
+  segundo plano se sincroniza de inmediato, sin esperar al temporizador.
+- `online` se mantiene con el callback de NetInfo: ni el temporizador ni el
+  retorno a primer plano intentan sincronizar sin red (evita publicar `error`
+  por un fallo de red evitable).
+- Ambos caminos pasan por `syncNow()`, que ya deduplica con `createSingleFlight`
+  y comparte el ciclo con la reconexión; no se abre un segundo `synchronize()`.
+- `stop()` da de baja red, AppState y ambos temporizadores (sin fugas al
+  desmontar el último `SyncSemaphore`).
+
+### Archivos
+
+- `src/sync/syncLoop.ts`: `DEFAULT_SYNC_INTERVAL_MS`, `syncIntervalMs`,
+  `watchAppState`, `online`, temporizador de pull y limpieza en `stop()`.
+- `src/sync/SyncSemaphore.tsx`: cablea `watchAppState` con
+  `AppState.addEventListener('change', …)` y `sub.remove()`.
+- `__tests__/syncLoop.test.ts`: 4 tests nuevos (temporizador de pull, primer
+  plano, sin red, limpieza al liberar) y harness con `watchAppState`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest` → 31 suites, **408 tests** (antes 404; +4).
+- `npm run test:logic` → 28 suites, 359 tests OK.
+- `npm run test:rls` → 107/107; `npm run test:lww` → 28/28;
+  `npm run test:sync:pg` → 66/66; `npm run test:sync:wm` → 49/49.
+- **`npm run test:rls:pg` → PASS en PostgreSQL 17 real** con el rol no
+  superusuario `rls_tester` (se instaló `postgresql` en la imagen para
+  ejecutarlo; no se usó superusuario para las aserciones de aislamiento).
+
+### Control negativo
+
+- El test "sin red no hay pull periódico ni al volver a primer plano" falla si
+  se elimina la comprobación `online` (el temporizador intentaría sincronizar).
+- El test "la última liberación apaga el pull y AppState" falla si `stop()` deja
+  de dar de baja el temporizador o la suscripción de AppState.
+- El test "volver a primer plano sincroniza" falla si `watchAppState` no se
+  cablea o si el callback ignora `active`.
+
+### Límites honestos
+
+- Sigue sin ejecutarse contra un Supabase real (sin credenciales): la evidencia
+  RLS es PostgreSQL local con `auth.uid()` emulado y el rol `rls_tester`.
+- La cadencia de 5 min es una constante; no se midió consumo real de batería en
+  dispositivo (Expo Go no incluye WatermelonDB).
+- El pull en segundo plano real (app cerrada) no está implementado: solo
+  temporizador en primer plano y retorno desde background.
+
+### Pendientes (actualizados)
+
+- Aplicar `0003..0014` a staging Supabase y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch/task real para pull con la app cerrada, si se requiere.

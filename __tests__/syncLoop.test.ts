@@ -14,7 +14,9 @@ function harness(over: Partial<SyncLoopDeps> = {}) {
   const calls: string[] = [];
   const published: SyncLoopState[] = [];
   let network: ((connected: boolean) => void) | null = null;
+  let appState: ((active: boolean) => void) | null = null;
   let unwatched = 0;
+  let unwatchedApp = 0;
 
   const deps: SyncLoopDeps = {
     sync: async () => {
@@ -35,7 +37,16 @@ function harness(over: Partial<SyncLoopDeps> = {}) {
       calls.push('watch');
       network = onChange;
       return () => {
+        network = null;
         unwatched += 1;
+      };
+    },
+    watchAppState: (onChange) => {
+      calls.push('watch-app');
+      appState = onChange;
+      return () => {
+        appState = null;
+        unwatchedApp += 1;
       };
     },
     intervalMs: 5,
@@ -47,7 +58,9 @@ function harness(over: Partial<SyncLoopDeps> = {}) {
     calls,
     published,
     emitNetwork: (connected: boolean) => network?.(connected),
+    emitAppState: (active: boolean) => appState?.(active),
     unwatched: () => unwatched,
+    unwatchedApp: () => unwatchedApp,
   };
 }
 
@@ -261,5 +274,70 @@ describe('bucle de sincronización único (HITO 26)', () => {
 
     expect(drainCalls).toBe(1);
     release();
+  });
+});
+
+// HITO 39: una sesión que sigue online debe recibir cambios de otros
+// dispositivos sin depender de que la red se caiga y vuelva.
+describe('pull periódico y al volver a primer plano (HITO 39)', () => {
+  test('el temporizador de pull completa un ciclo sin reconexión', async () => {
+    const h = harness({ syncIntervalMs: 5, intervalMs: 60_000 });
+    const loop = createSyncLoop(h.deps);
+    const release = loop.acquire();
+    await flush();
+    h.calls.length = 0;
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(h.calls.filter((c) => c === 'sync').length).toBeGreaterThanOrEqual(1);
+    // El ciclo completo drena antes de sincronizar.
+    expect(h.calls.indexOf('drain')).toBeGreaterThanOrEqual(0);
+    expect(h.calls.indexOf('drain')).toBeLessThan(h.calls.indexOf('sync'));
+    release();
+  });
+
+  test('volver a primer plano sincroniza sin esperar al temporizador', async () => {
+    const h = harness({ syncIntervalMs: 60_000, intervalMs: 60_000 });
+    const loop = createSyncLoop(h.deps);
+    const release = loop.acquire();
+    await flush();
+    h.calls.length = 0;
+
+    h.emitAppState(true);
+    await flush();
+
+    expect(h.calls.filter((c) => c === 'sync')).toHaveLength(1);
+    release();
+  });
+
+  test('sin red no hay pull periódico ni al volver a primer plano', async () => {
+    const h = harness({ syncIntervalMs: 5, intervalMs: 60_000 });
+    const loop = createSyncLoop(h.deps);
+    const release = loop.acquire();
+    await flush();
+    h.emitNetwork(false);
+    await flush();
+    h.calls.length = 0;
+
+    h.emitAppState(true);
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(h.calls).not.toContain('sync');
+    release();
+  });
+
+  test('la última liberación apaga el pull y AppState', async () => {
+    const h = harness({ syncIntervalMs: 5, intervalMs: 60_000 });
+    const loop = createSyncLoop(h.deps);
+    const release = loop.acquire();
+    await flush();
+
+    release();
+    expect(h.unwatchedApp()).toBe(1);
+
+    h.calls.length = 0;
+    h.emitAppState(true);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(h.calls).toHaveLength(0);
   });
 });

@@ -39,7 +39,11 @@ export interface SyncLoopDeps {
   publish(next: SyncLoopState): void;
   /** Alta de red; devuelve la baja. */
   watchNetwork(onChange: (connected: boolean) => void): () => void;
+  /** Alta/baja de foco de la app (AppState en React Native). Opcional en tests. */
+  watchAppState?: (onChange: (active: boolean) => void) => () => void;
   intervalMs?: number;
+  /** Cadencia del pull completo en segundo plano. */
+  syncIntervalMs?: number;
 }
 
 export interface SyncLoop {
@@ -57,11 +61,23 @@ export interface SyncLoop {
 
 export const DEFAULT_DRAIN_INTERVAL_MS = 60 * 1000;
 
+/**
+ * HITO 39: sin este temporizador, una sesión que permanece online solo
+ * sincronizaba al montar y al reconectar la red; los cambios de otro
+ * dispositivo no llegaban nunca. Se separa del drenaje (60 s) porque un pull
+ * completo cada minuto es innecesario y gasta batería/datos.
+ */
+export const DEFAULT_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+
 export function createSyncLoop(deps: SyncLoopDeps): SyncLoop {
   const intervalMs = deps.intervalMs ?? DEFAULT_DRAIN_INTERVAL_MS;
+  const syncIntervalMs = deps.syncIntervalMs ?? DEFAULT_SYNC_INTERVAL_MS;
   let subscribers = 0;
+  let online = true;
   let unwatch: (() => void) | null = null;
+  let unwatchAppState: (() => void) | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
+  let syncTimer: ReturnType<typeof setInterval> | null = null;
 
   const refreshCounts = async () => {
     try {
@@ -105,6 +121,7 @@ export function createSyncLoop(deps: SyncLoopDeps): SyncLoop {
 
   const start = () => {
     unwatch = deps.watchNetwork((connected) => {
+      online = connected;
       if (!connected) {
         deps.publish({ state: 'offline', message: null });
         void refreshCounts();
@@ -115,6 +132,16 @@ export function createSyncLoop(deps: SyncLoopDeps): SyncLoop {
     timer = setInterval(() => {
       void drainOnce();
     }, intervalMs);
+    syncTimer = setInterval(() => {
+      if (online) void syncNow();
+    }, syncIntervalMs);
+    if (deps.watchAppState) {
+      unwatchAppState = deps.watchAppState((active) => {
+        // Al volver del segundo plano el pull puede estar desactualizado: se
+        // sincroniza de inmediato (sin esperar al temporizador de 5 min).
+        if (active && online) void syncNow();
+      });
+    }
     // Arranque: drena lo pendiente de sesiones anteriores.
     void drainOnce();
   };
@@ -122,9 +149,15 @@ export function createSyncLoop(deps: SyncLoopDeps): SyncLoop {
   const stop = () => {
     unwatch?.();
     unwatch = null;
+    unwatchAppState?.();
+    unwatchAppState = null;
     if (timer) {
       clearInterval(timer);
       timer = null;
+    }
+    if (syncTimer) {
+      clearInterval(syncTimer);
+      syncTimer = null;
     }
   };
 

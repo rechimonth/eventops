@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { AppState, Pressable, Text, View } from 'react-native';
 import NetInfo from '@react-native-community/netinfo';
 import { useSyncUI, SEMAPHORE } from './useSyncUI';
 import { fullSync } from './syncEngine';
@@ -49,6 +49,10 @@ function getSharedLoop(): SyncLoop {
     publish: (next) => useSyncUI.getState().set(next),
     watchNetwork: (onChange) =>
       NetInfo.addEventListener((net) => onChange(Boolean(net.isConnected))),
+    watchAppState: (onChange) => {
+      const sub = AppState.addEventListener('change', (next) => onChange(next === 'active'));
+      return () => sub.remove();
+    },
   });
   return sharedLoop;
 }
