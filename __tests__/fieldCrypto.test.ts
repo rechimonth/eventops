@@ -34,6 +34,7 @@ import {
   restoreFieldEncryptionRecoveryCode,
   resolveCryptoRandom,
   sealQueuePayloadWithRecoveryCode,
+  validateFieldEnvelopesWithRecoveryCode,
 } from '../src/db/keyStore';
 import { secureKeyFor, type SecureKVStore } from '../src/lib/secureSessionStorage';
 
@@ -367,6 +368,31 @@ describe('llave del cifrado en reposo', () => {
   test('rechaza el código y la entrada si el formato es inválido', () => {
     expect(() => sealQueuePayloadWithRecoveryCode('bad-code', 'guests', { phone: '123' }))
       .toThrow(/Código de recuperación inválido/);
+  });
+
+  test('valida todos los sobres sensibles de filas activas y tombstones antes del restore', () => {
+    const code = FIELD_RECOVERY_PREFIX + '11'.repeat(32);
+    const goodEnvelope = createFieldCipher(KEY, fixedIv).seal('Ana Pérez', 'guests.full_name');
+    const deletedEnvelope = createFieldCipher(KEY, fixedIv).seal('Invitado eliminado', 'guests.full_name');
+    expect(() => validateFieldEnvelopesWithRecoveryCode(code, {
+      tables: { guests: [{ full_name: goodEnvelope }] },
+      deletedRecords: { guests: [{ full_name: deletedEnvelope }] },
+    })).not.toThrow();
+  });
+
+  test('rechaza sobres sensibles con clave o AAD incorrectos antes de mutar el dispositivo', () => {
+    const code = FIELD_RECOVERY_PREFIX + '11'.repeat(32);
+    const foreignEnvelope = createFieldCipher(new Uint8Array(32).fill(0x33), fixedIv)
+      .seal('Ana Pérez', 'guests.full_name');
+    expect(() => validateFieldEnvelopesWithRecoveryCode(code, {
+      tables: { guests: [{ full_name: foreignEnvelope }] },
+      deletedRecords: {},
+    })).toThrow(/no se pudo autenticar el campo sensible/);
+
+    expect(() => validateFieldEnvelopesWithRecoveryCode(code, {
+      tables: { guests: [{ full_name: 'enc1.invalid.invalid' }] },
+      deletedRecords: {},
+    })).toThrow(/no se pudo autenticar el campo sensible/);
   });
 
   test('restaura una clave solo después de autenticar un sobre local', async () => {
