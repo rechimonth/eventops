@@ -49,7 +49,7 @@ La implementación móvil está en `app/` y `src/`. No existe aún un cliente Ta
 
 ## El diferencial: red hostil por diseño
 
-**CI y builds.** GitHub Actions ejecuta instalación, pruebas de lógica, RLS, LWW, sincronización y TypeScript. El job EAS solo se ejecuta en `main` y requiere `EXPO_TOKEN`; si falta, el APK/AAB no se construye. El perfil `preview` tiene mocks activados y sirve para QA, no para validar backend real.
+**CI y builds.** GitHub Actions ejecuta instalación, pruebas de lógica, RLS, LWW, sincronización y TypeScript. El job EAS corre en PRs y en `main` cuando existe `EXPO_TOKEN`. El perfil `preview` tiene mocks activados y sirve para demo; el perfil `staging` genera un APK interno con `EXPO_PUBLIC_USE_MOCKS=false` y necesita un `projectId` EAS real más las variables de Supabase de staging configuradas en EAS.
 
 **Operación sin conexión.** En Android nativo, WatermelonDB/SQLite es la base local; Supabase es la fuente remota al sincronizar. Las bajas se propagan como tombstones `is_deleted`, los conflictos usan `last_write_at` y `updated_at` de servidor, y la cola tiene backoff exponencial de 3 minutos, tope de 30 minutos y 16 intentos antes de cuarentena. La sesión se guarda con SecureStore en builds nativos. Web/Expo Go no se deben usar con datos reales hasta cerrar la estrategia de cifrado de clave local.
 
