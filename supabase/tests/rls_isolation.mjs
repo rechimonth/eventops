@@ -168,6 +168,8 @@ await db.query(
 );
 // HITO 41: la bitácora de auditoría se trae por pull (updated_at).
 await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
+await db.exec(readSql('supabase/migrations/0016_mercadopago_webhook_events.sql'));
+await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
 
 const backfilled = (
   await db.query(
@@ -235,6 +237,16 @@ await db.query(
      ($1, $2, 'Timeline A', now(), now() + interval '1 hour'),
      ($3, $4, 'Timeline B', now(), now() + interval '1 hour')`,
   [tA1, evA1, tB1, evB1],
+);
+
+// Los clientes no pueden ejecutar DELETE físico: deben crear tombstones.
+await denied(
+  () => as('authenticated', A, () => db.query('delete from public.guests where id = $1', [gA1])),
+  'HITO 62: owner cannot hard-delete guest rows',
+);
+await denied(
+  () => as('authenticated', A, () => db.query('delete from public.events where id = $1', [evA1])),
+  'HITO 62: owner cannot hard-delete events',
 );
 
 // ---- Owner A: reads only its own rows -------------------------------------
