@@ -1,7 +1,6 @@
 import type { Database } from '@nozbe/watermelondb';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { TENANT_STORAGE_KEYS, TENANT_STORAGE_PREFIXES } from './localTenant';
-import { database } from './database';
 import { fieldEncryptionEnabled, restoreFieldEncryptionRecoveryCode, sealPortableBackupPayload, openPortableBackupWithRecoveryCode } from './keyStore';
 import { sealExistingRows } from './sealExisting';
 import {
@@ -160,9 +159,9 @@ function makePayload(snapshot: RawLocalSnapshot, userId: string, createdAt: stri
   };
 }
 
-function validationOptions(userId: string) {
+function validationOptions(userId: string, schemaVersion: number) {
   return {
-    schemaVersion: database.schema.version,
+    schemaVersion,
     ownerUserId: userId,
     allowedAsyncStorageKeys: TENANT_STORAGE_KEYS,
     allowedAsyncStoragePrefixes: TENANT_STORAGE_PREFIXES,
@@ -206,6 +205,7 @@ async function withExclusiveLocalMaintenance<T>(work: () => Promise<T>): Promise
 
 export async function createLocalBackup(): Promise<LocalBackupResult> {
   const userId = await currentAuthenticatedUserId();
+  const { database } = await import('./database');
   if (!fieldEncryptionEnabled()) {
     throw new Error('El cifrado local no está habilitado. No se puede crear un backup seguro.');
   }
@@ -219,7 +219,7 @@ export async function createLocalBackup(): Promise<LocalBackupResult> {
     const snapshot = await captureRawSnapshot(database as unknown as LocalDatabase, AsyncStorage);
     const createdAt = new Date().toISOString();
     const payload = makePayload(snapshot, userId, createdAt);
-    validateLocalBackupPayload(payload, validationOptions(userId));
+    validateLocalBackupPayload(payload, validationOptions(userId, database.schema.version));
 
     const fileContents = createLocalBackupFile(payload, {
       seal: sealPortableBackupPayload,
@@ -301,11 +301,12 @@ export async function restoreLocalBackup(
   recoveryCode: string,
 ): Promise<LocalRestoreResult> {
   const userId = await currentAuthenticatedUserId();
+  const { database } = await import('./database');
   const file = inspectLocalBackupFile(fileContents);
   const payload = openLocalBackupFile(fileContents, {
     open: (envelope) => openPortableBackupWithRecoveryCode(recoveryCode, envelope),
   });
-  validateLocalBackupPayload(payload, validationOptions(userId));
+  validateLocalBackupPayload(payload, validationOptions(userId, database.schema.version));
 
   return withExclusiveLocalMaintenance(async () => {
     const db = database as unknown as LocalDatabase;
