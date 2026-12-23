@@ -13,6 +13,12 @@ begin
   end if;
 end $$;
 
+-- Widen precision BEFORE updating: assigning 10.5/100 into the historical
+-- numeric(5,2) column would round 0.105 to 0.11 and silently charge 11%.
+alter table public.budget_items
+  alter column tax_rate type numeric(7,4)
+  using tax_rate::numeric(7,4);
+
 update public.budget_items
    set tax_rate = case
      when tax_rate is null then 0.2100
