@@ -27,7 +27,7 @@ test('canonicaliza URL de RSVP antes de insertarla como literal JavaScript', () 
     rsvpEndpoint: 'https://api.eventops.app/rsvp");alert(1);//',
   });
   expect(html).not.toContain('fetch("https://api.eventops.app/rsvp");alert(1)');
-  expect(html).toContain('fetch("https://api.eventops.app/rsvp%22);alert(1);//")');
+  expect(html).toContain('fetch("https://api.eventops.app/rsvp%22);alert(1);//",');
 });
 
 test('rechaza slugs que no sean capabilities URL-safe', () => {
