@@ -63,7 +63,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npx --yes eas-cli@28.5.0 env:exec preview "EAS_PROJECT_ID=$EAS_PROJECT_ID node scripts/staging-preflight.mjs --require-live" --non-interactive
+          npx --yes eas-cli@28.5.0 env:exec preview "EAS_PROJECT_ID=$EAS_PROJECT_ID EXPECTED_SUPABASE_STAGING_PROJECT_REF=$SUPABASE_STAGING_PROJECT_REF node scripts/staging-preflight.mjs --require-live" --non-interactive
 
       - name: Verify the target is staging and preview pending migrations
         shell: bash
