@@ -49,7 +49,7 @@ La implementación móvil está en `app/` y `src/`. No existe aún un cliente Ta
 
 ## El diferencial: red hostil por diseño
 
-**CI y builds.** GitHub Actions ejecuta instalación, pruebas de lógica, RLS, LWW, sincronización y TypeScript. El job EAS corre en PRs y en `main` cuando existe `EXPO_TOKEN`. El perfil `preview` tiene mocks activados y sirve para demo; el perfil `staging` genera un APK interno con `EXPO_PUBLIC_USE_MOCKS=false` y necesita un `projectId` EAS real más las variables de Supabase de staging configuradas en EAS.
+**CI y builds.** GitHub Actions ejecuta instalación, pruebas de lógica, RLS, LWW, sincronización y TypeScript. En PRs valida además el perfil de staging y prueba los guards fail-closed. El APK real no se presenta como un check verde cuando no se ejecutó: se genera desde el workflow manual `EventOps staging`, que exige credenciales y un proyecto EAS real. El perfil `preview` se reserva para demo; `staging` genera un APK interno con `EXPO_PUBLIC_USE_MOCKS=false` y variables del entorno EAS `preview`.
 
 **Operación sin conexión.** En Android nativo, WatermelonDB/SQLite es la base local; Supabase es la fuente remota al sincronizar. Las bajas se propagan como tombstones `is_deleted`, los conflictos usan `last_write_at` y `updated_at` de servidor, y la cola tiene backoff exponencial de 3 minutos, tope de 30 minutos y 16 intentos antes de cuarentena. La sesión se guarda con SecureStore en builds nativos. Web/Expo Go no se deben usar con datos reales hasta cerrar la estrategia de cifrado de clave local.
 
@@ -72,6 +72,43 @@ La implementación móvil está en `app/` y `src/`. No existe aún un cliente Ta
 - Extraer lógica de dominio probada a `packages/core-logic` y completar adaptadores reales de almacenamiento.
 - Crear un cliente web/desktop solo después de definir cifrado local, autenticación y sincronización multi-dispositivo.
 - Completar el Kiosk público, álbum de fotos y automatizaciones de mensajería; hoy son parciales o placeholders.
+
+## Staging operativo (etapa 1)
+
+La rama incorpora un flujo manual y fail-closed para validar el backend de staging y generar un APK instalable. No usa credenciales ni proyectos de producción.
+
+### Configuración única
+
+**Expo / EAS**
+1. Crear o vincular el proyecto EventOps en Expo con `npx eas-cli@28.5.0 project:init` (o desde el dashboard). No inventar un UUID.
+2. Crear la variable de repositorio GitHub Actions `EAS_PROJECT_ID` con el UUID real del proyecto EAS.
+3. En Expo → Project → Environment variables → `preview`, configurar:
+   - `EXPO_PUBLIC_SUPABASE_URL`: URL HTTPS del proyecto Supabase de staging.
+   - `EXPO_PUBLIC_SUPABASE_ANON_KEY`: clave pública/anon de ese mismo proyecto.
+   - `EXPO_PUBLIC_USE_MOCKS=false`.
+4. Crear el secret GitHub Actions `EXPO_TOKEN` con un token Expo que tenga acceso al proyecto.
+
+**Supabase**
+1. Crear un proyecto Supabase separado para staging. No reutilizar la base de producción.
+2. Definir variables GitHub Actions:
+   - `SUPABASE_STAGING_PROJECT_REF`: ref del proyecto de staging.
+   - `SUPABASE_PRODUCTION_PROJECT_REF`: ref del proyecto productivo; se usa únicamente como guard de seguridad.
+3. Crear secrets GitHub Actions:
+   - `SUPABASE_ACCESS_TOKEN`: token de acceso personal de Supabase.
+   - `SUPABASE_DB_PASSWORD_STAGING`: contraseña de la base de staging.
+
+No se deben guardar tokens, contraseñas, service-role keys ni archivos `.env` en Git.
+
+### Ejecución
+
+En GitHub → Actions → **EventOps staging** → Run workflow:
+
+- `apply_supabase_migrations=false` (por defecto): ejecuta pruebas, preflight, revisa las migraciones pendientes con `supabase db push --dry-run` y genera el APK Android de staging.
+- `apply_supabase_migrations=true`: además aplica las migraciones pendientes al proyecto cuyo ref está configurado como staging. El workflow rechaza la ejecución si ese ref coincide con el ref de producción.
+
+El APK queda publicado como artefacto de build en Expo EAS. Esta automatización no instala ni prueba el APK en un teléfono: después de descargarlo hay que instalarlo en un Android real y probar arranque, login, modo avión, reconexión, cambio de usuario, QR y sincronización. Tampoco aplica migraciones automáticamente en cada push.
+
+El preflight local se ejecuta con `npm run preflight:staging`; sus casos de seguridad se prueban con `npm run test:staging-preflight`. El modo `--require-live` se ejecuta dentro de `eas env:exec preview`, de modo que valida los valores realmente configurados en EAS sin imprimirlos.
 
 ## Estado de lanzamiento
 
