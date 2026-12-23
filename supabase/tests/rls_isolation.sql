@@ -15,12 +15,32 @@ begin;
 set local role authenticated;
 set local request.jwt.claims = '{"sub":"11111111-1111-1111-1111-111111111111","role":"authenticated"}';
 
-do $$
+do $
 begin
   if (select rolsuper from pg_roles where rolname = current_user) then
     raise exception 'las pruebas no deben correr como superusuario (current_user=%)', current_user;
   end if;
-end $$;
+end $;
+
+do $public_invitation_acl$
+declare
+  n integer;
+begin
+  if has_function_privilege('anon', 'public.guest_invitation_by_slug(text)', 'EXECUTE')
+     or has_function_privilege('authenticated', 'public.guest_invitation_by_slug(text)', 'EXECUTE')
+     or not has_function_privilege('service_role', 'public.guest_invitation_by_slug(text)', 'EXECUTE') then
+    raise exception 'guest_invitation_by_slug debe ser ejecutable solo por service_role';
+  end if;
+
+  begin
+    select count(*) into n
+      from public.guest_invitation_by_slug('public-read-smoke-0001');
+    raise exception 'authenticated ejecutó directamente guest_invitation_by_slug';
+  exception when insufficient_privilege then
+    raise notice 'authenticated: lectura pública directa denegada OK';
+  end;
+end $public_invitation_acl$;
+
 
 -- Lectura: A solo ve sus 2 eventos y sus filas hijas.
 do $audit$
