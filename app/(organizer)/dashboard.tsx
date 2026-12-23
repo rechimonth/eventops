@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, ScrollView, Button, TextInput } from 'react-native';
+import { View, Text, ScrollView, Button, TextInput, Share } from 'react-native';
 import { useEventStore } from '../../src/store/useEventStore';
 import { isMockMode } from '../../src/lib/env';
 import { MockProvider, useMockDB } from '../../src/mocks/MockProvider';
@@ -12,6 +12,8 @@ import { GanttChart } from '../../src/components/GanttChart';
 import { BudgetBoard } from '../../src/components/BudgetBoard';
 import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
 import { LogoutButton } from '../../src/auth/LogoutButton';
+import { SeatingPlanV2 } from '../../src/seating/SeatingPlanV2';
+import { buildPublicRsvpUrl } from '../../src/lib/publicRsvp';
 import type { TNode } from '../../src/logistics/gantt';
 
 // Mission Control: Gantt + QR/despacho + Shadow Budget + semáforo.
@@ -505,6 +507,7 @@ function LiveGuestRow({
   onAssign,
   onConfirm,
   onDelete,
+  onShare,
   busy,
 }: {
   guest: LiveGuest;
@@ -514,6 +517,7 @@ function LiveGuestRow({
   onAssign: () => Promise<void>;
   onConfirm: () => Promise<void>;
   onDelete: () => Promise<void>;
+  onShare: () => Promise<void>;
   busy: boolean;
 }) {
   const [fullName, setFullName] = useState(guest.full_name);
@@ -527,7 +531,7 @@ function LiveGuestRow({
       </Text>
       {guest.inviteSlug ? (
         <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#555' }}>
-          RSVP público: /{guest.inviteSlug}
+          Enlace RSVP individual disponible
         </Text>
       ) : null}
       <View style={{ flexDirection: 'row', alignItems: 'center' }}>
@@ -558,6 +562,9 @@ function LiveGuestRow({
         />
         <Button title="Asignar" disabled={busy || tableValue.trim() === ''} onPress={onAssign} />
         <Button title={confirmed ? 'Confirmado' : 'Confirmar'} disabled={busy || confirmed} onPress={onConfirm} />
+        {guest.inviteSlug ? (
+          <Button title="Compartir RSVP" disabled={busy} onPress={() => void onShare()} />
+        ) : null}
         <Button title="Borrar" disabled={busy} onPress={onDelete} />
       </View>
     </View>
@@ -714,11 +721,31 @@ function LiveManagePanel() {
               onAssign={() => run(`table:${g.id}`, () => assignTable(g.id, tableValue.trim()))}
               onConfirm={() => run(`rsvp:${g.id}`, () => confirmRsvp(g.id))}
               onDelete={() => run(`del:${g.id}`, () => deleteRecord('guests', g.id))}
+              onShare={() => run(`share-rsvp:${g.id}`, async () => {
+                if (!g.inviteSlug) throw new Error('Este invitado no tiene un enlace RSVP');
+                const url = buildPublicRsvpUrl(g.inviteSlug);
+                await Share.share({
+                  title: 'Invitación a un evento',
+                  message: `Hola ${g.full_name}, respondé si vas a asistir: ${url}`,
+                  url,
+                });
+              })}
               busy={busy !== null}
             />
           );
         })
       )}
+
+      <SeatingPlanV2
+        guests={guests.map((guest) => ({
+          id: guest.id,
+          name: guest.full_name,
+          tableId: guest.tableId,
+        }))}
+        onAssign={(guestId, tableId) =>
+          run(`seat:${guestId}`, () => assignTable(guestId, tableId))
+        }
+      />
 
       <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>
         EDICIÓN DE PROVEEDORES
