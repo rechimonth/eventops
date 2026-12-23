@@ -249,7 +249,10 @@ export async function exportFieldEncryptionRecoveryCode(
   const secure = deps.secure === undefined ? resolveSecureStore() : deps.secure;
   if (!secure) throw new Error('SecureStore no está disponible en este dispositivo');
   const stored = await secure.getItemAsync(secureKeyFor(FIELD_KEY_ID));
-  if (!keyFromHex(stored)) throw new Error('No hay una clave local válida para exportar');
+  const storedKey = keyFromHex(stored);
+  if (stored === null || storedKey === null) {
+    throw new Error('No hay una clave local válida para exportar');
+  }
   if (state.status !== 'enabled' || !fieldEncryptionEnabled()) {
     throw new Error('El cifrado local no está inicializado; no se puede exportar la clave');
   }
