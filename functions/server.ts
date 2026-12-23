@@ -45,6 +45,10 @@ if (SUPABASE_SERVICE_ROLE_KEY === SUPABASE_ANON_KEY) {
   bootError('supabase_service_and_anon_keys_must_differ');
 }
 
+if (RATE_LIMIT_HASH_SECRET && Buffer.byteLength(RATE_LIMIT_HASH_SECRET, 'utf8') < 32) {
+  bootError('rate_limit_hash_secret_too_short');
+}
+
 const port = PORT === undefined || PORT === '' ? 8787 : Number(PORT);
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   bootError('invalid_port');
