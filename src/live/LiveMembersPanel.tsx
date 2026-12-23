@@ -51,7 +51,7 @@ const inputStyle = {
 } as const;
 
 export function LiveMembersPanel() {
-  const { eventId, events } = useLiveDB();
+  const { eventId, events, storageReady, storageError } = useLiveDB();
   const { session } = useAuth();
   const currentUserId: string | null = session?.user?.id ?? null;
 
@@ -83,6 +83,13 @@ export function LiveMembersPanel() {
   const [createdLink, setCreatedLink] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
+    // Wait until LiveProvider has resolved SecureStore before reading encrypted queues.
+    if (!storageReady) return;
+    if (storageError) {
+      setLoading(false);
+      setError(storageError);
+      return;
+    }
     if (!eventId) {
       setMembers([]);
       setFromCache(false);
@@ -129,11 +136,11 @@ export function LiveMembersPanel() {
       }
       setLoading(false);
     }
-  }, [eventId]);
+  }, [eventId, storageReady, storageError]);
 
   useEffect(() => {
-    void reload();
-  }, [reload]);
+    if (storageReady) void reload();
+  }, [reload, storageReady]);
 
   const reloadPending = useCallback(async () => {
     if (!eventId || !isOwner) {

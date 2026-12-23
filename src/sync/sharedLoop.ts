@@ -20,6 +20,8 @@ import { drainRetryQueue } from './retryDrain';
 import { createSupabaseRetryClient } from './retryClient';
 import { createSyncLoop, type SyncLoop } from './syncLoop';
 import { fieldEncryptionReady } from '../db/keyStore';
+import { flushMembersOutbox } from '../lib/membersClient';
+import { supabase } from '../lib/supabase';
 import { FieldCryptoError } from '../db/fieldCrypto';
 
 let sharedLoop: SyncLoop | null = null;
@@ -59,6 +61,11 @@ export function getSharedLoop(): SyncLoop {
           `[sync] ${result.deadLettered} cambio(s) agotaron los reintentos (dead-letter).`,
         );
       }
+      // The event_members outbox is separate from WatermelonDB. Drain it
+      // on startup, reconnection and periodic cycles, but never without a
+      // persisted authenticated session (avoid turning logout into an RLS dead letter).
+      const { data: auth } = await supabase.auth.getSession();
+      if (auth.session?.user?.id) await flushMembersOutbox();
     },
     counts: async () => {
       const [pending, dead] = await Promise.all([pendingCount(), deadLetterCount()]);
