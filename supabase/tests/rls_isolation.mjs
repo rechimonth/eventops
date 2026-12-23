@@ -171,6 +171,37 @@ await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
 await db.exec(readSql('supabase/migrations/0016_mercadopago_webhook_events.sql'));
 await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
 
+// HITO 63: simulate the legacy percentage-based database and verify 0018
+// converts 21 -> 0.21 and 10.5 -> 0.105 before enforcing fractional rates.
+await db.exec(
+  "alter table public.budget_items alter column tax_rate type numeric(7,2) using round(tax_rate * 100, 2)",
+);
+await db.exec("alter table public.budget_items alter column tax_rate set default 21.00");
+const taxEventId = randomUUID();
+const taxOwnerId = randomUUID();
+const tax21Id = randomUUID();
+const tax105Id = randomUUID();
+await db.query(
+  "insert into public.events(id, owner_id, name, event_date) values ($1, $2, 'VAT legacy test', now())",
+  [taxEventId, taxOwnerId],
+);
+await db.query(
+  `insert into public.budget_items(id, event_id, concept, amount, tax_rate)
+   values ($1, $3, 'VAT 21', 1000, 21), ($2, $3, 'VAT 10.5', 1000, 10.5)`,
+  [tax21Id, tax105Id, taxEventId],
+);
+await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
+const migratedTax21 = (await db.query(
+  'select tax_rate::text as value from public.budget_items where id = $1',
+  [tax21Id],
+)).rows[0].value;
+const migratedTax105 = (await db.query(
+  'select tax_rate::text as value from public.budget_items where id = $1',
+  [tax105Id],
+)).rows[0].value;
+ok(Number(migratedTax21) === 0.21, 'HITO 63: 0018 converts 21% to 0.21');
+ok(Number(migratedTax105) === 0.105, 'HITO 63: 0018 converts 10.5% to 0.105');
+
 const backfilled = (
   await db.query(
     `select extract(epoch from updated_at)::bigint as u, extract(epoch from created_at)::bigint as c
