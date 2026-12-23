@@ -106,6 +106,20 @@ export function msToIso(value: unknown): string | null {
   return new Date(ms).toISOString();
 }
 
+/**
+ * Canonical tax_rate is a fraction (0.21 = 21%). Historical Postgres rows and
+ * older clients may still send percentages (21 or 10.5); normalize those at
+ * both sync boundaries so they cannot silently under/overstate VAT.
+ */
+export function normalizeTaxRate(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const rate = Number(value);
+  if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
+    throw new RangeError('tax_rate fuera de rango');
+  }
+  return rate > 1 ? Math.round((rate / 100) * 10000) / 10000 : rate;
+}
+
 function coerce(column: string, value: unknown): unknown {
   if (JSON_COLUMNS.has(column)) {
     if (value === null || value === undefined) return null;
@@ -122,7 +136,9 @@ export function remoteToLocal(table: SyncTable, row: RawRow): RawRow {
   const out: RawRow = {};
   for (const column of TABLE_COLUMNS[table]) {
     if (!(column in row)) continue;
-    out[column] = column === 'id' ? row[column] : coerce(column, row[column]);
+    if (column === 'id') out[column] = row[column];
+    else if (table === 'budget_items' && column === 'tax_rate') out[column] = normalizeTaxRate(row[column]);
+    else out[column] = coerce(column, row[column]);
   }
   // `audit_logs.created_at` es nullable en Postgres y WatermelonDB exige number
   // en sus columnas de fecha: una fila sin created_at usaría el reloj de pull.
@@ -158,6 +174,8 @@ export function localToRemote(table: SyncTable, row: RawRow, clock: PushClock = 
         typeof plain[column] === 'string' ? JSON.parse(plain[column] as string) : plain[column];
     } else if (DATE_COLUMNS.has(column)) {
       out[column] = msToIso(plain[column]);
+    } else if (table === 'budget_items' && column === 'tax_rate') {
+      out[column] = normalizeTaxRate(plain[column]);
     } else {
       out[column] = coerce(column, plain[column]);
     }
