@@ -126,6 +126,16 @@ export function fieldEncryptionEnabled(): boolean {
   return getFieldCipher() !== null;
 }
 
+function authenticatesProbe(key: Uint8Array, random: RandomBytes, probe: EncryptedDataProbe): boolean {
+  if (!probe.table || !probe.column || !probe.envelope) return false;
+  try {
+    createFieldCipher(key, random).open(probe.envelope, aadFor(probe.table, probe.column));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function load(deps: InitFieldEncryptionDeps): Promise<FieldEncryptionState> {
   const secure = deps.secure === undefined ? resolveSecureStore() : deps.secure;
   if (!secure) {
@@ -163,28 +173,37 @@ async function load(deps: InitFieldEncryptionDeps): Promise<FieldEncryptionState
     return state;
   }
 
+  if (!deps.probeExistingEncryptedData) {
+    state = {
+      status: 'error',
+      message: 'no se verificó el almacenamiento local; no se habilitó ni creó una clave',
+    };
+    console.warn(`[db] ${state.message}`);
+    return state;
+  }
+
+  let encryptedProbe: EncryptedDataProbe | null;
+  try {
+    encryptedProbe = await deps.probeExistingEncryptedData();
+  } catch (error) {
+    state = {
+      status: 'error',
+      message: `no se pudo inspeccionar el almacenamiento local; no se habilitó ni creó una clave: ${messageOf(error)}`,
+    };
+    console.warn(`[db] ${state.message}`);
+    return state;
+  }
+
+  if (key !== null && encryptedProbe && !authenticatesProbe(key, random, encryptedProbe)) {
+    state = {
+      status: 'recovery_required',
+      message: 'la clave de SecureStore no autentica los datos cifrados locales; se requiere el código de recuperación',
+    };
+    console.warn(`[db] ${state.message}`);
+    return state;
+  }
+
   if (key === null) {
-    if (!deps.probeExistingEncryptedData) {
-      state = {
-        status: 'error',
-        message: 'no se verificó el almacenamiento local antes de crear una clave nueva',
-      };
-      console.warn(`[db] ${state.message}`);
-      return state;
-    }
-
-    let encryptedProbe: EncryptedDataProbe | null;
-    try {
-      encryptedProbe = await deps.probeExistingEncryptedData();
-    } catch (error) {
-      state = {
-        status: 'error',
-        message: `no se pudo inspeccionar el almacenamiento local; no se generó otra clave: ${messageOf(error)}`,
-      };
-      console.warn(`[db] ${state.message}`);
-      return state;
-    }
-
     if (encryptedProbe) {
       state = {
         status: 'recovery_required',
@@ -280,16 +299,6 @@ export async function restoreFieldEncryptionRecoveryCode(
 
   const storageKey = secureKeyFor(FIELD_KEY_ID);
   const stored = await secure.getItemAsync(storageKey);
-  let replaceCorruptStoredKey = false;
-  if (stored !== null) {
-    const existing = keyFromHex(stored);
-    if (existing && toHex(existing) !== toHex(key)) {
-      throw new Error('Ya existe una clave local válida diferente; no se reemplazó');
-    }
-    // Una entrada inválida solo puede reemplazarse después de que el código
-    // autentique un sobre real perteneciente a la base/outbox local.
-    replaceCorruptStoredKey = existing === null;
-  }
 
   if (!deps.probeExistingEncryptedData) {
     throw new Error('No se configuró la inspección del almacenamiento cifrado');
@@ -299,11 +308,28 @@ export async function restoreFieldEncryptionRecoveryCode(
     throw new Error('No se encontró un dato cifrado válido para verificar el código');
   }
 
-  // La autenticación GCM valida la clave sin revelar ni modificar el payload.
+  // Primero se autentica el código importado contra el ciphertext existente.
+  // Nunca se modifica SecureStore si este paso falla.
   const cipher = createFieldCipher(key, random);
   cipher.open(probe.envelope, aadFor(probe.table, probe.column));
 
-  if (stored === null || replaceCorruptStoredKey) {
+  let replaceStoredKey = stored === null;
+  if (stored !== null) {
+    const existing = keyFromHex(stored);
+    if (!existing) {
+      // Una entrada inválida solo se repara después de autenticar GCM.
+      replaceStoredKey = true;
+    } else if (toHex(existing) !== toHex(key)) {
+      // Aceptamos una clave válida de otro dispositivo solo cuando NO abre los
+      // datos locales actuales y el código importado SÍ los autenticó arriba.
+      if (authenticatesProbe(existing, random, probe)) {
+        throw new Error('La clave local actual ya autentica los datos; se rechazó reemplazarla');
+      }
+      replaceStoredKey = true;
+    }
+  }
+
+  if (replaceStoredKey) {
     await secure.setItemAsync(storageKey, toHex(key));
   }
 
