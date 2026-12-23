@@ -57,6 +57,10 @@ export interface SyncLoop {
    * Lo usa la recuperación de cuarentena para reintentar de inmediato.
    */
   drainNow(): Promise<void>;
+  /** Detiene watchers/timers y espera cualquier ciclo ya iniciado. */
+  pause(): Promise<void>;
+  /** Reanuda watchers/timers si sigue habiendo consumidores. */
+  resume(): void;
 }
 
 export const DEFAULT_DRAIN_INTERVAL_MS = 60 * 1000;
@@ -74,6 +78,7 @@ export function createSyncLoop(deps: SyncLoopDeps): SyncLoop {
   const syncIntervalMs = deps.syncIntervalMs ?? DEFAULT_SYNC_INTERVAL_MS;
   let subscribers = 0;
   let online = true;
+  let paused = false;
   let unwatch: (() => void) | null = null;
   let unwatchAppState: (() => void) | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -100,8 +105,9 @@ export function createSyncLoop(deps: SyncLoopDeps): SyncLoop {
     });
 
   const cycleFlight = createSingleFlight<void>();
-  const syncNow = () =>
-    cycleFlight.run(async () => {
+  const syncNow = () => {
+    if (paused) return Promise.resolve();
+    return cycleFlight.run(async () => {
       deps.publish({ state: 'syncing', message: null });
       await drainOnce();
       try {
@@ -118,8 +124,10 @@ export function createSyncLoop(deps: SyncLoopDeps): SyncLoop {
       }
       await refreshCounts();
     });
+  };
 
   const start = () => {
+    if (paused || subscribers === 0) return;
     unwatch = deps.watchNetwork((connected) => {
       online = connected;
       if (!connected) {
@@ -164,10 +172,25 @@ export function createSyncLoop(deps: SyncLoopDeps): SyncLoop {
   return {
     subscriberCount: () => subscribers,
     syncNow,
-    drainNow: () => drainOnce(),
+    drainNow: () => (paused ? Promise.resolve() : drainOnce()),
+    async pause() {
+      if (paused) return;
+      paused = true;
+      stop();
+      // run() returns the current promise when one exists, or a resolved
+      // no-op when idle. Await both flights because drain timers and full
+      // cycles are independent single-flight operations.
+      await cycleFlight.run(async () => undefined);
+      await drainFlight.run(async () => undefined);
+    },
+    resume() {
+      if (!paused) return;
+      paused = false;
+      if (subscribers > 0) start();
+    },
     acquire() {
       subscribers += 1;
-      if (subscribers === 1) start();
+      if (subscribers === 1 && !paused) start();
       let released = false;
       return () => {
         if (released) return;
