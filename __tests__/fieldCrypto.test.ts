@@ -25,10 +25,13 @@ import {
 } from '../src/db/fieldCrypto';
 import {
   FIELD_KEY_ID,
+  FIELD_RECOVERY_PREFIX,
+  exportFieldEncryptionRecoveryCode,
   fieldEncryptionState,
   initFieldEncryption,
   keyFromHex,
   resetFieldEncryptionForTests,
+  restoreFieldEncryptionRecoveryCode,
   resolveCryptoRandom,
 } from '../src/db/keyStore';
 import { secureKeyFor, type SecureKVStore } from '../src/lib/secureSessionStorage';
@@ -252,7 +255,7 @@ describe('llave del cifrado en reposo', () => {
   test('primer arranque: genera 32 bytes, los guarda en hex y habilita el cifrado', async () => {
     const secure = fakeSecure();
     const random = (n: number) => new Uint8Array(n).fill(0xab);
-    const state = await initFieldEncryption({ secure, random, hasExistingEncryptedData: async () => false });
+    const state = await initFieldEncryption({ secure, random, probeExistingEncryptedData: async () => null });
     expect(state.status).toBe('enabled');
     expect(fieldEncryptionEnabled()).toBe(true);
     const stored = secure.data.get(secureKeyFor(FIELD_KEY_ID));
@@ -271,7 +274,7 @@ describe('llave del cifrado en reposo', () => {
     const state = await initFieldEncryption({
       secure,
       random: (n) => new Uint8Array(n).fill(0x44),
-      hasExistingEncryptedData: async () => true,
+      probeExistingEncryptedData: async () => ({ table: 'guests', column: 'phone', envelope: createFieldCipher(KEY, fixedIv).seal('test', 'guests.phone') }),
     });
     expect(state.status).toBe('recovery_required');
     expect(state.message).toMatch(/no se generó ni guardó una clave nueva/);
@@ -300,7 +303,7 @@ describe('llave del cifrado en reposo', () => {
     const state = await initFieldEncryption({
       secure,
       random: (n) => new Uint8Array(n).fill(0x46),
-      hasExistingEncryptedData: async () => {
+      probeExistingEncryptedData: async () => {
         throw new Error('SQLite temporalmente inaccesible');
       },
     });
@@ -310,12 +313,97 @@ describe('llave del cifrado en reposo', () => {
     warn.mockRestore();
   });
 
+
+  test('exporta un código de recuperación solo cuando el cifrado está activo', async () => {
+    const secure = fakeSecure();
+    await initFieldEncryption({
+      secure,
+      random: (n) => new Uint8Array(n).fill(0x11),
+      probeExistingEncryptedData: async () => null,
+    });
+    await expect(exportFieldEncryptionRecoveryCode({ secure })).resolves.toBe(
+      FIELD_RECOVERY_PREFIX + '11'.repeat(32),
+    );
+  });
+
+  test('restaura una clave solo después de autenticar un sobre local', async () => {
+    const secure = fakeSecure();
+    const envelope = createFieldCipher(KEY, fixedIv).seal('dato local', 'guests.phone');
+    const state = await restoreFieldEncryptionRecoveryCode(
+      FIELD_RECOVERY_PREFIX + '11'.repeat(32),
+      {
+        secure,
+        random: fixedIv,
+        probeExistingEncryptedData: async () => ({
+          table: 'guests',
+          column: 'phone',
+          envelope,
+        }),
+      },
+    );
+    expect(state.status).toBe('enabled');
+    expect(secure.data.get(secureKeyFor(FIELD_KEY_ID))).toBe('11'.repeat(32));
+    expect(openColumnValue('guests', 'phone', envelope)).toBe('dato local');
+    expect(secure.writes).toBe(1);
+  });
+
+  test('un código incorrecto no se guarda ni reemplaza la clave', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const secure = fakeSecure();
+    const envelope = createFieldCipher(KEY, fixedIv).seal('dato local', 'guests.phone');
+    await expect(
+      restoreFieldEncryptionRecoveryCode(FIELD_RECOVERY_PREFIX + '22'.repeat(32), {
+        secure,
+        random: fixedIv,
+        probeExistingEncryptedData: async () => ({
+          table: 'guests',
+          column: 'phone',
+          envelope,
+        }),
+      }),
+    ).rejects.toThrow(/autenticar/);
+    expect(secure.writes).toBe(0);
+    expect(secure.data.has(secureKeyFor(FIELD_KEY_ID))).toBe(false);
+    expect(fieldEncryptionEnabled()).toBe(false);
+    warn.mockRestore();
+  });
+
+  test('restauración rechaza una clave ya existente diferente', async () => {
+    const secure = fakeSecure('33'.repeat(32));
+    const envelope = createFieldCipher(KEY, fixedIv).seal('dato local', 'guests.phone');
+    await expect(
+      restoreFieldEncryptionRecoveryCode(FIELD_RECOVERY_PREFIX + '11'.repeat(32), {
+        secure,
+        random: fixedIv,
+        probeExistingEncryptedData: async () => ({
+          table: 'guests',
+          column: 'phone',
+          envelope,
+        }),
+      }),
+    ).rejects.toThrow(/clave local diferente/);
+    expect(secure.data.get(secureKeyFor(FIELD_KEY_ID))).toBe('33'.repeat(32));
+    expect(secure.writes).toBe(0);
+  });
+
+  test('restauración exige encontrar un sobre cifrado verificable', async () => {
+    const secure = fakeSecure();
+    await expect(
+      restoreFieldEncryptionRecoveryCode(FIELD_RECOVERY_PREFIX + '11'.repeat(32), {
+        secure,
+        random: fixedIv,
+        probeExistingEncryptedData: async () => null,
+      }),
+    ).rejects.toThrow(/No se encontró un dato cifrado/);
+    expect(secure.writes).toBe(0);
+  });
+
   test('segundo arranque: reusa la llave guardada y abre lo cifrado antes', async () => {
     const secure = fakeSecure();
     await initFieldEncryption({
       secure,
       random: (n) => new Uint8Array(n).fill(0x01),
-      hasExistingEncryptedData: async () => false,
+      probeExistingEncryptedData: async () => null,
     });
     const sealed = sealColumnValue('guests', 'phone', '+34 600') as string;
 
@@ -381,8 +469,8 @@ describe('llave del cifrado en reposo', () => {
     const secure = fakeSecure();
     const random = (n: number) => new Uint8Array(n).fill(0x05);
     const [a, b] = await Promise.all([
-      initFieldEncryption({ secure, random, hasExistingEncryptedData: async () => false }),
-      initFieldEncryption({ secure, random, hasExistingEncryptedData: async () => false }),
+      initFieldEncryption({ secure, random, probeExistingEncryptedData: async () => null }),
+      initFieldEncryption({ secure, random, probeExistingEncryptedData: async () => null }),
     ]);
     expect(a).toEqual(b);
     expect(secure.writes).toBe(1);
@@ -416,7 +504,7 @@ describe('llave del cifrado en reposo', () => {
     await initFieldEncryption({
       secure,
       random: (n) => new Uint8Array(n).fill(0x07),
-      hasExistingEncryptedData: async () => false,
+      probeExistingEncryptedData: async () => null,
     });
     const keys: string[] = await AsyncStorage.getAllKeys();
     expect(keys.filter((k) => /field.?key/i.test(k))).toEqual([]);
