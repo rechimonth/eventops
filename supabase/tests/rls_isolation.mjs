@@ -232,10 +232,7 @@ async function as(role, userId, fn, email) {
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 const rateLimitPrivileges = (await db.query(
-  "select
-    has_function_privilege('anon', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as anon_exec,
-    has_function_privilege('authenticated', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as authenticated_exec,
-    has_function_privilege('service_role', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as service_exec"
+  "select has_function_privilege('anon', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as anon_exec, has_function_privilege('authenticated', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as authenticated_exec, has_function_privilege('service_role', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as service_exec"
 )).rows[0];
 ok(rateLimitPrivileges.anon_exec === false, 'HITO 65: anon cannot execute shared rate limiter');
 ok(rateLimitPrivileges.authenticated_exec === false, 'HITO 65: authenticated cannot execute shared rate limiter');
