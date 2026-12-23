@@ -21,6 +21,7 @@ import { supabase } from '../lib/supabase';
 import { isEventRole, type EventRole } from '../lib/team';
 import { loadMembersSnapshot } from '../lib/membersCache';
 import { classifySyncError } from '../sync/syncErrors';
+import { fieldEncryptionReady } from '../db/keyStore';
 
 // HITO 11: proveedor de datos LIVE. Misma forma que MockProvider pero respaldado
 // por WatermelonDB: la UI lee/escribe local (offline-first) y el syncEngine
@@ -57,6 +58,8 @@ interface LiveDB {
   eventId: string | null;
   eventRole: EventRole | null;
   roleLoading: boolean;
+  storageReady: boolean;
+  storageError: string | null;
   events: EventModel[];
   guests: LiveGuest[];
   providers: LiveProviderRow[];
@@ -100,6 +103,34 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [eventRole, setEventRole] = useState<EventRole | null>(null);
   const [roleLoading, setRoleLoading] = useState(false);
+  const [storageReady, setStorageReady] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fieldEncryptionReady().then((state) => {
+      if (!active) return;
+      setStorageReady(true);
+      if (state.status !== 'enabled') {
+        setStorageError(
+          `MODO LIVE BLOQUEADO: el cifrado local no está disponible (${state.status}). ${state.message ?? 'Los datos reales no se leerán ni escribirán sin cifrado.'}`.trim(),
+        );
+        setLoading(false);
+        return;
+      }
+      setStorageError(null);
+    }).catch((cause) => {
+      if (!active) return;
+      setStorageReady(true);
+      setStorageError(
+        `MODO LIVE BLOQUEADO: no se pudo inicializar el cifrado local. ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+      setLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const eventId = storeEventId ?? events[0]?.id ?? null;
 
@@ -107,7 +138,13 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     setEventRole(null);
     useEventStore.getState().setRole('invitado');
-    setRoleLoading(Boolean(eventId));
+    setRoleLoading(Boolean(eventId) && storageReady && !storageError);
+    if (!storageReady || storageError) {
+      setRoleLoading(false);
+      return () => {
+        active = false;
+      };
+    }
     if (!eventId) {
       useEventStore.getState().setRole('invitado');
       setRoleLoading(false);
@@ -168,7 +205,7 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [eventId, events]);
+  }, [eventId, events, storageReady, storageError]);
 
   const fail = useCallback((e: unknown) => {
     setError(e instanceof Error ? e.message : String(e));
@@ -176,6 +213,10 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (!storageReady || storageError) {
+      setLoading(false);
+      return;
+    }
     const sub = repo.observeEvents(database).subscribe({
       next: (rows) => {
         setEvents(rows);
@@ -184,9 +225,16 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       error: fail,
     });
     return () => sub.unsubscribe();
-  }, [fail]);
+  }, [fail, storageReady, storageError]);
 
   useEffect(() => {
+    if (!storageReady || storageError) {
+      setGuests([]);
+      setProviders([]);
+      setGantt([]);
+      setBudget([]);
+      return;
+    }
     if (!eventId) {
       setGuests([]);
       setProviders([]);
@@ -242,7 +290,7 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       }),
     ];
     return () => subs.forEach((s) => s.unsubscribe());
-  }, [eventId, fail]);
+  }, [eventId, fail, storageReady, storageError]);
 
   const assignTable = useCallback(async (guestId: string, tableId: string) => {
     await repo.assignGuestTable(database, guestId, tableId, await currentWriter());
@@ -338,6 +386,8 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       eventId,
       eventRole,
       roleLoading,
+      storageReady,
+      storageError,
       events,
       guests,
       providers,
@@ -362,7 +412,7 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       setBudgetItemAmount,
       deleteRecord,
     }),
-    [eventId, eventRole, roleLoading, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, updateEvent, createGuest, createProvider, createTimelineNode, updateGuest, updateProvider, updateBudgetItem, updateTimelineNode, moveTimelineNode, createBudgetItem, setBudgetItemAmount, deleteRecord],
+    [eventId, eventRole, roleLoading, storageReady, storageError, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, updateEvent, createGuest, createProvider, createTimelineNode, updateGuest, updateProvider, updateBudgetItem, updateTimelineNode, moveTimelineNode, createBudgetItem, setBudgetItemAmount, deleteRecord],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
