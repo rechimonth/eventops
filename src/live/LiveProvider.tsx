@@ -18,6 +18,8 @@ import type { TNode } from '../logistics/gantt';
 import { useEventStore } from '../store/useEventStore';
 import { supabase } from '../lib/supabase';
 import { isEventRole, type EventRole } from '../lib/team';
+import { loadMembersSnapshot } from '../lib/membersCache';
+import { classifySyncError } from '../sync/syncErrors';
 
 // HITO 11: proveedor de datos LIVE. Misma forma que MockProvider pero respaldado
 // por WatermelonDB: la UI lee/escribe local (offline-first) y el syncEngine
@@ -129,6 +131,31 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
         useEventStore.getState().setRole(data === 'staff' ? 'proveedor' : 'organizador');
       } catch (e) {
         if (!active) return;
+        // Si solo falla la red, conserva el rol previamente validado para este
+        // usuario/evento. Si no hay snapshot, degrada a lectura hasta reconectar.
+        if (classifySyncError(e).kind === 'offline') {
+          try {
+            const { data } = await supabase.auth.getSession();
+            const userId = data.session?.user?.id;
+            const localEvent = events.find((event) => event.id === eventId);
+            const snapshot = await loadMembersSnapshot(eventId);
+            const cachedMember = snapshot?.members.find((member) => member.userId === userId);
+            const offlineRole: EventRole = localEvent?.ownerId === userId
+              ? 'owner'
+              : cachedMember?.role ?? 'staff';
+            if (!active) return;
+            setEventRole(offlineRole);
+            useEventStore.getState().setRole(offlineRole === 'staff' ? 'proveedor' : 'organizador');
+            return;
+          } catch {
+            // El acceso local sigue siendo de solo lectura si no puede leerse
+            // la caché de permisos; nunca se asume owner/manager.
+            if (!active) return;
+            setEventRole('staff');
+            useEventStore.getState().setRole('proveedor');
+            return;
+          }
+        }
         setEventRole(null);
         useEventStore.getState().setRole('invitado');
         setError(e instanceof Error ? e.message : String(e));
