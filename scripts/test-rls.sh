@@ -91,6 +91,7 @@ admin_psql "$DB_NAME" -c "alter table public.budget_items drop constraint if exi
 admin_psql "$DB_NAME" -c "insert into public.events(id, owner_id, name, event_date) values ('eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', 'abababab-abab-4aba-8aba-abababababab', 'VAT legacy test', now()); insert into public.budget_items(id,event_id,concept,amount,tax_rate) values ('b0000000-0000-4000-8000-000000000021','eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee','VAT 21',1000,21),('b0000000-0000-4000-8000-000000000105','eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee','VAT 10.5',1000,10.5);" >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0018_budget_tax_rate_fraction.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0019_redact_audit_capabilities.sql >/dev/null
+admin_psql "$DB_NAME" -f supabase/migrations/0020_backend_reliability.sql >/dev/null
 VAT_21="$(admin_psql "$DB_NAME" -At -c "select tax_rate::text from public.budget_items where id = 'b0000000-0000-4000-8000-000000000021'")"
 VAT_105="$(admin_psql "$DB_NAME" -At -c "select tax_rate::text from public.budget_items where id = 'b0000000-0000-4000-8000-000000000105'")"
 [[ "$VAT_21" == "0.2100" && "$VAT_105" == "0.1050" ]] || {
