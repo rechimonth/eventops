@@ -49,6 +49,8 @@ export function sealQueuePayloadWithRecoveryCode(
   const key = keyFromHex(match[1]);
   if (!key) throw new Error('Código de recuperación inválido');
 
+  if (!payload || typeof payload !== 'object') return payload;
+
   if (
     payload &&
     typeof payload === 'object' &&
