@@ -17,6 +17,7 @@ import type {
 import type { TNode } from '../logistics/gantt';
 import { useEventStore } from '../store/useEventStore';
 import { supabase } from '../lib/supabase';
+import { isEventRole, type EventRole } from '../lib/team';
 
 // HITO 11: proveedor de datos LIVE. Misma forma que MockProvider pero respaldado
 // por WatermelonDB: la UI lee/escribe local (offline-first) y el syncEngine
@@ -51,6 +52,8 @@ export interface LiveBudgetRow {
 
 interface LiveDB {
   eventId: string | null;
+  eventRole: EventRole | null;
+  roleLoading: boolean;
   events: EventModel[];
   guests: LiveGuest[];
   providers: LiveProviderRow[];
@@ -92,8 +95,51 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
   const [budget, setBudget] = useState<LiveBudgetRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [eventRole, setEventRole] = useState<EventRole | null>(null);
+  const [roleLoading, setRoleLoading] = useState(false);
 
   const eventId = storeEventId ?? events[0]?.id ?? null;
+
+  useEffect(() => {
+    let active = true;
+    setEventRole(null);
+    setRoleLoading(Boolean(eventId));
+    if (!eventId) {
+      useEventStore.getState().setRole('invitado');
+      setRoleLoading(false);
+      return () => {
+        active = false;
+      };
+    }
+
+    void (async () => {
+      try {
+        // El rol se lee desde la función SECURITY DEFINER protegida por auth.uid().
+        // Nunca inferimos el rol a partir de que exista una sesión.
+        const { data, error: roleError } = await supabase.rpc('event_role', { ev: eventId });
+        if (roleError) throw roleError;
+        if (!isEventRole(data)) {
+          throw new Error('No tenés permisos para acceder a este evento');
+        }
+        if (!active) return;
+        setEventRole(data);
+        // La capa visual recibe un rol conservador para las vistas Info Diet.
+        // El backend/RLS sigue siendo la fuente de autorización definitiva.
+        useEventStore.getState().setRole(data === 'staff' ? 'proveedor' : 'organizador');
+      } catch (e) {
+        if (!active) return;
+        setEventRole(null);
+        useEventStore.getState().setRole('invitado');
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (active) setRoleLoading(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [eventId]);
 
   const fail = useCallback((e: unknown) => {
     setError(e instanceof Error ? e.message : String(e));
@@ -261,6 +307,8 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo<LiveDB>(
     () => ({
       eventId,
+      eventRole,
+      roleLoading,
       events,
       guests,
       providers,
@@ -285,7 +333,7 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       setBudgetItemAmount,
       deleteRecord,
     }),
-    [eventId, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, updateEvent, createGuest, createProvider, createTimelineNode, updateGuest, updateProvider, updateBudgetItem, updateTimelineNode, moveTimelineNode, createBudgetItem, setBudgetItemAmount, deleteRecord],
+    [eventId, eventRole, roleLoading, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, updateEvent, createGuest, createProvider, createTimelineNode, updateGuest, updateProvider, updateBudgetItem, updateTimelineNode, moveTimelineNode, createBudgetItem, setBudgetItemAmount, deleteRecord],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
