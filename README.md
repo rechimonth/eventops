@@ -62,7 +62,7 @@ La implementación móvil está en `app/` y `src/`. No existe aún un cliente Ta
 | QR Check-in | Proveedores avanzan `pending → … → load_in → live → load_out → done`; escribe en WatermelonDB (offline-first) y `late`/`cancelled` no se reinician |
 | Cotizador Inverso | Briefing estandarizado (texto + PDF + link) que obliga al proveedor a responder si entra en presupuesto |
 | Info Diet | Roles: presupuesto y timeline interno ocultos a familia/invitados |
-| Auditoría | Bitácora de cada alta/edición/baja escrita por triggers en Postgres; viaja al espejo local por pull (pull-only) y se consulta sin red |
+| Auditoría | Bitácora de cambios escrita por triggers Postgres; diffs redactados para no exponer nombres, teléfonos, dietas, slugs RSVP ni tokens QR; viaja al espejo local por pull (pull-only) |
 | Seating Plan | MVP de asignación por toque y control básico de capacidad; drag-and-drop y editor visual siguen pendientes |
 | Boundary Manager | 3 respuestas diplomáticas ante familiares/proveedores difíciles |
 | RSVP / WhatsApp | El endpoint registra confirmaciones por slug y el panel cuenta pendientes. El envío automático por WhatsApp y la recepción de mensajes no están implementados |
@@ -75,7 +75,7 @@ La implementación móvil está en `app/` y `src/`. No existe aún un cliente Ta
 
 ## Estado de lanzamiento
 
-Esta rama es una candidata de integración, no una versión de producción. Antes de publicar: configurar un EAS projectId real y `EXPO_TOKEN`, compilar Android con `EXPO_PUBLIC_USE_MOCKS=false`, aplicar migraciones en Supabase staging, validar dos tenants y roles reales, y revisar la política de cifrado para web. El webhook de Mercado Pago almacena notificaciones verificadas como `verified_unmapped`; no concede suscripciones ni acceso hasta completar el mapeo de producto/tenant.
+Esta rama es una candidata de integración, no una versión de producción. Antes de publicar: configurar un EAS projectId real y `EXPO_TOKEN`, compilar Android con `EXPO_PUBLIC_USE_MOCKS=false`, aplicar migraciones en Supabase staging, validar dos tenants y roles reales, y revisar la política de cifrado para web. El webhook de Mercado Pago almacena notificaciones verificadas como `verified_unmapped`; no concede suscripciones ni acceso hasta completar el mapeo de producto/tenant. Las migraciones `0018` y `0019` normalizan alícuotas de IVA a fracciones y eliminan PII/capabilities de la bitácora histórica y futura.
 
 ## Scripts
 
