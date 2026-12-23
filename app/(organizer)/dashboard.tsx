@@ -14,6 +14,7 @@ import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
 import { LogoutButton } from '../../src/auth/LogoutButton';
 import { SeatingPlanV2 } from '../../src/seating/SeatingPlanV2';
 import { buildPublicRsvpUrl } from '../../src/lib/publicRsvp';
+import { exportFieldEncryptionRecoveryCode } from '../../src/db/keyStore';
 import type { TNode } from '../../src/logistics/gantt';
 
 // Mission Control: Gantt + QR/despacho + Shadow Budget + semáforo.
@@ -792,6 +793,60 @@ function DashboardMock() {
   return <DashboardBody data={{ guests, providers, gantt, budget, advanceProvider }} demo delayedId="makeup" />;
 }
 
+function LocalEncryptionRecoveryPanel() {
+  const [recoveryCode, setRecoveryCode] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const generateCode = async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      const code = await exportFieldEncryptionRecoveryCode();
+      setRecoveryCode(code);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const shareCode = async () => {
+    if (!recoveryCode) return;
+    try {
+      await Share.share({
+        title: 'Código de recuperación de EventOps',
+        message: recoveryCode,
+      });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
+
+  return (
+    <View style={{ marginTop: 20, padding: 12, borderWidth: 1, borderColor: '#8B6A32' }}>
+      <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>RESPALDO DE CLAVE LOCAL</Text>
+      <Text style={{ fontFamily: 'monospace', marginTop: 6 }}>
+        El código permite descifrar una copia local de los datos de este dispositivo. Guardalo en un
+        gestor de contraseñas o soporte físico seguro. No lo compartas por chats ni lo incluyas en
+        capturas.
+      </Text>
+      {!recoveryCode ? (
+        <Button title={busy ? 'Generando…' : 'Mostrar código de recuperación'} onPress={() => void generateCode()} disabled={busy} />
+      ) : (
+        <>
+          <Text selectable style={{ fontFamily: 'monospace', marginVertical: 10, color: '#D29922' }}>
+            {recoveryCode}
+          </Text>
+          <Button title="Compartir / guardar en un lugar seguro" onPress={() => void shareCode()} />
+          <Button title="Ocultar código" onPress={() => setRecoveryCode(null)} />
+        </>
+      )}
+      {error ? <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>{error}</Text> : null}
+    </View>
+  );
+}
+
 function DashboardLive() {
   const {
     eventId,
@@ -807,10 +862,14 @@ function DashboardLive() {
     loading,
     error,
     createEvent,
+    restoreEncryptionKey,
   } = useLiveDB();
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [recoveryCode, setRecoveryCode] = useState('');
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
 
   if (!storageReady) {
     return (
@@ -828,6 +887,38 @@ function DashboardLive() {
         <Text style={{ fontFamily: 'monospace', marginTop: 8 }}>
           Usá un build nativo con SecureStore configurado o activá el modo demo sin datos reales.
         </Text>
+        {storageError.includes('(recovery_required)') ? (
+          <View style={{ marginTop: 16, padding: 12, borderWidth: 1, borderColor: '#8B6A32' }}>
+            <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>RECUPERAR CLAVE LOCAL</Text>
+            <Text style={{ fontFamily: 'monospace', marginTop: 6 }}>
+              Ingresá el código de recuperación que guardaste previamente. Se verificará contra un
+              dato cifrado antes de guardar la clave. Un código incorrecto no modifica el almacenamiento.
+            </Text>
+            <TextInput
+              value={recoveryCode}
+              onChangeText={setRecoveryCode}
+              placeholder="eventops-recovery-v1:…"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={{ borderWidth: 1, borderColor: '#334', padding: 8, marginVertical: 8, color: '#E6EDF3' }}
+            />
+            <Button
+              title={recoveryBusy ? 'Verificando…' : 'Verificar y restaurar clave'}
+              onPress={() => {
+                setRecoveryError(null);
+                setRecoveryBusy(true);
+                void restoreEncryptionKey(recoveryCode.trim())
+                  .then(() => setRecoveryCode(''))
+                  .catch((cause) => setRecoveryError(cause instanceof Error ? cause.message : String(cause)))
+                  .finally(() => setRecoveryBusy(false));
+              }}
+              disabled={recoveryBusy || recoveryCode.trim() === ''}
+            />
+            {recoveryError ? (
+              <Text style={{ fontFamily: 'monospace', color: '#FF6B6B', marginTop: 8 }}>{recoveryError}</Text>
+            ) : null}
+          </View>
+        ) : null}
         <LogoutButton />
       </View>
     );
@@ -885,6 +976,7 @@ function DashboardLive() {
       demo={false}
       actions={
         <>
+          {eventRole === 'owner' ? <LocalEncryptionRecoveryPanel /> : null}
           {eventRole === 'owner' ? <LiveEventEditor key={eventId} /> : null}
           {eventRole === 'owner' || eventRole === 'manager' ? (
             <>
