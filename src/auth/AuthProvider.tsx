@@ -52,7 +52,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [session, segments]);
 
-  return <Ctx.Provider value={{ session, role: session ? 'organizador' : 'invitado' }}>{children}</Ctx.Provider>;
+  return <Ctx.Provider value={{ session, role: session ? 'autenticado' : 'invitado' }}>{children}</Ctx.Provider>;
 }
 
 export const useAuth = () => useContext(Ctx);
