@@ -189,9 +189,12 @@ describe('normalización cifrada de colas durante backup', () => {
   beforeEach(() => setFieldCipher(cipher));
   afterEach(() => resetFieldCrypto());
   test('normaliza colas legacy en claro a AES-GCM y mantiene sobres ya sellados', () => {
-    const sealForTable = (table: string, payload: unknown) => ({
-      __eventops_sealed: cipher.seal(JSON.stringify(payload), aadFor(table, 'payload')),
-    });
+    const sealForTable = (table: string, payload: unknown) => {
+      if (isSealedPayload(payload)) return payload;
+      return {
+        __eventops_sealed: cipher.seal(JSON.stringify(payload), aadFor(table, 'payload')),
+      };
+    };
     const existingSealed = sealForTable('guests', { full_name: 'Ya cifrado' });
     const queues: Record<string, string> = {
       '@eventops/retry-queue': JSON.stringify([
