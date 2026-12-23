@@ -947,12 +947,13 @@ await rejects(
 
 let idempotent = true;
 try {
+  await db.exec(readSql('supabase/migrations/0002_soft_delete_lww.sql'));
   await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
   await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
-await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
+  await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
   await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
-await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
-await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
+  await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
+  await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0009_invite_slug_capability.sql'));
   await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
   await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
@@ -960,10 +961,13 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0013_event_invitations.sql'));
   await db.exec(readSql('supabase/migrations/0014_provider_dependency_tenant_guard.sql'));
   await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
+  await db.exec(readSql('supabase/migrations/0016_mercadopago_webhook_events.sql'));
+  await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
+  await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0015 can be applied twice (idempotent)');
+ok(idempotent, '0002..0018 can be applied twice (idempotent)');
 
 await db.close();
 
