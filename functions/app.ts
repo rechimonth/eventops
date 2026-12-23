@@ -58,7 +58,7 @@ function verifyMercadoPagoSignature(
   }
   const timestamp = parts.get('ts');
   const suppliedHash = parts.get('v1');
-  if (!timestamp || !/^\\d+$/.test(timestamp) || !suppliedHash || !/^[a-f0-9]{64}$/i.test(suppliedHash)) {
+  if (!timestamp || !/^\d+$/.test(timestamp) || !suppliedHash || !/^[a-f0-9]{64}$/i.test(suppliedHash)) {
     return false;
   }
   const manifest = `id:${resourceId};request-id:${requestId};ts:${timestamp};`;
@@ -309,7 +309,7 @@ export function createApp(deps: AppDeps): express.Express {
     try {
       let payment: Record<string, unknown> | null = null;
       if (resourceType === 'payment') {
-        if (!/^\\d+$/.test(resourceId)) {
+        if (!/^\d+$/.test(resourceId)) {
           return res.status(400).json({ ok: false, error: 'invalid_payment_id' });
         }
         if (!deps.mercadoPagoAccessToken) {
