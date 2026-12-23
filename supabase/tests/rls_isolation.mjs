@@ -194,7 +194,10 @@ await db.query(
 );
 await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
 await db.exec(readSql('supabase/migrations/0019_redact_audit_capabilities.sql'));
+  await db.exec(readSql('supabase/migrations/0020_backend_reliability.sql'));
+  await db.exec(readSql('supabase/migrations/0021_public_invitation_read.sql'));
 await db.exec(readSql('supabase/migrations/0020_backend_reliability.sql'));
+await db.exec(readSql('supabase/migrations/0021_public_invitation_read.sql'));
 const migratedTax21 = (await db.query(
   'select tax_rate::text as value from public.budget_items where id = $1',
   [tax21Id],
@@ -231,6 +234,15 @@ async function as(role, userId, fn, email) {
 }
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
+
+const invitationReadPrivileges = (await db.query(
+  "select has_function_privilege('anon', 'public.guest_invitation_by_slug(text)', 'EXECUTE') as anon_exec, has_function_privilege('authenticated', 'public.guest_invitation_by_slug(text)', 'EXECUTE') as authenticated_exec, has_function_privilege('service_role', 'public.guest_invitation_by_slug(text)', 'EXECUTE') as service_exec"
+)).rows[0];
+ok(invitationReadPrivileges.anon_exec === false, 'HITO 66: anon cannot execute public invitation read RPC directly');
+ok(invitationReadPrivileges.authenticated_exec === false, 'HITO 66: authenticated cannot execute public invitation read RPC directly');
+ok(invitationReadPrivileges.service_exec === true, 'HITO 66: backend service_role can execute public invitation read RPC');
+
+
 const rateLimitPrivileges = (await db.query(
   "select has_function_privilege('anon', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as anon_exec, has_function_privilege('authenticated', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as authenticated_exec, has_function_privilege('service_role', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as service_exec"
 )).rows[0];
@@ -267,13 +279,14 @@ const tA1 = randomUUID();
 const tB1 = randomUUID();
 
 await db.query(
-  `insert into public.events (id, owner_id, name, event_date) values
-     ($1, $2, 'A1', now()), ($3, $2, 'A2', now()), ($4, $5, 'B1', now())`,
+  `insert into public.events (id, owner_id, name, event_date, venue) values
+     ($1, $2, 'A1', '2027-04-10T18:00:00Z', 'Salón A'), ($3, $2, 'A2', now(), null), ($4, $5, 'B1', now(), 'Salón B')`,
   [evA1, A, evA2, evB1, B],
 );
 await db.query(
-  `insert into public.guests (id, event_id, full_name, invite_slug) values
-     ($1, $2, 'Guest A', 'slug-a-1'), ($3, $4, 'Guest B', 'slug-b-1')`,
+  `insert into public.guests (id, event_id, full_name, invite_slug, phone, dietary, table_id, rsvp_status) values
+     ($1, $2, 'Guest A', 'slug-a-1', '+54 11 5555 0101', 'sin gluten', 'M2', 'confirmed'),
+     ($3, $4, 'Guest B', 'slug-b-1', '+54 11 5555 0202', 'vegetariano', 'M1', 'pending')`,
   [gA1, evA1, gB1, evB1],
 );
 await db.query(
@@ -291,6 +304,35 @@ await db.query(
      ($1, $2, 'Timeline A', now(), now() + interval '1 hour'),
      ($3, $4, 'Timeline B', now(), now() + interval '1 hour')`,
   [tA1, evA1, tB1, evB1],
+);
+
+
+const publicInvitation = await as('service_role', null, () =>
+  rows('select * from public.guest_invitation_by_slug($1)', ['slug-a-1']));
+ok(publicInvitation.length === 1, 'HITO 66: a valid capability resolves exactly one public invitation');
+ok(
+  publicInvitation[0]?.guest_name === 'Guest A' &&
+    publicInvitation[0]?.event_name === 'A1' &&
+    new Date(publicInvitation[0]?.event_date).toISOString() === '2027-04-10T18:00:00.000Z' &&
+    publicInvitation[0]?.venue === 'Salón A' &&
+    publicInvitation[0]?.table_id === 'M2' &&
+    publicInvitation[0]?.rsvp_status === 'confirmed',
+  'HITO 66: public invitation returns event, guest, table and RSVP display fields',
+);
+ok(
+  Object.keys(publicInvitation[0] ?? {}).sort().join('|') ===
+    ['event_date', 'event_name', 'guest_name', 'rsvp_status', 'table_id', 'venue'].sort().join('|'),
+  'HITO 66: public invitation returns only the six allowlisted columns',
+);
+ok(
+  (await as('service_role', null, () =>
+    rows('select * from public.guest_invitation_by_slug($1)', ['unknown-capability']))).length === 0,
+  'HITO 66: an unknown capability returns no invitation',
+);
+ok(
+  (await as('service_role', null, () =>
+    rows('select * from public.guest_invitation_by_slug($1)', ['../slug-a-1']))).length === 0,
+  'HITO 66: malformed capability is rejected by the database function',
 );
 
 const guestAudit = (await db.query(
@@ -1011,7 +1053,7 @@ try {
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0002..0019 can be applied twice (idempotent)');
+ok(idempotent, '0002..0021 can be applied twice (idempotent)');
 
 await db.close();
 
