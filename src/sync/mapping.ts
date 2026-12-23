@@ -10,6 +10,8 @@
 // abren, porque Postgres guarda texto plano y RLS protege el acceso.
 
 import { openRow, sealRow } from '../db/fieldCrypto';
+import { normalizeTaxRate } from '../logistics/budget';
+export { normalizeTaxRate } from '../logistics/budget';
 
 export const SYNC_TABLES = [
   'events',
