@@ -194,6 +194,7 @@ await db.query(
 );
 await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
 await db.exec(readSql('supabase/migrations/0019_redact_audit_capabilities.sql'));
+await db.exec(readSql('supabase/migrations/0020_backend_reliability.sql'));
 const migratedTax21 = (await db.query(
   'select tax_rate::text as value from public.budget_items where id = $1',
   [tax21Id],
@@ -230,6 +231,28 @@ async function as(role, userId, fn, email) {
 }
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
+const rateLimitPrivileges = (await db.query(
+  "select
+    has_function_privilege('anon', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as anon_exec,
+    has_function_privilege('authenticated', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as authenticated_exec,
+    has_function_privilege('service_role', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as service_exec"
+)).rows[0];
+ok(rateLimitPrivileges.anon_exec === false, 'HITO 65: anon cannot execute shared rate limiter');
+ok(rateLimitPrivileges.authenticated_exec === false, 'HITO 65: authenticated cannot execute shared rate limiter');
+ok(rateLimitPrivileges.service_exec === true, 'HITO 65: service_role can execute shared rate limiter');
+
+const rateHash = 'a'.repeat(64);
+const firstRateHit = await as('service_role', null, () =>
+  rows('select * from public.consume_api_rate_limit($1, 2, 60)', [rateHash]));
+const secondRateHit = await as('service_role', null, () =>
+  rows('select * from public.consume_api_rate_limit($1, 2, 60)', [rateHash]));
+const thirdRateHit = await as('service_role', null, () =>
+  rows('select * from public.consume_api_rate_limit($1, 2, 60)', [rateHash]));
+ok(firstRateHit[0]?.allowed === true && Number(firstRateHit[0]?.remaining) === 1, 'HITO 65: shared limiter allows first request');
+ok(secondRateHit[0]?.allowed === true && Number(secondRateHit[0]?.remaining) === 0, 'HITO 65: shared limiter allows request at configured limit');
+ok(thirdRateHit[0]?.allowed === false && Number(thirdRateHit[0]?.remaining) === 0, 'HITO 65: shared limiter rejects request over configured limit');
+const healthCheck = await as('service_role', null, () => rows('select public.backend_healthcheck() as ready'));
+ok(healthCheck[0]?.ready === true, 'HITO 65: backend health RPC confirms database connectivity');
 
 // ---- Fixtures: two independent owners -------------------------------------
 const A = randomUUID();
