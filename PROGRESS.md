@@ -4762,3 +4762,72 @@ pendiente “escáner de cámara” llevaba abierto desde el HITO 40.
   `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
 - Verificación en dispositivo/dev build (background fetch, SecureStore y ahora
   la cámara).
+
+## HITO 53 — Preflight de rama y línea base verde verificada: COMPLETADO
+
+### Problema
+
+Tercera sesión que arranca en `main` (`9687a8e`), que está congelado 54 commits
+atrás del trabajo real. Esta ejecución repitió el HITO 1 (RLS) desde cero:
+migración `0003`, stub local de Supabase, 54 verificaciones con `SET ROLE` +
+claims y un runner que levanta PostgreSQL efímero. Todo eso **ya existía** en
+`openhands/eventops-sync-hardening` (HITO 1 del historial, hoy 109 checks en
+PGlite + suite real en PG 17). El commit duplicado **no se empujó**: quedó en la
+rama local `local/rls-duplicate-2026-12-23-hito1` y la rama de trabajo se recreó
+en el tip real (`dbb3e6c`). Nada del trabajo remoto se reescribió ni se perdió.
+
+La causa no es desconocer el estado (está escrito en este archivo y en memoria):
+es que `git clone` deja HEAD en `main` y el trabajo se empieza antes de mirar.
+
+### Decisión
+
+Convertir el aviso en un chequeo ejecutable en vez de otra nota: `preflight`
+compara el HEAD local con `origin/openhands/eventops-sync-hardening` y **bloquea**
+si el clon está atrás/divergido o si se está parado en `main`/`master`.
+
+### Archivos
+
+- `scripts/preflight-branch.mjs` (nuevo): función pura `decide()` + CLI.
+  Sin dependencias, no escribe nada; ante falta de red, de repo git o de rama
+  remota sale 0 con aviso (nunca bloquea por un entorno raro).
+- `package.json`: script `preflight`.
+
+### Verificación ejecutada
+
+- `node scripts/preflight-branch.mjs --self-test` → **9/9** (tabla de decisión:
+  main/master bloquean, rama alineada/adelantada/divergida, sin red, sin remoto,
+  sin repo, rama propia basada en el tip).
+- `npm run preflight` sobre la rama real → `OK: HEAD coincide con
+  origin/openhands/eventops-sync-hardening (dbb3e6c)`.
+- Línea base del entorno recuperado (todo ejecutado, PostgreSQL 17 nativo):
+  - `npx tsc --noEmit` → OK.
+  - `npm run test:logic` → **41 suites / 582 tests**, 0 fallos.
+  - `npm run test:rls` (PGlite) → **109/109**.
+  - `npm run test:rls:pg` (PG 17 real, rol no superusuario) → **PASS**.
+  - `npm run test:lww` → **28/28**.
+  - `npm run test:sync:pg` → **66 passed, 0 failed**.
+
+### Control negativo
+
+Sobre la rama duplicada, el mismo comando bloquea:
+`[preflight] BLOCK: HEAD (1fc9494) no contiene a origin/openhands/...
+(dbb3e6c)` y sale 1. Es decir, con este chequeo el HITO 1 de esta sesión no se
+habría escrito.
+
+### Límites honestos
+
+- El preflight no evita el clon shallow ni cambia la rama por sí solo: detecta y
+  explica. La corrección sigue siendo `git fetch` + recrear la rama en el tip.
+- Solo compara contra `openhands/eventops-sync-hardening`; si algún día el
+  trabajo se mueve de rama, hay que actualizar `WORK_BRANCH` (una constante).
+- Los gates se corrieron con PostgreSQL 17 local; no se validó Supabase staging
+  (sin credenciales) ni dispositivo/dev build (sin hardware).
+
+### Pendientes (actualizados, en orden)
+
+1. **Cifrado en reposo de la base local** (SQLCipher o campo a campo) — el
+   pendiente de seguridad de mayor peso; requiere decidir alcance
+   (modelo/repositorio vs adaptador) porque los campos cifrados viajan por sync.
+2. Supabase staging: aplicar `0003..0015`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+3. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara).

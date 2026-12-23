@@ -16,6 +16,7 @@
     "test:sync:pg": "tsc -p tsconfig.sync-test.json && node supabase/tests/sync_two_users.mjs",
     "test:sync:wm": "jest __tests__/syncEngine.wm.test.ts __tests__/repository.wm.test.ts __tests__/syncConcurrency.wm.test.ts __tests__/checkin.wm.test.ts __tests__/audit.wm.test.ts __tests__/pushAll.wm.test.ts __tests__/localTenant.wm.test.ts --forceExit",
     "test:e2e": "detox test",
+    "preflight": "node scripts/preflight-branch.mjs",
     "typecheck": "tsc --noEmit",
     "sync:check": "ts-node scripts/check-sync.ts"
   },
