@@ -1,7 +1,7 @@
 import type { Database } from '@nozbe/watermelondb';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { TENANT_STORAGE_KEYS, TENANT_STORAGE_PREFIXES } from './localTenant';
-import { fieldEncryptionEnabled, restoreFieldEncryptionRecoveryCode, sealPortableBackupPayload, openPortableBackupWithRecoveryCode } from './keyStore';
+import { fieldEncryptionEnabled, restoreFieldEncryptionRecoveryCode, sealPortableBackupPayload, openPortableBackupWithRecoveryCode, sealQueuePayloadWithRecoveryCode } from './keyStore';
 import { sealExistingRows } from './sealExisting';
 import {
   createBackupCounts,
@@ -15,9 +15,64 @@ import {
   type LocalBackupPayload,
 } from './backupFormat';
 import type { EncryptedDataStore } from './keyRecoveryGuard';
+import { isSealedPayload, sealPayload } from '../sync/queueCrypto';
 
 const LAST_PULLED_AT_KEY = '__watermelon_last_pulled_at';
 const LAST_PULLED_SCHEMA_VERSION_KEY = '__watermelon_last_pulled_schema_version';
+
+const RETRY_QUEUE_KEYS = ['@eventops/retry-queue', '@eventops/retry-dead-letter'] as const;
+const MEMBERS_OUTBOX_KEYS = ['@eventops/members-outbox', '@eventops/members-outbox-dead'] as const;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Convert pre-HITO-55 plaintext queue payloads into the same AES-GCM envelope
+ * used by the live queue readers. Already sealed envelopes are preserved.
+ */
+function sealOfflineQueueSnapshots(
+  entries: Record<string, string>,
+  seal: (table: string, payload: unknown) => unknown,
+): void {
+  for (const key of RETRY_QUEUE_KEYS) {
+    const raw = entries[key];
+    if (raw === undefined) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error('La cola offline ' + key + ' contiene JSON dañado; no se puede incluir/restaurar sin riesgo.');
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error('La cola offline ' + key + ' no tiene el formato esperado.');
+    }
+    const normalized = parsed.map((item) => {
+      if (!isPlainRecord(item) || !Object.prototype.hasOwnProperty.call(item, 'payload')) return item;
+      const table = typeof item.table === 'string' ? item.table : '';
+      return { ...item, payload: seal(table, item.payload) };
+    });
+    entries[key] = JSON.stringify(normalized);
+  }
+
+  for (const key of MEMBERS_OUTBOX_KEYS) {
+    const raw = entries[key];
+    if (raw === undefined) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error('La cola offline ' + key + ' contiene JSON dañado; no se puede incluir/restaurar sin riesgo.');
+    }
+    if (isSealedPayload(parsed)) continue;
+    if (!isPlainRecord(parsed)) {
+      throw new Error('La cola offline ' + key + ' no tiene el formato esperado.');
+    }
+    entries[key] = JSON.stringify(seal('event_members', parsed));
+  }
+}
+
+
 
 interface RawModel {
   _raw: Record<string, unknown> & { id?: string; _status?: string };
@@ -217,6 +272,16 @@ export async function createLocalBackup(): Promise<LocalBackupResult> {
     }
 
     const snapshot = await captureRawSnapshot(database as unknown as LocalDatabase, AsyncStorage);
+    sealOfflineQueueSnapshots(snapshot.asyncStorage, (table, value) => sealPayload(table, value));
+
+    // Persist the queue migration as part of the same exclusive maintenance
+    // window, so the device itself no longer keeps legacy PII queue payloads
+    // in cleartext after a successful backup.
+    const normalizedQueues = [...RETRY_QUEUE_KEYS, ...MEMBERS_OUTBOX_KEYS]
+      .filter((key) => snapshot.asyncStorage[key] !== undefined)
+      .map((key) => [key, snapshot.asyncStorage[key]] as [string, string]);
+    if (normalizedQueues.length > 0) await AsyncStorage.multiSet(normalizedQueues);
+
     const createdAt = new Date().toISOString();
     const payload = makePayload(snapshot, userId, createdAt);
     validateLocalBackupPayload(payload, validationOptions(userId, database.schema.version));
@@ -306,6 +371,12 @@ export async function restoreLocalBackup(
   const payload = openLocalBackupFile(fileContents, {
     open: (envelope) => openPortableBackupWithRecoveryCode(recoveryCode, envelope),
   });
+  // Legacy backups might contain plaintext queue payloads inside the outer
+  // encrypted envelope. Seal them with the imported key before any local
+  // database or AsyncStorage mutation takes place.
+  sealOfflineQueueSnapshots(payload.asyncStorage, (table, value) =>
+    sealQueuePayloadWithRecoveryCode(recoveryCode, table, value),
+  );
   validateLocalBackupPayload(payload, validationOptions(userId, database.schema.version));
 
   return withExclusiveLocalMaintenance(async () => {
