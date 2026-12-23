@@ -33,6 +33,7 @@ export interface LocalBackupPayload {
   tables: Record<BackupTable, BackupRawRecord[]>;
   deletedRecords: Record<BackupTable, BackupRawRecord[]>;
   asyncStorage: Record<string, string>;
+  syncMetadata: { lastPulledAt: string | null; lastPulledSchemaVersion: string | null };
   counts: {
     records: number;
     tombstones: number;
@@ -135,7 +136,7 @@ export function validateLocalBackupPayload(
   if (typeof payload.createdByUserId !== 'string' || payload.createdByUserId !== options.ownerUserId) {
     fail('el backup no pertenece al usuario autenticado');
   }
-  if (!isObject(payload.tables) || !isObject(payload.deletedRecords) || !isObject(payload.asyncStorage)) {
+  if (!isObject(payload.tables) || !isObject(payload.deletedRecords) || !isObject(payload.asyncStorage) || !isObject(payload.syncMetadata)) {
     fail('faltan secciones obligatorias');
   }
 
@@ -207,6 +208,12 @@ export function validateLocalBackupPayload(
         fail(`auditoría ${row.id} referencia un evento ausente`);
       }
     }
+  }
+
+  for (const key of ['lastPulledAt', 'lastPulledSchemaVersion']) {
+    const value = payload.syncMetadata[key];
+    if (value !== null && typeof value !== 'string') fail('metadata de sincronización inválida');
+    if (typeof value === 'string' && !/^\\d+$/.test(value)) fail('metadata de sincronización inválida');
   }
 
   let keyCount = 0;
