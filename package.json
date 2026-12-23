@@ -14,7 +14,7 @@
     "test:lww": "node supabase/tests/lww_conflict.mjs",
     "test:rls:pg": "bash scripts/test-rls.sh",
     "test:sync:pg": "tsc -p tsconfig.sync-test.json && node supabase/tests/sync_two_users.mjs",
-    "test:sync:wm": "jest __tests__/syncEngine.wm.test.ts __tests__/repository.wm.test.ts __tests__/fieldEncryption.wm.test.ts __tests__/syncConcurrency.wm.test.ts __tests__/checkin.wm.test.ts __tests__/audit.wm.test.ts __tests__/pushAll.wm.test.ts __tests__/localTenant.wm.test.ts --forceExit",
+    "test:sync:wm": "jest __tests__/syncEngine.wm.test.ts __tests__/repository.wm.test.ts __tests__/fieldEncryption.wm.test.ts __tests__/syncConcurrency.wm.test.ts __tests__/checkin.wm.test.ts __tests__/audit.wm.test.ts __tests__/pushAll.wm.test.ts __tests__/localTenant.wm.test.ts --forceExit __tests__/localBackup.wm.test.ts",
     "test:e2e": "detox test",
     "preflight": "node scripts/preflight-branch.mjs",
     "typecheck": "tsc --noEmit",
