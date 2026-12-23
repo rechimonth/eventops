@@ -19,6 +19,8 @@ import {
 import { drainRetryQueue } from './retryDrain';
 import { createSupabaseRetryClient } from './retryClient';
 import { createSyncLoop, type SyncLoop } from './syncLoop';
+import { fieldEncryptionReady } from '../db/keyStore';
+import { FieldCryptoError } from '../db/fieldCrypto';
 
 let sharedLoop: SyncLoop | null = null;
 
