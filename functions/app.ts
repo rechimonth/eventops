@@ -489,7 +489,7 @@ export function createApp(deps: AppDeps): express.Express {
         }
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
-        let upstream: Response;
+        let upstream: Awaited<ReturnType<typeof doFetch>>;
         try {
           upstream = await doFetch(
             \`https://api.mercadopago.com/v1/payments/\${encodeURIComponent(resourceId)}\`,
