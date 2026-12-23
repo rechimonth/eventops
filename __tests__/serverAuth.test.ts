@@ -8,6 +8,7 @@
 
 import http from 'http';
 import { AddressInfo } from 'net';
+import { createHmac } from 'node:crypto';
 import { createApp, type AppDeps, type SupabaseLike } from '../functions/app';
 
 interface FakeUserClient extends SupabaseLike {
@@ -27,6 +28,10 @@ function fakeUserClient(opts: {
   const used: string[] = [];
   return {
     used,
+    rpc(functionName: string) {
+      used.push(`rpc:${functionName}`);
+      return Promise.resolve({ data: null, error: null });
+    },
     from(table: string) {
       used.push(table);
       const q: any = {
@@ -52,18 +57,22 @@ function fakeUserClient(opts: {
   };
 }
 
-function fakeServiceClient(result: { data: unknown; error: unknown }): FakeServiceClient {
+function fakeServiceClient(opts: {
+  rsvpResult: { data: unknown; error: unknown };
+  insertError?: unknown;
+}): FakeServiceClient {
   const used: string[] = [];
   return {
     used,
+    rpc(functionName: string) {
+      used.push(`rpc:${functionName}`);
+      return Promise.resolve(opts.rsvpResult);
+    },
     from(table: string) {
       used.push(table);
-      const q: any = {
-        update: () => q,
-        eq: () => q,
-        select: async () => result,
+      return {
+        insert: async () => ({ error: opts.insertError ?? null }),
       };
-      return q;
     },
   };
 }
@@ -83,6 +92,8 @@ async function withServer(
     eventError?: unknown;
     guestsError?: unknown;
     rsvpResult?: { data: unknown; error: unknown };
+    webhookInsertError?: unknown;
+    paymentResource?: Record<string, unknown>;
   },
   fn: (h: Harness) => Promise<void>,
 ): Promise<void> {
@@ -92,7 +103,10 @@ async function withServer(
     eventError: opts.eventError,
     guestsError: opts.guestsError,
   });
-  const serviceClient = fakeServiceClient(opts.rsvpResult ?? { data: [], error: null });
+  const serviceClient = fakeServiceClient({
+    rsvpResult: opts.rsvpResult ?? { data: 1, error: null },
+    insertError: opts.webhookInsertError,
+  });
   let serviceCreations = 0;
   let userCreations = 0;
 
@@ -110,8 +124,19 @@ async function withServer(
       return serviceClient;
     },
     llm: async () => 'tres opciones',
-    // El scraper no se prueba aquí; un stub evita red.
-    fetchImpl: (async () => ({ ok: true, json: async () => ({ AbstractText: 'x' }) })) as any,
+    mercadoPagoWebhookSecret: 'test-webhook-secret',
+    mercadoPagoAccessToken: 'test-access-token',
+    // Stubs deterministas: el scraper y la consulta a Mercado Pago no usan red.
+    fetchImpl: (async (url: string) => ({
+      ok: true,
+      json: async () => String(url).includes('api.mercadopago.com')
+        ? (opts.paymentResource ?? {
+            id: '12345678', status: 'approved', status_detail: 'accredited',
+            external_reference: 'eventops-test-ref', transaction_amount: 100,
+            currency_id: 'ARS', live_mode: false, date_approved: '2026-12-23T12:00:00Z',
+          })
+        : { AbstractText: 'x' },
+    })) as any,
   };
 
   const server = createApp(deps).listen(0);
@@ -171,6 +196,12 @@ function post(
 
 const EVENT_ID = '11111111-1111-4111-8111-111111111111';
 const AUTH = { Authorization: 'Bearer good' };
+
+function mercadoPagoSignature(requestId: string, resourceId: string, ts = '1766491200000') {
+  const manifest = `id:${resourceId};request-id:${requestId};ts:${ts};`;
+  const v1 = createHmac('sha256', 'test-webhook-secret').update(manifest).digest('hex');
+  return `ts=${ts},v1=${v1}`;
+}
 
 describe('/ai/rsvp-chase: autorización por pertenencia (HITO 47)', () => {
   it('sin JWT devuelve 401 y no crea clientes', async () => {
@@ -245,12 +276,12 @@ describe('regresiones del refactor a createApp', () => {
   });
 
   it('/rsvp público usa el cliente service_role acotado al slug', async () => {
-    await withServer({ rsvpResult: { data: [{ id: 'g1' }], error: null } }, async (h) => {
+    await withServer({ rsvpResult: { data: 1, error: null } }, async (h) => {
       const res = await post(h.port, '/rsvp', { slug: 'abcdefgh1234', status: 'confirmed' });
       expect(res.status).toBe(200);
       expect(res.json).toEqual({ ok: true });
       expect(h.serviceCreations()).toBe(1);
-      expect(h.serviceClient.used).toEqual(['guests']);
+      expect(h.serviceClient.used).toEqual(['rpc:rsvp_by_slug']);
       expect(h.userCreations()).toBe(0);
     });
   });
@@ -262,4 +293,56 @@ describe('regresiones del refactor a createApp', () => {
       expect(h.serviceCreations()).toBe(0);
     });
   });
+
+describe('Mercado Pago webhook: HMAC + persistencia idempotente', () => {
+  it('rechaza una firma inválida antes de tocar la base', async () => {
+    await withServer({}, async (h) => {
+      const res = await post(
+        h.port,
+        '/webhooks/mercadopago?data.id=12345678',
+        { type: 'payment', data: { id: '12345678' } },
+        { 'x-request-id': 'mp-req-invalid', 'x-signature': 'ts=1766491200000,v1=00' },
+      );
+      expect(res.status).toBe(401);
+      expect(h.serviceCreations()).toBe(0);
+    });
+  });
+
+  it('verifica HMAC, consulta el pago a Mercado Pago y persiste el evento', async () => {
+    await withServer({}, async (h) => {
+      const requestId = 'mp-req-valid-1';
+      const resourceId = '12345678';
+      const res = await post(
+        h.port,
+        `/webhooks/mercadopago?data.id=${resourceId}`,
+        { type: 'payment', action: 'payment.updated', data: { id: resourceId } },
+        {
+          'x-request-id': requestId,
+          'x-signature': mercadoPagoSignature(requestId, resourceId),
+        },
+      );
+      expect(res.status).toBe(200);
+      expect(res.json).toEqual({ ok: true, stored: true, processing: 'verified_unmapped' });
+      expect(h.serviceClient.used).toEqual(['mercadopago_webhook_events']);
+    });
+  });
+
+  it('trata request_id duplicado como entrega idempotente', async () => {
+    await withServer({ webhookInsertError: { code: '23505' } }, async (h) => {
+      const requestId = 'mp-req-duplicate';
+      const resourceId = '12345678';
+      const res = await post(
+        h.port,
+        `/webhooks/mercadopago?data.id=${resourceId}`,
+        { type: 'payment', data: { id: resourceId } },
+        {
+          'x-request-id': requestId,
+          'x-signature': mercadoPagoSignature(requestId, resourceId),
+        },
+      );
+      expect(res.status).toBe(200);
+      expect(res.json).toEqual({ ok: true, duplicate: true });
+    });
+  });
+});
 });
