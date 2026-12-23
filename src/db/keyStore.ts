@@ -20,6 +20,7 @@ import {
   aadFor,
   createFieldCipher,
   getFieldCipher,
+  isSealed,
   KEY_BYTES,
   setFieldCipher,
   type FieldCipher,
