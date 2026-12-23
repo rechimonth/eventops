@@ -15,6 +15,7 @@ import type {
   UpdateTimelineNodeInput,
 } from '../db/repository';
 import type { TNode } from '../logistics/gantt';
+import { normalizeTaxRate } from '../logistics/budget';
 import { useEventStore } from '../store/useEventStore';
 import { supabase } from '../lib/supabase';
 import { isEventRole, type EventRole } from '../lib/team';
@@ -235,7 +236,7 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
             id: b.id,
             concept: b.concept,
             amount: b.amount,
-            taxRate: b.taxRate,
+            taxRate: normalizeTaxRate(b.taxRate),
           }))),
         error: fail,
       }),
