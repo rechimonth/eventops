@@ -106,20 +106,6 @@ export function msToIso(value: unknown): string | null {
   return new Date(ms).toISOString();
 }
 
-/**
- * Canonical tax_rate is a fraction (0.21 = 21%). Historical Postgres rows and
- * older clients may still send percentages (21 or 10.5); normalize those at
- * both sync boundaries so they cannot silently under/overstate VAT.
- */
-export function normalizeTaxRate(value: unknown): number | null {
-  if (value === null || value === undefined || value === '') return null;
-  const rate = Number(value);
-  if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
-    throw new RangeError('tax_rate fuera de rango');
-  }
-  return rate > 1 ? Math.round((rate / 100) * 10000) / 10000 : rate;
-}
-
 function coerce(column: string, value: unknown): unknown {
   if (JSON_COLUMNS.has(column)) {
     if (value === null || value === undefined) return null;
