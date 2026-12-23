@@ -401,7 +401,8 @@ describe('/ai/rsvp-chase: autorización por pertenencia (HITO 47)', () => {
   it('un error de RLS al comprobar el evento devuelve 500 (no finge 0)', async () => {
     await withServer({ event: null, eventError: { message: 'rls' } }, async (h) => {
       const res = await post(h.port, '/ai/rsvp-chase', { eventId: EVENT_ID }, AUTH);
-      expect(res.status).toBe(500);
+      expect(res.status).toBe(503);
+      expect(res.json).toMatchObject({ error: 'temporarily_unavailable' });
       expect(h.serviceCreations()).toBe(0);
     });
   });
@@ -453,7 +454,8 @@ describe('Mercado Pago webhook: HMAC + persistencia idempotente', () => {
         { 'x-request-id': 'mp-no-query-id', 'x-signature': mercadoPagoSignature('mp-no-query-id', '12345678') },
       );
       expect(res.status).toBe(400);
-      expect(res.json).toEqual({ ok: false, error: 'missing_resource_id' });
+      expect(res.json).toMatchObject({ ok: false, error: 'missing_resource_id' });
+      expect(res.json.requestId).toBe('mp-no-query-id');
       expect(h.serviceCreations()).toBe(0);
     });
   });
