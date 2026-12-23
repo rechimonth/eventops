@@ -85,7 +85,7 @@ interface Harness {
   serviceCreations: () => number;
   userCreations: () => number;
   rateLimitCalls: () => number;
-  rateLimitHashes: () => string[];
+  rateLimitHashes: string[];
   logEntries: Record<string, unknown>[];
 }
 
