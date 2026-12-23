@@ -15,12 +15,12 @@ begin;
 set local role authenticated;
 set local request.jwt.claims = '{"sub":"11111111-1111-1111-1111-111111111111","role":"authenticated"}';
 
-do $
+do $initial_checks$
 begin
   if (select rolsuper from pg_roles where rolname = current_user) then
     raise exception 'las pruebas no deben correr como superusuario (current_user=%)', current_user;
   end if;
-end $;
+end $initial_checks$;
 
 do $public_invitation_acl$
 declare
