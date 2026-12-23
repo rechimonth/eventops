@@ -22,6 +22,7 @@ import {
   getFieldCipher,
   isSealed,
   KEY_BYTES,
+  SENSITIVE_COLUMNS,
   setFieldCipher,
   type FieldCipher,
   type RandomBytes,
@@ -87,6 +88,56 @@ export function sealPortableBackupPayload(plaintext: string): string {
  * todavía la clave de SecureStore. Permite validar usuario y contenido antes
  * de alterar los datos del dispositivo.
  */
+/**
+ * Verifies every encrypted sensitive value in a restored snapshot before any
+ * database mutation. Outer-backup authentication alone is not enough: a
+ * structurally valid backup must also contain field envelopes authenticated
+ * with their exact table/column AAD under the imported device key.
+ */
+export function validateFieldEnvelopesWithRecoveryCode(
+  recoveryCode: string,
+  snapshot: {
+    tables: Record<string, Array<Record<string, unknown>>>;
+    deletedRecords: Record<string, Array<Record<string, unknown>>>;
+  },
+): void {
+  const match = typeof recoveryCode === 'string'
+    ? /^eventops-recovery-v1:([0-9a-f]{64})$/i.exec(recoveryCode.trim())
+    : null;
+  if (!match) throw new Error('Código de recuperación inválido o con formato desconocido');
+  const key = keyFromHex(match[1]);
+  if (!key) throw new Error('Código de recuperación inválido');
+  const random = resolveCryptoRandom();
+  if (!random) throw new Error('No hay una fuente aleatoria segura disponible');
+  const cipher = createFieldCipher(key, random);
+
+  for (const [table, columns] of Object.entries(SENSITIVE_COLUMNS)) {
+    const rows = [
+      ...(snapshot.tables[table] ?? []),
+      ...(snapshot.deletedRecords[table] ?? []),
+    ];
+    for (const row of rows) {
+      for (const column of columns) {
+        const value = row[column];
+        if (value === null || value === undefined || value === '') continue;
+        if (!isSealed(value)) {
+          throw new Error('El campo sensible ' + table + '.' + column + ' no está cifrado.');
+        }
+        try {
+          // Discard the plaintext immediately; it is used only to authenticate
+          // GCM and is never returned or logged.
+          cipher.open(value, aadFor(table, column));
+        } catch {
+          throw new Error(
+            'No se pudo autenticar el campo sensible ' + table + '.' + column +
+            ' del backup. No se modificó el almacenamiento local.',
+          );
+        }
+      }
+    }
+  }
+}
+
 export function openPortableBackupWithRecoveryCode(
   recoveryCode: string,
   envelope: string,
