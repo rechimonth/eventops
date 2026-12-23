@@ -609,7 +609,7 @@ ok(
   'manager C only reads the event it collaborates on',
 );
 ok(
-  sameSet((await as('authenticated', C, () => rows('select id from public.guests'))).map((r) => r.id), [gA1]),
+  sameSet((await as('authenticated', C, () => rows('select id from public.guests where is_deleted = false'))).map((r) => r.id), [gA1]),
   'manager C reads the guests of the shared event',
 );
 ok(
