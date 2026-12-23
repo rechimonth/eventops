@@ -8,6 +8,17 @@ export interface PublicRsvpInput {
   dietary?: string;
 }
 
+export type PublicInvitationStatus = 'pending' | PublicRsvpStatus;
+
+export interface PublicInvitation {
+  guestName: string;
+  eventName: string;
+  eventDate: string;
+  venue: string | null;
+  tableId: string | null;
+  rsvpStatus: PublicInvitationStatus;
+}
+
 export type PublicRsvpErrorCode =
   | 'not_configured'
   | 'invalid_link'
@@ -83,6 +94,99 @@ export function buildPublicRsvpUrl(slug: string, baseUrl?: string): string {
   const pathname = base.pathname.replace(/\/+$/, '');
   base.pathname = `${pathname}/${encodeURIComponent(slug)}`;
   return base.toString();
+}
+
+function parsePublicInvitation(value: unknown): PublicInvitation {
+  if (!value || typeof value !== 'object') {
+    throw new PublicRsvpError('temporarily_unavailable', 'No pudimos cargar los datos de esta invitación.');
+  }
+  const row = value as Record<string, unknown>;
+  const validStatus = row.rsvpStatus === 'pending' || row.rsvpStatus === 'confirmed' || row.rsvpStatus === 'declined';
+  if (
+    typeof row.guestName !== 'string' || !row.guestName.trim() ||
+    typeof row.eventName !== 'string' || !row.eventName.trim() ||
+    typeof row.eventDate !== 'string' || !Number.isFinite(Date.parse(row.eventDate)) ||
+    (row.venue !== null && typeof row.venue !== 'string') ||
+    (row.tableId !== null && typeof row.tableId !== 'string') ||
+    !validStatus
+  ) {
+    throw new PublicRsvpError('temporarily_unavailable', 'Los datos de esta invitación no tienen un formato válido.');
+  }
+
+  return {
+    guestName: row.guestName,
+    eventName: row.eventName,
+    eventDate: row.eventDate,
+    venue: row.venue as string | null,
+    tableId: row.tableId as string | null,
+    rsvpStatus: row.rsvpStatus as PublicInvitationStatus,
+  };
+}
+
+export async function fetchPublicInvitation(
+  slug: string,
+  options: {
+    baseUrl?: string;
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+  } = {},
+): Promise<PublicInvitation> {
+  if (!isValidInviteSlug(slug)) {
+    throw new PublicRsvpError('invalid_link', 'El enlace de invitación no es válido.');
+  }
+
+  const baseUrl = getPublicBackendUrl(options.baseUrl);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 8000);
+
+  try {
+    const response = await fetchImpl(`${baseUrl}/rsvp/${encodeURIComponent(slug)}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = await response.json() as Record<string, unknown>;
+    } catch {
+      payload = {};
+    }
+
+    const requestId = typeof payload.requestId === 'string' ? payload.requestId : undefined;
+    if (response.status === 404) {
+      throw new PublicRsvpError('not_found', 'Esta invitación ya no está disponible.', undefined, requestId);
+    }
+    if (response.status === 429) {
+      const retry = Number(response.headers.get('retry-after'));
+      throw new PublicRsvpError(
+        'rate_limited',
+        'Recibimos demasiadas consultas. Esperá un momento y volvé a intentar.',
+        Number.isFinite(retry) && retry > 0 ? retry : undefined,
+        requestId,
+      );
+    }
+    if (response.status === 400) {
+      throw new PublicRsvpError('invalid_link', 'El enlace de invitación no es válido.', undefined, requestId);
+    }
+    if (response.status === 502 || response.status === 503 || !response.ok) {
+      throw new PublicRsvpError('temporarily_unavailable', 'No pudimos cargar la invitación. Volvé a intentarlo.', undefined, requestId);
+    }
+    if (payload.ok !== true) {
+      throw new PublicRsvpError('temporarily_unavailable', 'No pudimos cargar los datos de esta invitación.', undefined, requestId);
+    }
+
+    return parsePublicInvitation(payload.invitation);
+  } catch (error) {
+    if (error instanceof PublicRsvpError) throw error;
+    if (controller.signal.aborted) {
+      throw new PublicRsvpError('network_error', 'La carga tardó demasiado. Revisá tu conexión y volvé a intentar.');
+    }
+    throw new PublicRsvpError('network_error', 'No pudimos conectar con el servicio de invitaciones. Revisá tu conexión.');
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function submitPublicRsvp(
