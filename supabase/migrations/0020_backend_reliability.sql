@@ -3,8 +3,7 @@
 -- The private table is never exposed through the Supabase Data API.
 
 create schema if not exists private;
-revoke all on schema private from public, anon, authenticated;
-grant usage on schema private to service_role;
+revoke all on schema private from public, anon, authenticated, service_role;
 
 create table if not exists private.api_rate_limits (
   key_hash text primary key
