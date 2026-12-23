@@ -12,6 +12,7 @@ import { isMockMode } from '../../src/lib/env';
 import { MockProvider, useMockDB } from '../../src/mocks/MockProvider';
 import { LiveProvider, useLiveDB } from '../../src/live/LiveProvider';
 import {
+  canConfirmKioskRsvp,
   filterKioskGuests,
   summarizeKioskGuests,
   type KioskRsvpFilter,
@@ -86,7 +87,7 @@ function KioskLive() {
     [kioskGuests, query, filter],
   );
   const counts = useMemo(() => summarizeKioskGuests(kioskGuests), [kioskGuests]);
-  const canConfirm = eventRole === 'owner' || eventRole === 'manager';
+  const canConfirm = canConfirmKioskRsvp(eventRole);
 
   const handleConfirm = async (guestId: string) => {
     if (!canConfirm || busyGuest) return;
