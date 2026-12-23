@@ -40,3 +40,9 @@ export function filterKioskGuests(
     return haystack.includes(normalizedQuery);
   });
 }
+
+export type KioskEventRole = 'owner' | 'manager' | 'staff';
+
+export function canConfirmKioskRsvp(role: KioskEventRole | null): boolean {
+  return role === 'owner' || role === 'manager';
+}
