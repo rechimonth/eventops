@@ -50,7 +50,7 @@ create table if not exists budget_items (
   event_id uuid references events(id) on delete cascade,
   concept text not null,
   amount numeric(12,2) not null,
-  tax_rate numeric(5,2) default 21.00,
+  tax_rate numeric(5,4) default 0.2100,
   created_at timestamptz default now()
 );
 
