@@ -112,8 +112,11 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       if (!active) return;
       setStorageReady(true);
       if (state.status !== 'enabled') {
+        const recoveryMessage = state.status === 'recovery_required'
+          ? 'Hay datos cifrados y falta la clave original. No se generó otra clave para evitar volverlos irrecuperables.'
+          : 'Los datos reales no se leerán ni escribirán sin cifrado local disponible.';
         setStorageError(
-          `MODO LIVE BLOQUEADO: el cifrado local no está disponible (${state.status}). ${state.message ?? 'Los datos reales no se leerán ni escribirán sin cifrado.'}`.trim(),
+          `MODO LIVE BLOQUEADO: el cifrado local no está disponible (${state.status}). ${state.message ?? recoveryMessage}`.trim(),
         );
         setLoading(false);
         return;
