@@ -65,7 +65,8 @@ La implementación móvil está en `app/` y `src/`. No existe aún un cliente Ta
 | Auditoría | Bitácora de cambios escrita por triggers Postgres; diffs redactados para no exponer nombres, teléfonos, dietas, slugs RSVP ni tokens QR; viaja al espejo local por pull (pull-only) |
 | Seating Plan | Plano de mesas M1/M2/M3 con ocupación visible, capacidad validada y asignación/movimiento persistente por invitado; sigue siendo selección táctil, no drag-and-drop libre |
 | Boundary Manager | 3 respuestas diplomáticas ante familiares/proveedores difíciles |
-| RSVP público | Ruta `app/rsvp/[slug]` sin inicio de sesión, POST al backend con capability individual, estados 429/503 y confirmación solo tras respuesta exitosa. El organizador puede compartir el enlace desde la ficha del invitado |\n| WhatsApp | El envío automático y la recepción de mensajes siguen sin estar implementados |
+| RSVP público | Ruta `app/rsvp/[slug]` sin inicio de sesión, POST al backend con capability individual, estados 429/503 y confirmación solo tras respuesta exitosa. El organizador puede compartir el enlace desde la ficha del invitado |
+| WhatsApp | El envío automático y la recepción de mensajes siguen sin estar implementados |
 
 ## Próximos objetivos de arquitectura
 
@@ -147,7 +148,7 @@ Variables adicionales de backend: `TRUST_PROXY_HOPS` y `RATE_LIMIT_HASH_SECRET`.
 ## Experiencia frontend (etapa 3)
 
 ### Confirmación RSVP sin cuenta
-La ruta pública `/rsvp/:slug` permite a un invitado confirmar o declinar asistencia sin crear una cuenta. El slug individual es una capability URL-safe; la pantalla no lista ni consulta invitados, no expone teléfonos y no lee datos de otros eventos. El backend valida la capability, aplica el rate limit compartido y registra el estado mediante `rsvp_by_slug()`.
+La ruta pública `/rsvp/:slug` permite a un invitado ver su invitación y confirmar o declinar asistencia sin crear una cuenta. El slug individual es una capability URL-safe. `GET /rsvp/:slug` consulta `guest_invitation_by_slug()` y devuelve solo seis campos allowlist: nombre del invitado, nombre/fecha/lugar del evento, mesa y estado RSVP. La función `SECURITY DEFINER` es ejecutable únicamente por `service_role`; el cliente no obtiene acceso a las tablas `guests` o `events`. No se exponen teléfonos, dietas, slug, QR, presupuesto, cronograma ni auditoría. `POST /rsvp` registra el estado mediante `rsvp_by_slug()`.
 
 La pantalla muestra una confirmación únicamente cuando el backend responde correctamente. Los errores 404, 429 y 502/503 se traducen a mensajes seguros; un timeout o una desconexión nunca se presenta como una confirmación exitosa.
 
@@ -167,11 +168,11 @@ La interfaz actual es táctil/accesible (selección de mesa y acción por invita
 - El kiosk de evento completo aún no recupera un evento público ni un conjunto filtrado de invitados; permanece como demo explícita. El nuevo RSVP individual es el flujo real público.
 - Álbum y subida de fotos siguen siendo un placeholder: no se habilitó Storage ni una política de carga moderada.
 - WhatsApp no envía mensajes; solo existe el conteo de pendientes de RSVP.
-- La vista pública no muestra todavía nombre/fecha/venue ni mesa asignada; para eso hace falta un endpoint de lectura con acceso por capability que devuelva solo los datos permitidos de una invitación.
+- El kiosk general del evento aún no reemplaza el enlace individual: no hay una pantalla pública para explorar un conjunto filtrado de invitados.
 
 ## Estado de lanzamiento
 
-Esta rama es una candidata de integración, no una versión de producción. Antes de publicar: configurar un EAS projectId real y `EXPO_TOKEN`, compilar Android con `EXPO_PUBLIC_USE_MOCKS=false`, aplicar migraciones en Supabase staging, validar dos tenants y roles reales, y revisar la política de cifrado para web. El webhook de Mercado Pago almacena notificaciones verificadas como `verified_unmapped`; no concede suscripciones ni acceso hasta completar el mapeo de producto/tenant. Las migraciones `0018` y `0019` normalizan alícuotas de IVA a fracciones y eliminan PII/capabilities de la bitácora histórica y futura. La migración `0020` crea el rate limiter compartido y el RPC de readiness; debe aplicarse también en Supabase staging antes de desplegar el nuevo backend.
+Esta rama es una candidata de integración, no una versión de producción. Antes de publicar: configurar un EAS projectId real y `EXPO_TOKEN`, compilar Android con `EXPO_PUBLIC_USE_MOCKS=false`, aplicar migraciones en Supabase staging, validar dos tenants y roles reales, y revisar la política de cifrado para web. El webhook de Mercado Pago almacena notificaciones verificadas como `verified_unmapped`; no concede suscripciones ni acceso hasta completar el mapeo de producto/tenant. Las migraciones `0018` y `0019` normalizan alícuotas de IVA a fracciones y eliminan PII/capabilities de la bitácora histórica y futura. La migración `0020` crea el rate limiter compartido y el RPC de readiness; la `0021` agrega lectura pública de la invitación por capability con una lista cerrada de columnas. Ambas deben aplicarse en Supabase staging antes de desplegar el backend.
 
 ## Scripts
 
