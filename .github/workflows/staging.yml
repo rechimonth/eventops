@@ -1,0 +1,91 @@
+name: EventOps staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply_supabase_migrations:
+        description: "Aplicar las migraciones pendientes al Supabase de staging. Por defecto solo hace dry-run."
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eventops-staging
+  cancel-in-progress: false
+
+jobs:
+  staging:
+    name: Validate staging, migrate preview and build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+      EAS_PROJECT_ID: ${{ vars.EAS_PROJECT_ID }}
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_DB_PASSWORD_STAGING: ${{ secrets.SUPABASE_DB_PASSWORD_STAGING }}
+      SUPABASE_STAGING_PROJECT_REF: ${{ vars.SUPABASE_STAGING_PROJECT_REF }}
+      SUPABASE_PRODUCTION_PROJECT_REF: ${{ vars.SUPABASE_PRODUCTION_PROJECT_REF }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install exact lockfile dependencies
+        run: npm ci --no-audit --no-fund --legacy-peer-deps
+
+      - name: Run full release-candidate verification
+        run: |
+          npm run test:logic
+          npm run test:rls
+          npm run test:lww
+          npm run test:sync:pg
+          npm run test:sync:wm
+          npm run typecheck
+          npm run preflight:staging
+          npm run test:staging-preflight
+
+      - name: Require EAS credentials and project linkage
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$EXPO_TOKEN" || { echo "::error::Configure the EXPO_TOKEN GitHub secret."; exit 1; }
+          test -n "$EAS_PROJECT_ID" || { echo "::error::Configure the EAS_PROJECT_ID GitHub Actions variable with the real Expo project UUID."; exit 1; }
+          npx --yes eas-cli@28.5.0 project:info
+
+      - name: Validate real Supabase variables in EAS preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --yes eas-cli@28.5.0 env:exec preview "EAS_PROJECT_ID=$EAS_PROJECT_ID node scripts/staging-preflight.mjs --require-live" --non-interactive
+
+      - name: Verify the target is staging and preview pending migrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SUPABASE_ACCESS_TOKEN" || { echo "::error::Configure the SUPABASE_ACCESS_TOKEN GitHub secret."; exit 1; }
+          test -n "$SUPABASE_DB_PASSWORD_STAGING" || { echo "::error::Configure the SUPABASE_DB_PASSWORD_STAGING GitHub secret."; exit 1; }
+          test -n "$SUPABASE_STAGING_PROJECT_REF" || { echo "::error::Configure the SUPABASE_STAGING_PROJECT_REF GitHub Actions variable."; exit 1; }
+          test -n "$SUPABASE_PRODUCTION_PROJECT_REF" || { echo "::error::Configure SUPABASE_PRODUCTION_PROJECT_REF so the workflow can reject production."; exit 1; }
+          if [ "$SUPABASE_STAGING_PROJECT_REF" = "$SUPABASE_PRODUCTION_PROJECT_REF" ]; then
+            echo "::error::The staging Supabase project ref equals the production project ref. Refusing to continue."
+            exit 1
+          fi
+          npx --yes supabase@latest init
+          npx --yes supabase@latest db push --dry-run --remote="$SUPABASE_STAGING_PROJECT_REF" --password "$SUPABASE_DB_PASSWORD_STAGING"
+
+      - name: Apply pending migrations to staging (explicit opt-in only)
+        if: inputs.apply_supabase_migrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --yes supabase@latest db push --remote="$SUPABASE_STAGING_PROJECT_REF" --password "$SUPABASE_DB_PASSWORD_STAGING" --yes
+
+      - name: Build the real Android staging APK
+        run: npx --yes eas-cli@28.5.0 build --platform android --profile staging --non-interactive --wait --message "EventOps staging ${GITHUB_SHA}"
