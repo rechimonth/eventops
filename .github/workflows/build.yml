@@ -27,6 +27,8 @@ jobs:
         run: npm run build:server
       - name: Validate production container build
         run: docker build --tag eventops-backend:ci .
+      - name: Smoke-test backend container runtime
+        run: bash scripts/smoke-backend-container.sh
 
   rls-pg:
     runs-on: ubuntu-latest
