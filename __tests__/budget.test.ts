@@ -13,7 +13,13 @@ test('centavos exactos: 0.1 no deja float espurio', () => {
 
 test('monto negativo rechaza', () => {
   expect(() => quoteWithShadow(-5)).toThrow(RangeError);
-  expect(() => quoteWithShadow(100, 21)).toThrow(RangeError);
+  expect(() => quoteWithShadow(100, 1.01)).toThrow(RangeError);
+});
+
+test('sumBudget acepta filas legacy en porcentaje y las normaliza antes de calcular', () => {
+  const t = sumBudget([{ amount: 1000, taxRate: 21 }, { amount: 500, taxRate: 10.5 }]);
+  expect(t.tax).toBe(262.5);
+  expect(t.total).toBe(1000 + 210 + 200 + 500 + 52.5 + 100);
 });
 
 test('sumBudget acumula', () => {
