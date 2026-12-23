@@ -421,6 +421,73 @@ export function createApp(deps: AppDeps): express.Express {
     }
   });
 
+  // Public capability read: only an individual invite slug can reveal
+  // the minimal guest-facing event details. The database RPC itself returns
+  // an explicit allowlist and is executable only by service_role.
+  app.get('/rsvp/:slug', limiter('rsvp-read', 30), async (req: Request, res: Response) => {
+    const slug = req.params.slug;
+    if (!slug || !/^[A-Za-z0-9_-]{8,64}$/.test(slug)) {
+      return void res.status(400).json({ ok: false, error: 'invalid_invitation', requestId: res.locals.requestId });
+    }
+
+    try {
+      const { data, error } = await serviceClient().rpc('guest_invitation_by_slug', {
+        p_slug: slug,
+      });
+      if (error) throw new Error('PUBLIC_INVITATION_LOOKUP_FAILED');
+
+      const row = Array.isArray(data) ? data[0] : data;
+      if (!row || typeof row !== 'object') {
+        return void res.status(404).json({ ok: false, error: 'invitation_not_found', requestId: res.locals.requestId });
+      }
+
+      const candidate = row as Record<string, unknown>;
+      const guestName = candidate.guest_name;
+      const eventName = candidate.event_name;
+      const eventDate = candidate.event_date;
+      const venue = candidate.venue;
+      const tableId = candidate.table_id;
+      const rsvpStatus = candidate.rsvp_status;
+      if (
+        typeof guestName !== 'string' || !guestName ||
+        typeof eventName !== 'string' || !eventName ||
+        typeof eventDate !== 'string' || !Number.isFinite(Date.parse(eventDate)) ||
+        (venue !== null && typeof venue !== 'string') ||
+        (tableId !== null && typeof tableId !== 'string') ||
+        !['pending', 'confirmed', 'declined'].includes(String(rsvpStatus))
+      ) {
+        logSafely(logger, {
+          level: 'error',
+          event: 'public_invitation.invalid_record',
+          requestId: res.locals.requestId,
+        });
+        return void res.status(503).json({ ok: false, error: 'invitation_temporarily_unavailable', requestId: res.locals.requestId });
+      }
+
+      // Do not spread the database response: never forward additional columns
+      // if the database function changes in the future.
+      return void res.status(200).json({
+        ok: true,
+        invitation: {
+          guestName,
+          eventName,
+          eventDate,
+          venue,
+          tableId,
+          rsvpStatus,
+        },
+        requestId: res.locals.requestId,
+      });
+    } catch {
+      logSafely(logger, {
+        level: 'error',
+        event: 'public_invitation.lookup_failed',
+        requestId: res.locals.requestId,
+      });
+      return void res.status(503).json({ ok: false, error: 'invitation_temporarily_unavailable', requestId: res.locals.requestId });
+    }
+  });
+
   app.post('/rsvp', limiter('rsvp', 20), async (req: Request, res: Response) => {
     const { slug, status, dietary } = req.body as {
       slug?: string;
