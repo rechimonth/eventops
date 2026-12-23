@@ -41,6 +41,7 @@
 - [Backend](#backend)
 - [Pruebas y calidad](#pruebas-y-calidad)
 - [Seguridad y protección de datos](#seguridad-y-protección-de-datos)
+- [Backup y restauración local](docs/LOCAL_BACKUP.md)
 - [Limitaciones conocidas](#limitaciones-conocidas)
 - [Documentación](#documentación)
 
@@ -280,7 +281,9 @@ En builds nativos con la inicialización de cifrado disponible:
 
 **Código de recuperación:** el owner puede exportar desde Mission Control un código de alta entropía que contiene la clave AES-256 local. Si una base/outbox cifrada sigue presente pero la clave de SecureStore falta o está corrupta, la pantalla de bloqueo permite importar el código. La app prueba primero que autentique un sobre AES-GCM local; solo después lo guarda en SecureStore. Un código incorrecto no reemplaza la clave ni modifica los datos. Consultá [Recuperación de clave local](docs/KEY_RECOVERY.md).
 
-**Límites importantes:** el código es un secreto equivalente a la clave maestra local; debe guardarse fuera de la app en un gestor de contraseñas o soporte protegido. Quien lo obtenga junto con el ciphertext correspondiente puede descifrarlo. SecureStore no garantiza conservar sus valores después de desinstalar o borrar los datos de la aplicación. EventOps todavía no implementa una herramienta integrada para exportar/importar el archivo SQLite ni las colas. Por eso, la recuperación entre dispositivos requiere tener una copia intacta de esos datos y el código exportado previamente. Si solo se perdió la clave y no se guardó el código, el ciphertext no puede recuperarse.
+**Backup local:** EventOps ahora dispone de un flujo Android para exportar un archivo lógico `.eobak` cifrado con AES-256-GCM y restaurar SQLite/WatermelonDB, estados de sync, tombstones, cursor y colas/cachés del tenant. El archivo exige el mismo owner, código de recuperación y versión de schema. La importación no cambia Supabase. Guía: [Backup y restauración local](docs/LOCAL_BACKUP.md).
+
+**Límites importantes:** el código es un secreto equivalente a la clave maestra local; debe guardarse fuera de la app en un gestor de contraseñas o soporte protegido. Quien lo obtenga junto con el backup puede descifrarlo. SecureStore no garantiza conservar sus valores después de desinstalar o borrar los datos de la aplicación. El backup lógico está limitado a 20 MiB de contenido y schema idéntico; no incluye tokens de autenticación, medios externos ni datos remotos. La matriz física en Android todavía debe completarse en un dispositivo real.
 
 Expo Go, web y entornos de pruebas pueden no inicializar el cifrado nativo. El panel advierte cuando el almacenamiento no está cifrado; esos entornos no deben usarse para datos reales.
 
@@ -310,6 +313,7 @@ Las siguientes tareas no deben confundirse con funcionalidades terminadas:
 
 - [Validación de Android físico](docs/ANDROID_DEVICE_VALIDATION.md)
 - [Exportación y recuperación de clave local](docs/KEY_RECOVERY.md)
+- [Backup y restauración local](docs/LOCAL_BACKUP.md)
 - [Pull request de integración — release candidate](https://github.com/rechimonth/eventops/pull/1)
 - [Código fuente](https://github.com/rechimonth/eventops)
 - [GitHub Actions](https://github.com/rechimonth/eventops/actions)
