@@ -23,8 +23,8 @@ begin
 end $$;
 
 -- Lectura: A solo ve sus 2 eventos y sus filas hijas.
-do $$
-declare n int;
+do $
+declare n int; payload jsonb;
 begin
   select count(*) into n from public.events;
   if n <> 2 then raise exception 'A: esperaba 2 eventos propios, vio %', n; end if;
@@ -53,6 +53,30 @@ begin
 
   select count(*) into n from public.audit_logs;
   if n < 1 then raise exception 'A: no ve sus propios audit_logs'; end if;
+
+  -- La bitácora es visible para miembros, por lo que no debe exponer
+  -- capabilities públicas ni PII de guests/providers.
+
+  select diff -> 'new' into payload
+    from public.audit_logs
+   where entity = 'guests'
+     and entity_id = 'a1000000-0000-0000-0000-000000000001'
+     and action = 'INSERT'
+   order by created_at desc limit 1;
+  if payload is null or payload ? 'invite_slug' or payload ? 'full_name'
+     or payload ? 'phone' or payload ? 'dietary' then
+    raise exception 'A: audit log expone PII o invite_slug de guests';
+  end if;
+
+  select diff -> 'new' into payload
+    from public.audit_logs
+   where entity = 'providers'
+     and entity_id = 'a2000000-0000-0000-0000-000000000001'
+     and action = 'INSERT'
+   order by created_at desc limit 1;
+  if payload is null or payload ? 'qr_token' or payload ? 'phone' then
+    raise exception 'A: audit log expone QR capability o teléfono de providers';
+  end if;
 
   select count(*) into n
   from public.audit_logs a
