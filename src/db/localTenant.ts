@@ -21,6 +21,7 @@ import { RETRY_QUEUE_KEY, RETRY_DEAD_KEY } from '../sync/RetryQueue';
 import { MEMBERS_OUTBOX_KEY, MEMBERS_OUTBOX_DEAD_KEY } from '../lib/membersOutbox';
 import { PENDING_INVITE_KEY } from '../lib/pendingInvite';
 import { MEMBERS_CACHE_PREFIX } from '../lib/membersCache';
+import { withLocalStorageMutation } from './localMaintenance';
 
 export const LAST_USER_KEY = '@eventops/last-user-id';
 
@@ -78,23 +79,25 @@ export interface WipeResult {
 
 /** Purga el rastro del inquilino anterior: base local + claves de AsyncStorage. */
 export async function wipeLocalTenantData(deps: TenantWipeDeps): Promise<WipeResult> {
-  const existing = await deps.allKeys();
-  const targets = new Set<string>(TENANT_STORAGE_KEYS);
-  for (const key of existing) {
-    if (TENANT_STORAGE_PREFIXES.some((prefix) => key.startsWith(prefix))) targets.add(key);
-  }
+  return withLocalStorageMutation(async () => {
+    const existing = await deps.allKeys();
+    const targets = new Set<string>(TENANT_STORAGE_KEYS);
+    for (const key of existing) {
+      if (TENANT_STORAGE_PREFIXES.some((prefix) => key.startsWith(prefix))) targets.add(key);
+    }
 
-  const removedKeys: string[] = [];
-  for (const key of targets) {
-    await deps.removeItem(key);
-    removedKeys.push(key);
-  }
+    const removedKeys: string[] = [];
+    for (const key of targets) {
+      await deps.removeItem(key);
+      removedKeys.push(key);
+    }
 
-  // Primero las colas y la caché: si el reset de la base fallara, el siguiente
-  // login reintenta el borrado igual (la decisión depende del usuario guardado,
-  // que recién se escribe al final).
-  await deps.resetDatabase();
-  return { removedKeys, dbReset: true };
+    // Primero las colas y la caché: si el reset de la base fallara, el siguiente
+    // login reintenta el borrado igual (la decisión depende del usuario guardado,
+    // que recién se escribe al final).
+    await deps.resetDatabase();
+    return { removedKeys, dbReset: true };
+  });
 }
 
 /**
