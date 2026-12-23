@@ -30,7 +30,7 @@ interface RawCollection {
   prepareCreateFromDirtyRaw(raw: Record<string, unknown>): unknown;
 }
 
-interface LocalDatabase extends Database {
+type LocalDatabase = Omit<Database, 'get' | 'adapter'> & {
   get(table: string): RawCollection;
   adapter: Database['adapter'] & {
     getDeletedRecords(table: string): Promise<string[]>;
@@ -41,10 +41,10 @@ interface LocalDatabase extends Database {
 }
 
 interface LocalAsyncStorage extends EncryptedDataStore {
-  getAllKeys(): Promise<string[]>;
+  getAllKeys(): Promise<readonly string[]>;
   multiSet(entries: Array<[string, string]>): Promise<void>;
   multiRemove(keys: string[]): Promise<void>;
-}
+};
 
 interface RawLocalSnapshot {
   schemaVersion: number;
