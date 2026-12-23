@@ -66,6 +66,7 @@ La implementación móvil está en `app/` y `src/`. No existe aún un cliente Ta
 | Seating Plan | Plano de mesas M1/M2/M3 con ocupación visible, capacidad validada y asignación/movimiento persistente por invitado; sigue siendo selección táctil, no drag-and-drop libre |
 | Boundary Manager | 3 respuestas diplomáticas ante familiares/proveedores difíciles |
 | RSVP público | Ruta `app/rsvp/[slug]` sin inicio de sesión, POST al backend con capability individual, estados 429/503 y confirmación solo tras respuesta exitosa. El organizador puede compartir el enlace desde la ficha del invitado |
+| Kiosk live | Panel offline-first con invitados del evento activo, búsqueda, filtros y contadores RSVP; solo miembros validados pueden verlo, staff es lectura y owner/manager puede confirmar |
 | WhatsApp | El envío automático y la recepción de mensajes siguen sin estar implementados |
 
 ## Próximos objetivos de arquitectura
@@ -159,16 +160,24 @@ Desde la gestión de invitados, owner/manager puede compartir el enlace individu
 
 No se deben poner tokens de Supabase ni service-role keys en estas variables.
 
+### Kiosk live para el equipo del evento
+
+La ruta `/(guest)/kiosk` ya no devuelve un placeholder en modo live. Usa `LiveProvider` y el evento seleccionado, muestra nombre/fecha/lugar, invitados, mesa, nota alimentaria y estado RSVP. Incluye búsqueda por nombre o mesa, filtros por estado y contadores en vivo. La lectura funciona desde la base local offline-first del usuario y sincroniza a través del motor existente.
+
+El acceso live requiere que `LiveProvider` valide un rol de miembro del evento. Owner y manager pueden confirmar asistentes; staff solo tiene lectura. No se muestran presupuesto ni cronograma. El modo mock sigue disponible, explícitamente marcado como demo local.
+
+Esto no es una pantalla pública anónima para mostrar el listado completo de invitados. Los asistentes sin cuenta reciben únicamente sus propios datos a través del link individual `/rsvp/:slug`.
+
 ### Seating planner con capacidad
 El plano se integra al panel live del organizador. Muestra ocupación y lugares disponibles de las mesas predefinidas, permite seleccionar una mesa y asignar/mover invitados; la operación se persiste en WatermelonDB y luego sincroniza. La capa de dominio impide asignar invitados desconocidos o sobrepasar la capacidad de las mesas conocidas.
 
 La interfaz actual es táctil/accesible (selección de mesa y acción por invitado); no implementa todavía drag-and-drop libre, mesas personalizadas ni posiciones editables. Para esas capacidades hace falta definir y persistir el layout de salón, no solo el `table_id` de cada invitado.
 
 ### Límites funcionales que siguen abiertos
-- El kiosk de evento completo aún no recupera un evento público ni un conjunto filtrado de invitados; permanece como demo explícita. El nuevo RSVP individual es el flujo real público.
+- No existe un kiosk público anónimo que revele el listado completo de invitados; se evita exponer datos de todo el evento mediante un link compartido. Los asistentes sin cuenta usan su invitación individual.
 - Álbum y subida de fotos siguen siendo un placeholder: no se habilitó Storage ni una política de carga moderada.
 - WhatsApp no envía mensajes; solo existe el conteo de pendientes de RSVP.
-- El kiosk general del evento aún no reemplaza el enlace individual: no hay una pantalla pública para explorar un conjunto filtrado de invitados.
+
 
 ## Estado de lanzamiento
 
