@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <strong>Un ERP de logística para bodas y eventos masivos: Gantt en tiempo real, check-in de proveedores por QR y presupuestos con imprevistos, funcionando sin Wi-Fi en el salón.</strong>
+  <strong>Prototipo móvil de logística de eventos con base offline-first: invitados, proveedores, presupuestos, cronograma y control de accesos.</strong>
 </p>
 
 <p align="center">
@@ -29,43 +29,53 @@ $env:EXPO_PUBLIC_USE_MOCKS = "true"
 npx expo start
 ```
 
-Con `EXPO_PUBLIC_USE_MOCKS=true` la app usa datos locales (15 invitados, 3 proveedores, Gantt demo). Sin Supabase, sin keys, sin red. Escanea el QR con Expo Go.
+Con `EXPO_PUBLIC_USE_MOCKS=true` la app usa datos de demostración (15 invitados, 3 proveedores y Gantt demo). No requiere Supabase ni claves. En Expo Go los datos LokiJS de demo son volátiles; no uses este modo para datos reales.
 
-## Arquitectura
+## Arquitectura actual
 
 ```mermaid
-flowchart LR
-    UI[React Native + Expo\nZen / Mission Control / Kiosk] <--> STORE[Zustand\nmodo + rol + sync UI]
-    UI <--> WM[WatermelonDB\ncaché local + retry queue]
-    WM <-->|pull/push · LWW por updated_at| SB[(Supabase · SSOT\nEvents · Guests · Providers\nBudget · Timeline · AuditLogs)]
-    UI -->|fetch/POST| AI[Microservicios Node.js\nBoundary · Scraper · RSVP chase\nGroq Llama 3 8B]
-    AI --> SB
-    LAND[Landing invitación web\ncountdown · mapa · RSVP] --> SB
+flowchart TD
+    UI["React Native + Expo Router"] --> LIVE["LiveProvider / repositorio"]
+    UI --> MOCK["MockProvider (demo explícita)"]
+    LIVE --> LOCAL["WatermelonDB · SQLite Android / IndexedDB web"]
+    LOCAL <--> SYNC["Motor de sincronización · cursor · lotes · LWW"]
+    SYNC <--> SB["Supabase · Postgres · Auth · RLS"]
+    UI --> API["Express · JWT"]
+    API --> AI["Groq · funciones IA"]
+    API --> MP["Webhook Mercado Pago · inbox verificado"]
 ```
+
+La implementación móvil está en `app/` y `src/`. No existe aún un cliente Tauri/desktop independiente ni una carpeta `apps/mobile`; `packages/core-logic` contiene por ahora el contrato `IStorageProvider`, no una biblioteca de negocio completa compartida.
 
 ## El diferencial: red hostil por diseño
 
-**Problema 1 — el build local moría por timeout.** El `npm install` de Expo no terminaba con red inestable. Solución: `scripts/setup.ps1` resiliente (caché agresivo, 3 reintentos, fallback pnpm/yarn) + **CI que compila por nosotros**: `.github/workflows/build.yml` (`npm ci` → `test:logic` → `typecheck` → `eas build preview`). Solo hace falta red para `git push`.
+**CI y builds.** GitHub Actions ejecuta instalación, pruebas de lógica, RLS, LWW, sincronización y TypeScript. El job EAS solo se ejecuta en `main` y requiere `EXPO_TOKEN`; si falta, el APK/AAB no se construye. El perfil `preview` tiene mocks activados y sirve para QA, no para validar backend real.
 
-**Problema 2 — el Wi-Fi del salón falla el día del evento.** Solución offline-first real: WatermelonDB como fuente local, **prohibido el DELETE** (soft delete `is_deleted`), conflictos **Last-Write-Wins** por `updated_at`, y **dead-letter queue con exponential backoff** (3 min · 2ⁿ, 24 intentos). Semáforo en UI: 🟢 Sincronizado · 🟡 Guardado Local · 🔴 Error de Sync. La sesión de Supabase se persiste en AsyncStorage: reiniciar la app no expulsa al usuario (antes GoTrue caía a memoria en React Native y el arranque sin red pedía login).
+**Operación sin conexión.** En Android nativo, WatermelonDB/SQLite es la base local; Supabase es la fuente remota al sincronizar. Las bajas se propagan como tombstones `is_deleted`, los conflictos usan `last_write_at` y `updated_at` de servidor, y la cola tiene backoff exponencial de 3 minutos, tope de 30 minutos y 16 intentos antes de cuarentena. La sesión se guarda con SecureStore en builds nativos. Web/Expo Go no se deben usar con datos reales hasta cerrar la estrategia de cifrado de clave local.
 
 ## Módulos
 
 | Módulo | Qué hace |
 |---|---|
-| Logistics Engine | Gantt que recalcula dependientes y marca colisiones; si maquillaje +30 min, avisa al fotógrafo |
+| Logistics Engine | Motor local que recalcula dependencias y detecta colisiones. La notificación real a proveedores todavía no está conectada |
 | Shadow Budgeting | +20 % imprevistos + IVA real por gasto (`src/logistics/budget.ts`) |
 | QR Check-in | Proveedores avanzan `pending → … → load_in → live → load_out → done`; escribe en WatermelonDB (offline-first) y `late`/`cancelled` no se reinician |
 | Cotizador Inverso | Briefing estandarizado (texto + PDF + link) que obliga al proveedor a responder si entra en presupuesto |
 | Info Diet | Roles: presupuesto y timeline interno ocultos a familia/invitados |
 | Auditoría | Bitácora de cada alta/edición/baja escrita por triggers en Postgres; viaja al espejo local por pull (pull-only) y se consulta sin red |
-| Seating Plan | Asignación a mesas con control de sobrecupo (misma data en nativo y web) |
+| Seating Plan | MVP de asignación por toque y control básico de capacidad; drag-and-drop y editor visual siguen pendientes |
 | Boundary Manager | 3 respuestas diplomáticas ante familiares/proveedores difíciles |
-| WhatsApp Ops | Persigue RSVP pendientes; `"Voy, soy celíaco"` → DB vía `POST /rsvp` |
+| RSVP / WhatsApp | El endpoint registra confirmaciones por slug y el panel cuenta pendientes. El envío automático por WhatsApp y la recepción de mensajes no están implementados |
 
-## Monorepo desktop (roadmap)
+## Próximos objetivos de arquitectura
 
-`apps/mobile` (Expo, actual) · `apps/desktop` (Vite + React + Tauri) · `packages/core-logic` (`syncEngine`, `dataClient`, `budget`, `gantt` compartidos al 100 %). El Dashboard consume `IStorageProvider` sin saber si corre en Android o Windows — ver `packages/core-logic/src/IStorageProvider.ts`.
+- Extraer lógica de dominio probada a `packages/core-logic` y completar adaptadores reales de almacenamiento.
+- Crear un cliente web/desktop solo después de definir cifrado local, autenticación y sincronización multi-dispositivo.
+- Completar el Kiosk público, álbum de fotos y automatizaciones de mensajería; hoy son parciales o placeholders.
+
+## Estado de lanzamiento
+
+Esta rama es una candidata de integración, no una versión de producción. Antes de publicar: configurar un EAS projectId real y `EXPO_TOKEN`, compilar Android con `EXPO_PUBLIC_USE_MOCKS=false`, aplicar migraciones en Supabase staging, validar dos tenants y roles reales, y revisar la política de cifrado para web. El webhook de Mercado Pago almacena notificaciones verificadas como `verified_unmapped`; no concede suscripciones ni acceso hasta completar el mapeo de producto/tenant.
 
 ## Scripts
 
