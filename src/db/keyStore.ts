@@ -29,6 +29,37 @@ import { resolveSecureStore, secureKeyFor, type SecureKVStore } from '../lib/sec
 
 export const FIELD_KEY_ID = '@eventops/db-field-key-v1';
 export const FIELD_RECOVERY_PREFIX = 'eventops-recovery-v1:';
+export const LOCAL_BACKUP_AAD = aadFor('eventops_local_backup', 'v1');
+
+/** Cifra el documento completo del backup con la misma clave protegida por SecureStore. */
+export function sealPortableBackupPayload(plaintext: string): string {
+  const cipher = getFieldCipher();
+  if (!cipher || state.status !== 'enabled') {
+    throw new Error('El cifrado local debe estar habilitado para crear un backup');
+  }
+  return cipher.seal(plaintext, LOCAL_BACKUP_AAD);
+}
+
+/**
+ * Abre un backup usando el código de recuperación sin guardar ni reemplazar
+ * todavía la clave de SecureStore. Permite validar usuario y contenido antes
+ * de alterar los datos del dispositivo.
+ */
+export function openPortableBackupWithRecoveryCode(
+  recoveryCode: string,
+  envelope: string,
+): string {
+  const match = typeof recoveryCode === 'string'
+    ? /^eventops-recovery-v1:([0-9a-f]{64})$/i.exec(recoveryCode.trim())
+    : null;
+  if (!match) throw new Error('Código de recuperación inválido o con formato desconocido');
+  const key = keyFromHex(match[1]);
+  if (!key) throw new Error('Código de recuperación inválido');
+  const random = resolveCryptoRandom();
+  if (!random) throw new Error('No hay una fuente aleatoria segura disponible');
+  return createFieldCipher(key, random).open(envelope, LOCAL_BACKUP_AAD);
+}
+
 
 export interface EncryptedDataProbe {
   table: string;
