@@ -144,15 +144,32 @@ export function createApp(deps: AppDeps): express.Express {
     next();
   });
 
-  // CORS solo para la landing pública (el móvil/RN no necesita CORS).
+  // CORS solo para orígenes explícitos de la landing. Las llamadas JSON
+  // cross-origin necesitan una respuesta de preflight completa (métodos y
+  // headers); no se devuelve 204 abierto a cualquier Origin.
   app.use((req: Request, res: Response, next: NextFunction) => {
     const origin = req.headers.origin;
     const allowed = (deps.landingOrigin ?? '')
       .split(',')
-      .map((s) => s.trim())
+      .map((value) => value.trim())
       .filter(Boolean);
-    if (origin && allowed.includes(origin)) res.setHeader('Access-Control-Allow-Origin', origin);
-    if (req.method === 'OPTIONS') return void res.sendStatus(204);
+    const originAllowed = typeof origin === 'string' && allowed.includes(origin);
+
+    if (originAllowed) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Authorization, Content-Type, X-Request-Id, X-Signature',
+      );
+      res.setHeader('Access-Control-Max-Age', '600');
+    }
+
+    if (req.method === 'OPTIONS') {
+      if (origin && !originAllowed) return void res.sendStatus(403);
+      return void res.sendStatus(204);
+    }
     next();
   });
 
