@@ -15,6 +15,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { isMemberRole } from './team';
 import type { EventMember } from './members';
 import { classifySyncError } from '../sync/syncErrors';
+import { withLocalStorageMutation } from '../db/localMaintenance';
 
 const SNAPSHOT_VERSION = 1;
 export const MEMBERS_CACHE_PREFIX = '@eventops/members-cache/';
@@ -93,7 +94,7 @@ export async function saveMembersSnapshot(
   const id = typeof eventId === 'string' ? eventId.trim() : '';
   if (!id) return false;
   try {
-    await AsyncStorage.setItem(membersCacheKey(id), serializeMembersSnapshot(members, savedAt));
+    await withLocalStorageMutation(() => AsyncStorage.setItem(membersCacheKey(id), serializeMembersSnapshot(members, savedAt)));
     return true;
   } catch {
     return false;
@@ -114,7 +115,7 @@ export async function clearMembersSnapshot(eventId: string): Promise<void> {
   const id = typeof eventId === 'string' ? eventId.trim() : '';
   if (!id) return;
   try {
-    await AsyncStorage.removeItem(membersCacheKey(id));
+    await withLocalStorageMutation(() => AsyncStorage.removeItem(membersCacheKey(id)));
   } catch {
     // best-effort
   }
