@@ -59,6 +59,7 @@ function fakeUserClient(opts: {
 
 function fakeServiceClient(opts: {
   rsvpResult: { data: unknown; error: unknown };
+  invitationResult?: { data: unknown; error: unknown };
   insertError?: unknown;
 }): FakeServiceClient {
   const used: string[] = [];
@@ -67,6 +68,9 @@ function fakeServiceClient(opts: {
     rpc(functionName: string) {
       used.push(`rpc:${functionName}`);
       if (functionName === 'backend_healthcheck') return Promise.resolve({ data: true, error: null });
+      if (functionName === 'guest_invitation_by_slug') {
+        return Promise.resolve(opts.invitationResult ?? { data: [], error: null });
+      }
       return Promise.resolve(opts.rsvpResult);
     },
     from(table: string) {
@@ -98,6 +102,8 @@ async function withServer(
     rsvpResult?: { data: unknown; error: unknown };
     webhookInsertError?: unknown;
     paymentResource?: Record<string, unknown>;
+    invitation?: Record<string, unknown> | null;
+    invitationError?: unknown;
     landingOrigin?: string;
     rateLimitAllowed?: boolean;
     rateLimitFailure?: boolean;
@@ -112,6 +118,9 @@ async function withServer(
   });
   const serviceClient = fakeServiceClient({
     rsvpResult: opts.rsvpResult ?? { data: 1, error: null },
+    invitationResult: opts.invitationError
+      ? { data: null, error: opts.invitationError }
+      : { data: opts.invitation ? [opts.invitation] : [], error: null },
     insertError: opts.webhookInsertError,
   });
   let serviceCreations = 0;
@@ -319,6 +328,78 @@ describe('backend health and shared rate limiting', () => {
       expect(h.rateLimitHashes[0]).toMatch(/^[a-f0-9]{64}$/);
       expect(h.rateLimitHashes[0]).toBe(h.rateLimitHashes[1]);
       expect(h.rateLimitHashes[0]).not.toContain('127.0.0.1');
+    });
+  });
+});
+
+
+describe('public invitation read: capability-scoped allowlist', () => {
+  const guestInvite = {
+    guest_name: 'Invitada Demo',
+    event_name: 'Evento Demo',
+    event_date: '2027-04-10T18:00:00.000Z',
+    venue: 'Salón del Parque',
+    table_id: 'M2',
+    rsvp_status: 'confirmed',
+    phone: '+54 11 5555 1234',
+    dietary: 'dato privado',
+    invite_slug: 'secret-capability-must-not-be-forwarded',
+    qr_token: 'private-qr-token',
+  };
+
+  it('returns only the six guest-facing fields from the database allowlist', async () => {
+    await withServer({ invitation: guestInvite }, async (h) => {
+      const result = await get(h.port, '/rsvp/abcdefgh1234');
+      expect(result.status).toBe(200);
+      expect(result.json).toEqual({
+        ok: true,
+        invitation: {
+          guestName: 'Invitada Demo',
+          eventName: 'Evento Demo',
+          eventDate: '2027-04-10T18:00:00.000Z',
+          venue: 'Salón del Parque',
+          tableId: 'M2',
+          rsvpStatus: 'confirmed',
+        },
+        requestId: expect.any(String),
+      });
+      expect(Object.keys(result.json.invitation).sort()).toEqual([
+        'eventDate', 'eventName', 'guestName', 'rsvpStatus', 'tableId', 'venue',
+      ]);
+      expect(JSON.stringify(result.json)).not.toContain('5555');
+      expect(JSON.stringify(result.json)).not.toContain('dato privado');
+      expect(JSON.stringify(result.json)).not.toContain('secret-capability');
+      expect(JSON.stringify(result.json)).not.toContain('private-qr-token');
+      expect(h.serviceClient.used).toContain('rpc:guest_invitation_by_slug');
+      expect(h.userCreations()).toBe(0);
+    });
+  });
+
+  it('rejects a malformed slug before invoking the service RPC', async () => {
+    await withServer({ invitation: guestInvite }, async (h) => {
+      const result = await get(h.port, '/rsvp/%2E%2E%2Fprivate');
+      expect(result.status).toBe(400);
+      expect(result.json.error).toBe('invalid_invitation');
+      expect(h.serviceCreations()).toBe(0);
+    });
+  });
+
+  it('returns 404 for an unknown or expired capability', async () => {
+    await withServer({}, async (h) => {
+      const result = await get(h.port, '/rsvp/abcdefgh1234');
+      expect(result.status).toBe(404);
+      expect(result.json.error).toBe('invitation_not_found');
+      expect(h.serviceClient.used).toContain('rpc:guest_invitation_by_slug');
+    });
+  });
+
+  it('fails closed when the public invitation RPC is unavailable', async () => {
+    await withServer({ invitationError: { message: 'private database error' } }, async (h) => {
+      const result = await get(h.port, '/rsvp/abcdefgh1234');
+      expect(result.status).toBe(503);
+      expect(result.json.error).toBe('invitation_temporarily_unavailable');
+      expect(JSON.stringify(result.json)).not.toContain('private database error');
+      expect(h.logEntries.some((entry) => entry.event === 'public_invitation.lookup_failed')).toBe(true);
     });
   });
 });
