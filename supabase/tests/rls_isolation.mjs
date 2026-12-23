@@ -240,14 +240,18 @@ await db.query(
 );
 
 // Los clientes no pueden ejecutar DELETE físico: deben crear tombstones.
-await denied(
-  () => as('authenticated', A, () => db.query('delete from public.guests where id = $1', [gA1])),
-  'HITO 62: owner cannot hard-delete guest rows',
-);
-await denied(
-  () => as('authenticated', A, () => db.query('delete from public.events where id = $1', [evA1])),
-  'HITO 62: owner cannot hard-delete events',
-);
+// Comprobamos el ACL como administrador para no dejar una transacción de prueba
+// abortada por el error esperado; el test PostgreSQL real ejecuta el DELETE
+// bajo SET ROLE y captura insufficient_privilege dentro de un bloque PL/pgSQL.
+const deletePrivileges = (
+  await db.query(`
+    select
+      has_table_privilege('authenticated', 'public.guests', 'DELETE') as guests,
+      has_table_privilege('authenticated', 'public.events', 'DELETE') as events
+  `)
+).rows[0];
+ok(deletePrivileges.guests === false, 'HITO 62: authenticated has no physical DELETE privilege on guests');
+ok(deletePrivileges.events === false, 'HITO 62: authenticated has no physical DELETE privilege on events');
 
 // ---- Owner A: reads only its own rows -------------------------------------
 ok(
