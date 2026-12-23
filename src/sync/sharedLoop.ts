@@ -22,12 +22,25 @@ import { createSyncLoop, type SyncLoop } from './syncLoop';
 
 let sharedLoop: SyncLoop | null = null;
 
+async function requireLocalEncryption(): Promise<void> {
+  const state = await fieldEncryptionReady();
+  if (state.status !== 'enabled') {
+    throw new FieldCryptoError(
+      'NO_KEY',
+      `La cola de reintentos permanece bloqueada: cifrado local ${state.status}. ${state.message ?? ''}`.trim(),
+    );
+  }
+}
+
 export function getSharedLoop(): SyncLoop {
   if (sharedLoop) return sharedLoop;
   const client = createSupabaseRetryClient();
   sharedLoop = createSyncLoop({
     sync: () => fullSync(),
     drain: async () => {
+      // No abrir ni reintentar payloads personales mientras la llave local
+      // no esté disponible: se conserva la cola intacta hasta recuperar SecureStore.
+      await requireLocalEncryption();
       // HITO 28: antes de drenar, colapsa entradas heredadas de la misma fila
       // (una por cada fallo) en una sola, con el payload más nuevo.
       await compactQueue();
