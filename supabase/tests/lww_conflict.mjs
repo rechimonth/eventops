@@ -108,6 +108,7 @@ await db.exec(readSql('supabase/migrations/0014_provider_dependency_tenant_guard
 await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
 await db.exec(readSql('supabase/migrations/0016_mercadopago_webhook_events.sql'));
 await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
+await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
