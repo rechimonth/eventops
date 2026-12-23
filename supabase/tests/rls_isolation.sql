@@ -23,7 +23,7 @@ begin
 end $$;
 
 -- Lectura: A solo ve sus 2 eventos y sus filas hijas.
-do $
+do $audit$
 declare n int; payload jsonb;
 begin
   select count(*) into n from public.events;
@@ -88,7 +88,7 @@ begin
   if n <> 0 then raise exception 'A: audit_logs de eventos ajenos visibles'; end if;
 
   raise notice 'A: aislamiento de lectura OK';
-end $$;
+end $audit$;
 
 -- Escritura cruzada: 0 filas afectadas.
 do $$
