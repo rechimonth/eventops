@@ -15,7 +15,7 @@ export function escapeHtml(s: string) {
 function safeHttpsUrl(u: string) {
   try {
     const p = new URL(u);
-    return p.protocol === 'https:' ? u : '#';
+    return p.protocol === 'https:' ? p.href : '#';
   } catch {
     return '#';
   }
