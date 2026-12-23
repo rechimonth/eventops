@@ -31,6 +31,45 @@ export const FIELD_KEY_ID = '@eventops/db-field-key-v1';
 export const FIELD_RECOVERY_PREFIX = 'eventops-recovery-v1:';
 export const LOCAL_BACKUP_AAD = aadFor('eventops_local_backup', 'v1');
 
+/**
+ * Sella un payload de cola con la clave de recuperación del backup sin
+ * modificar SecureStore ni el cifrador global. Se usa al preparar una
+ * restauración para que colas legacy en claro queden cifradas antes de
+ * escribirlas en AsyncStorage.
+ */
+export function sealQueuePayloadWithRecoveryCode(
+  recoveryCode: string,
+  table: string,
+  payload: unknown,
+): { __eventops_sealed: string } | unknown {
+  const match = typeof recoveryCode === 'string'
+    ? /^eventops-recovery-v1:([0-9a-f]{64})$/i.exec(recoveryCode.trim())
+    : null;
+  if (!match) throw new Error('Código de recuperación inválido o con formato desconocido');
+  const key = keyFromHex(match[1]);
+  if (!key) throw new Error('Código de recuperación inválido');
+
+  if (
+    payload &&
+    typeof payload === 'object' &&
+    !Array.isArray(payload) &&
+    Object.keys(payload).length === 1 &&
+    typeof (payload as Record<string, unknown>).__eventops_sealed === 'string' &&
+    isSealed((payload as Record<string, unknown>).__eventops_sealed)
+  ) {
+    return payload;
+  }
+
+  const random = resolveCryptoRandom();
+  if (!random) throw new Error('No hay una fuente aleatoria segura disponible');
+  const envelope = createFieldCipher(key, random).seal(
+    JSON.stringify(payload),
+    aadFor(table, 'payload'),
+  );
+  return { __eventops_sealed: envelope };
+}
+
+
 /** Cifra el documento completo del backup con la misma clave protegida por SecureStore. */
 export function sealPortableBackupPayload(plaintext: string): string {
   const cipher = getFieldCipher();
