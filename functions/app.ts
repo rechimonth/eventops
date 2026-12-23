@@ -60,7 +60,7 @@ function verifyMercadoPagoSignature(
   if (!timestamp || !/^\d+$/.test(timestamp) || !suppliedHash || !/^[a-f0-9]{64}$/i.test(suppliedHash)) {
     return false;
   }
-  const manifest = \`id:\${resourceId};request-id:\${requestId};ts:\${timestamp};\`;
+  const manifest = `id:${resourceId};request-id:${requestId};ts:${timestamp};`;
   const expected = createHmac('sha256', secret).update(manifest).digest();
   const supplied = Buffer.from(suppliedHash, 'hex');
   return supplied.length === expected.length && timingSafeEqual(supplied, expected);
@@ -81,7 +81,7 @@ function defaultCreateUserClient(deps: AppDeps) {
   return (token: string): SupabaseLike =>
     createClient(deps.supabaseUrl, deps.supabaseAnonKey, {
       auth: { persistSession: false, autoRefreshToken: false },
-      global: { headers: { Authorization: \`Bearer \${token}\` } },
+      global: { headers: { Authorization: `Bearer ${token}` } },
     });
 }
 
@@ -101,7 +101,7 @@ function defaultLlm(deps: AppDeps) {
     try {
       const response = await doFetch(GROQ_URL, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: \`Bearer \${deps.groqApiKey}\` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${deps.groqApiKey}` },
         body: JSON.stringify({
           model: deps.groqModel,
           messages: [
@@ -112,7 +112,7 @@ function defaultLlm(deps: AppDeps) {
         }),
         signal: ctrl.signal,
       });
-      if (!response.ok) throw new Error(\`AI_UPSTREAM_\${response.status}\`);
+      if (!response.ok) throw new Error(`AI_UPSTREAM_${response.status}`);
       const json: any = await response.json();
       const output = json.choices?.[0]?.message?.content;
       if (!output) throw new Error('AI_EMPTY');
@@ -285,7 +285,7 @@ export function createApp(deps: AppDeps): express.Express {
     return async (req: Request, res: Response, next: NextFunction) => {
       const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
       const keyHash = createHmac('sha256', limitSecret)
-        .update(\`v1:\${bucket}:\${clientIp}\`)
+        .update(`v1:${bucket}:${clientIp}`)
         .digest('hex');
       try {
         const decision = await consumeRateLimit(keyHash, maxPerWindow, windowSeconds);
@@ -362,7 +362,7 @@ export function createApp(deps: AppDeps): express.Express {
     const timer = setTimeout(() => controller.abort(), 6000);
     try {
       const upstream = await doFetch(
-        \`https://api.duckduckgo.com/?q=\${encodeURIComponent(q + ' precio casamiento')}&format=json\`,
+        `https://api.duckduckgo.com/?q=${encodeURIComponent(q + ' precio casamiento')}&format=json`,
         { headers: { 'User-Agent': ua }, signal: controller.signal },
       );
       if (!upstream.ok) throw new Error('SCRAPER_UPSTREAM_FAILED');
@@ -492,10 +492,10 @@ export function createApp(deps: AppDeps): express.Express {
         let upstream: Awaited<ReturnType<typeof doFetch>>;
         try {
           upstream = await doFetch(
-            \`https://api.mercadopago.com/v1/payments/\${encodeURIComponent(resourceId)}\`,
+            `https://api.mercadopago.com/v1/payments/${encodeURIComponent(resourceId)}`,
             {
               headers: {
-                Authorization: \`Bearer \${deps.mercadoPagoAccessToken}\`,
+                Authorization: `Bearer ${deps.mercadoPagoAccessToken}`,
                 Accept: 'application/json',
               },
               signal: controller.signal,
