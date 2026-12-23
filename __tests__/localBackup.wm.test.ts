@@ -20,7 +20,7 @@ import {
   replaceTenantStorage,
   sealOfflineQueueSnapshots,
 } from '../src/db/localBackup';
-import { isSealedPayload, openPayload, sealPayload } from '../src/sync/queueCrypto';
+import { isSealedPayload } from '../src/sync/queueCrypto';
 
 const KEY = new Uint8Array(32).fill(0x58);
 const IV = (n: number) => new Uint8Array(n).fill(0x32);
