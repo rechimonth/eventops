@@ -56,7 +56,11 @@ async function runSync(): Promise<SyncOutcome> {
     // quedar cifrado. Se espera la decisión (idempotente) antes de sincronizar.
     const crypto = await fieldEncryptionReady();
     if (crypto.status !== 'enabled') {
-      console.warn(`[sync] cifrado en reposo ${crypto.status}: ${crypto.message ?? ''}`.trim());
+      const message = `Sincronización bloqueada: cifrado local no disponible (${crypto.status}). ${crypto.message ?? ''}`.trim();
+      const error = new Error(message);
+      error.name = 'FieldCryptoError';
+      Object.assign(error, { code: 'NO_KEY' });
+      throw error;
     }
     await synchronize({
       database,
