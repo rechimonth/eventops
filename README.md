@@ -195,6 +195,10 @@ En Expo Go, web o modo de pruebas, si la inicialización local no instala una cl
 
 Esta etapa no agrega tablas ni migraciones de Supabase: protege las intenciones pendientes en el almacenamiento local. La validación automatizada cubre cifrado, compatibilidad legacy, clave ausente/ajena, cuarentena bloqueada y contenido corrupto; todavía hace falta verificar recuperación de la clave en un dispositivo Android real.
 
+## Validación en Android físico
+
+Guía de instalación del APK de staging, persistencia de SecureStore y pruebas offline/online: [docs/ANDROID_DEVICE_VALIDATION.md](docs/ANDROID_DEVICE_VALIDATION.md).
+
 ## Estado de lanzamiento
 
 Esta rama es una candidata de integración, no una versión de producción. Antes de publicar: configurar un EAS projectId real y `EXPO_TOKEN`, compilar Android con `EXPO_PUBLIC_USE_MOCKS=false`, aplicar migraciones en Supabase staging, validar dos tenants y roles reales, y revisar la política de cifrado para web. El webhook de Mercado Pago almacena notificaciones verificadas como `verified_unmapped`; no concede suscripciones ni acceso hasta completar el mapeo de producto/tenant. Las migraciones `0018` y `0019` normalizan alícuotas de IVA a fracciones y eliminan PII/capabilities de la bitácora histórica y futura. La migración `0020` crea el rate limiter compartido y el RPC de readiness; la `0021` agrega lectura pública de la invitación por capability con una lista cerrada de columnas. Ambas deben aplicarse en Supabase staging antes de desplegar el backend.
