@@ -1,4 +1,8 @@
 import { Database } from '@nozbe/watermelondb';
+
+jest.mock('@react-native-async-storage/async-storage', () =>
+  require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
+);
 import LokiJSAdapter from '@nozbe/watermelondb/adapters/lokijs';
 import { schema } from '../src/db/watermelonSchema';
 import {
