@@ -1,4 +1,4 @@
-import { canAssignGuestToTable, getTableCapacity, listUnassignedGuests } from '../src/seating/seatAssignment';
+import { canAssignGuestToTable, getTableCapacity, listUnassignedGuests, type SeatGuest } from '../src/seating/seatAssignment';
 import { DEFAULT_TABLES } from '../src/seating/tables';
 
 describe('seating capacity', () => {
@@ -20,16 +20,16 @@ describe('seating capacity', () => {
   });
 
   it('blocks assigning a guest to a full table', () => {
-    const guests = Array.from({ length: 8 }, (_, index) => ({
+    const guests: SeatGuest[] = Array.from({ length: 8 }, (_, index) => ({
       id: String(index),
       tableId: 'M1',
     }));
-    guests.push({ id: 'unseated', tableId: undefined });
+    guests.push({ id: 'unseated' });
     expect(canAssignGuestToTable(guests, 'unseated', m1)).toBe(false);
   });
 
   it('allows moving a guest into a table with one free seat', () => {
-    const guests = Array.from({ length: 7 }, (_, index) => ({
+    const guests: SeatGuest[] = Array.from({ length: 7 }, (_, index) => ({
       id: String(index),
       tableId: 'M1',
     }));
