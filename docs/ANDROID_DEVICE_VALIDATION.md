@@ -157,7 +157,7 @@ SecureStore usa Android Keystore. Expo indica que sus valores no se conservan al
 
 Referencia: https://docs.expo.dev/versions/latest/sdk/securestore/
 
-## 8. Informe de ejecución
+## 9. Informe de ejecución
 
 Completar con información no sensible:
 
