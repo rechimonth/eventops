@@ -133,7 +133,9 @@ describe('formato cifrado de backup local', () => {
   test('rechaza un sobre alterado antes de exponer cualquier contenido', () => {
     const file = createLocalBackupFile(payload(), backupCipher);
     const parsed = JSON.parse(file) as { envelope: string };
-    parsed.envelope = parsed.envelope.slice(0, -1) + (parsed.envelope.endsWith('A') ? 'B' : 'A');
+    const parts = parsed.envelope.split('.');
+    parts[1] = (parts[1][0] === 'A' ? 'B' : 'A') + parts[1].slice(1);
+    parsed.envelope = parts.join('.');
     expect(() => openLocalBackupFile(JSON.stringify(parsed), backupCipher)).toThrow(/autenticar/);
   });
 
