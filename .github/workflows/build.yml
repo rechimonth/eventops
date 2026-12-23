@@ -1,4 +1,4 @@
-# CI de validación. El APK y el acceso al Supabase remoto se ejecutan
+# CI de validación de la release candidate. El APK y el acceso al Supabase remoto se ejecutan
 # únicamente desde el workflow manual "EventOps staging".
 name: eventops-build
 
