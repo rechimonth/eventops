@@ -13,6 +13,13 @@ begin
   end if;
 end $$;
 
+-- Remove either the schema-level check (fresh installs) or the named
+-- migration check before converting historical percentage values.
+alter table public.budget_items
+  drop constraint if exists budget_items_tax_rate_check;
+alter table public.budget_items
+  drop constraint if exists budget_items_tax_rate_fraction_check;
+
 -- Widen precision BEFORE updating: assigning 10.5/100 into the historical
 -- numeric(5,2) column would round 0.105 to 0.11 and silently charge 11%.
 alter table public.budget_items
