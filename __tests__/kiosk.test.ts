@@ -1,4 +1,4 @@
-import { filterKioskGuests, summarizeKioskGuests, type KioskGuestRecord } from '../src/guest/kiosk';
+import { canConfirmKioskRsvp, filterKioskGuests, summarizeKioskGuests, type KioskGuestRecord } from '../src/guest/kiosk';
 
 const guests: KioskGuestRecord[] = [
   { id: '1', name: 'Ana Pérez', tableId: 'M1', rsvpStatus: 'confirmed', dietary: 'sin gluten' },
@@ -34,5 +34,12 @@ describe('guest kiosk data helpers', () => {
 
   it('returns all guests when query is blank and status is all', () => {
     expect(filterKioskGuests(guests, '  ', 'all')).toEqual(guests);
+  });
+
+  it('allows only owner and manager to confirm RSVP from the kiosk', () => {
+    expect(canConfirmKioskRsvp('owner')).toBe(true);
+    expect(canConfirmKioskRsvp('manager')).toBe(true);
+    expect(canConfirmKioskRsvp('staff')).toBe(false);
+    expect(canConfirmKioskRsvp(null)).toBe(false);
   });
 });
