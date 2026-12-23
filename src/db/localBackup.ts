@@ -1,0 +1,354 @@
+import type { Database } from '@nozbe/watermelondb';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { supabase } from '../lib/supabase';
+import { TENANT_STORAGE_KEYS, TENANT_STORAGE_PREFIXES } from './localTenant';
+import { database } from './database';
+import { fieldEncryptionEnabled, restoreFieldEncryptionRecoveryCode, sealPortableBackupPayload, openPortableBackupWithRecoveryCode, LOCAL_BACKUP_AAD } from './keyStore';
+import { sealExistingRows } from './sealExisting';
+import {
+  createBackupCounts,
+  createLocalBackupFile,
+  inspectLocalBackupFile,
+  openLocalBackupFile,
+  validateLocalBackupPayload,
+  LOCAL_BACKUP_TABLES,
+  type BackupRawRecord,
+  type BackupTable,
+  type LocalBackupPayload,
+} from './backupFormat';
+import type { EncryptedDataStore } from './keyRecoveryGuard';
+
+const LAST_PULLED_AT_KEY = '__watermelon_last_pulled_at';
+const LAST_PULLED_SCHEMA_VERSION_KEY = '__watermelon_last_pulled_schema_version';
+
+interface RawModel {
+  _raw: Record<string, unknown> & { id?: string; _status?: string };
+  prepareDestroyPermanently(): unknown;
+}
+
+interface RawCollection {
+  query(): { fetch(): Promise<RawModel[]> };
+  find(id: string): Promise<RawModel>;
+  prepareCreateFromDirtyRaw(raw: Record<string, unknown>): unknown;
+}
+
+interface LocalDatabase extends Database {
+  get(table: string): RawCollection;
+  adapter: Database['adapter'] & {
+    getDeletedRecords(table: string): Promise<string[]>;
+    removeLocal(key: string): Promise<void>;
+    setLocal(key: string, value: string): Promise<void>;
+    getLocal(key: string): Promise<string | null | undefined>;
+  };
+}
+
+interface LocalAsyncStorage extends EncryptedDataStore {
+  getAllKeys(): Promise<string[]>;
+  multiSet(entries: Array<[string, string]>): Promise<void>;
+  multiRemove(keys: string[]): Promise<void>;
+}
+
+interface RawLocalSnapshot {
+  schemaVersion: number;
+  tables: Record<BackupTable, BackupRawRecord[]>;
+  deletedRecords: Record<BackupTable, BackupRawRecord[]>;
+  asyncStorage: Record<string, string>;
+  syncMetadata: {
+    lastPulledAt: string | null;
+    lastPulledSchemaVersion: string | null;
+  };
+}
+
+export interface LocalBackupResult {
+  fileContents: string;
+  fileName: string;
+  createdAt: string;
+  counts: LocalBackupPayload['counts'];
+}
+
+export interface LocalRestoreResult {
+  createdAt: string;
+  restoredAt: string;
+  counts: LocalBackupPayload['counts'];
+}
+
+function cloneRaw(value: Record<string, unknown>): BackupRawRecord {
+  return JSON.parse(JSON.stringify(value)) as BackupRawRecord;
+}
+
+function backupStorageKey(key: string): boolean {
+  return TENANT_STORAGE_KEYS.includes(key) ||
+    TENANT_STORAGE_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+function emptyTables<T>(): Record<BackupTable, T[]> {
+  return {
+    events: [],
+    guests: [],
+    providers: [],
+    budget_items: [],
+    timeline_nodes: [],
+    audit_logs: [],
+  };
+}
+
+async function captureRawSnapshot(
+  db: LocalDatabase,
+  store: LocalAsyncStorage,
+): Promise<RawLocalSnapshot> {
+  return db.read(async () => {
+    const tables = emptyTables<BackupRawRecord>();
+    const deletedRecords = emptyTables<BackupRawRecord>();
+
+    for (const table of LOCAL_BACKUP_TABLES) {
+      const collection = db.get(table);
+      const live = await collection.query().fetch();
+      tables[table] = live.map((model) => {
+        const raw = cloneRaw(model._raw);
+        if (raw._status === 'deleted') {
+          throw new Error('WatermelonDB devolvió un tombstone en la consulta de registros activos.');
+        }
+        return raw;
+      });
+
+      const deletedIds = await db.adapter.getDeletedRecords(table);
+      for (const id of deletedIds) {
+        const model = await collection.find(id);
+        const raw = cloneRaw(model._raw);
+        if (raw._status !== 'deleted') {
+          throw new Error('No se pudo leer el estado completo del tombstone ' + table + '#' + id + '.');
+        }
+        deletedRecords[table].push(raw);
+      }
+    }
+
+    const allKeys = await store.getAllKeys();
+    const includedKeys = allKeys.filter(backupStorageKey);
+    const asyncStorage: Record<string, string> = {};
+    for (const key of includedKeys) {
+      const value = await store.getItem(key);
+      if (value !== null) asyncStorage[key] = value;
+    }
+
+    const lastPulledAt = await db.adapter.getLocal(LAST_PULLED_AT_KEY);
+    const lastPulledSchemaVersion = await db.adapter.getLocal(LAST_PULLED_SCHEMA_VERSION_KEY);
+
+    return {
+      schemaVersion: db.schema.version,
+      tables,
+      deletedRecords,
+      asyncStorage,
+      syncMetadata: {
+        lastPulledAt: lastPulledAt ?? null,
+        lastPulledSchemaVersion: lastPulledSchemaVersion ?? null,
+      },
+    };
+  });
+}
+
+function makePayload(snapshot: RawLocalSnapshot, userId: string, createdAt: string): LocalBackupPayload {
+  return {
+    magic: 'EVENTOPS_LOCAL_BACKUP',
+    version: 1,
+    schemaVersion: snapshot.schemaVersion,
+    createdAt,
+    createdByUserId: userId,
+    tables: snapshot.tables,
+    deletedRecords: snapshot.deletedRecords,
+    asyncStorage: snapshot.asyncStorage,
+    syncMetadata: snapshot.syncMetadata,
+    counts: createBackupCounts(snapshot.tables, snapshot.deletedRecords, snapshot.asyncStorage),
+  };
+}
+
+function validationOptions(userId: string) {
+  return {
+    schemaVersion: database.schema.version,
+    ownerUserId: userId,
+    allowedAsyncStorageKeys: TENANT_STORAGE_KEYS,
+    allowedAsyncStoragePrefixes: TENANT_STORAGE_PREFIXES,
+  };
+}
+
+async function currentAuthenticatedUserId(): Promise<string> {
+  const { data, error } = await supabase.auth.getSession();
+  if (error) throw new Error('No se pudo verificar la sesión antes del backup.');
+  const id = data.session?.user?.id;
+  if (!id) throw new Error('Iniciá sesión para crear o restaurar un backup.');
+  return id;
+}
+
+/**
+ * Pauses the app sync loop, headless sync and queue writers before reading or
+ * replacing SQLite + AsyncStorage. The caller must return through finally.
+ */
+async function withExclusiveLocalMaintenance<T>(work: () => Promise<T>): Promise<T> {
+  const { getSharedLoop } = await import('../sync/sharedLoop');
+  const { pauseFullSyncForLocalMaintenance, resumeFullSyncAfterLocalMaintenance } =
+    await import('../sync/syncEngine');
+  const { acquireLocalMaintenance } = await import('./localMaintenance');
+
+  const loop = getSharedLoop();
+  await loop.pause();
+  let releaseGate: (() => void) | null = null;
+  let pausedFullSync = false;
+  try {
+    await pauseFullSyncForLocalMaintenance();
+    pausedFullSync = true;
+    releaseGate = await acquireLocalMaintenance();
+    return await work();
+  } finally {
+    releaseGate?.();
+    if (pausedFullSync) resumeFullSyncAfterLocalMaintenance();
+    loop.resume();
+  }
+}
+
+export async function createLocalBackup(): Promise<LocalBackupResult> {
+  const userId = await currentAuthenticatedUserId();
+  if (!fieldEncryptionEnabled()) {
+    throw new Error('El cifrado local no está habilitado. No se puede crear un backup seguro.');
+  }
+
+  return withExclusiveLocalMaintenance(async () => {
+    const sealReport = await sealExistingRows(database, { store: AsyncStorage, force: true });
+    if (sealReport.failed > 0) {
+      throw new Error('No se pudo cifrar toda la información legacy. No se creó ningún backup.');
+    }
+
+    const snapshot = await captureRawSnapshot(database as unknown as LocalDatabase, AsyncStorage);
+    const createdAt = new Date().toISOString();
+    const payload = makePayload(snapshot, userId, createdAt);
+    validateLocalBackupPayload(payload, validationOptions(userId));
+
+    const fileContents = createLocalBackupFile(payload, {
+      seal: sealPortableBackupPayload,
+      open: (envelope) => openPortableBackupWithRecoveryCode('', envelope),
+    });
+
+    const stamp = createdAt.replace(/[:.]/g, '-');
+    return {
+      fileContents,
+      fileName: 'eventops-local-backup-' + stamp + '.eobak',
+      createdAt,
+      counts: payload.counts,
+    };
+  });
+}
+
+async function replaceDatabaseSnapshot(
+  db: LocalDatabase,
+  snapshot: Pick<RawLocalSnapshot, 'tables' | 'deletedRecords' | 'syncMetadata'>,
+): Promise<void> {
+  await db.write(async () => {
+    const destroyOperations: unknown[] = [];
+    const createOperations: unknown[] = [];
+
+    for (const table of LOCAL_BACKUP_TABLES) {
+      const collection = db.get(table);
+      const live = await collection.query().fetch();
+      for (const model of live) destroyOperations.push(model.prepareDestroyPermanently());
+
+      const existingDeletedIds = await db.adapter.getDeletedRecords(table);
+      for (const id of existingDeletedIds) {
+        const model = await collection.find(id);
+        destroyOperations.push(model.prepareDestroyPermanently());
+      }
+    }
+
+    for (const table of LOCAL_BACKUP_TABLES) {
+      const collection = db.get(table);
+      for (const raw of snapshot.tables[table]) {
+        createOperations.push(collection.prepareCreateFromDirtyRaw(raw));
+      }
+      for (const raw of snapshot.deletedRecords[table]) {
+        createOperations.push(collection.prepareCreateFromDirtyRaw(raw));
+      }
+    }
+
+    const allOperations = [...destroyOperations, ...createOperations] as never[];
+    if (allOperations.length > 0) await db.batch(...allOperations);
+
+    if (snapshot.syncMetadata.lastPulledAt === null) {
+      await db.adapter.removeLocal(LAST_PULLED_AT_KEY);
+    } else {
+      await db.adapter.setLocal(LAST_PULLED_AT_KEY, snapshot.syncMetadata.lastPulledAt);
+    }
+    if (snapshot.syncMetadata.lastPulledSchemaVersion === null) {
+      await db.adapter.removeLocal(LAST_PULLED_SCHEMA_VERSION_KEY);
+    } else {
+      await db.adapter.setLocal(
+        LAST_PULLED_SCHEMA_VERSION_KEY,
+        snapshot.syncMetadata.lastPulledSchemaVersion,
+      );
+    }
+  });
+}
+
+async function replaceTenantStorage(
+  store: LocalAsyncStorage,
+  entries: Record<string, string>,
+): Promise<void> {
+  const existing = (await store.getAllKeys()).filter(backupStorageKey);
+  const keep = new Set(Object.keys(entries));
+  const remove = existing.filter((key) => !keep.has(key));
+  if (remove.length > 0) await store.multiRemove(remove);
+  const pairs = Object.entries(entries);
+  if (pairs.length > 0) await store.multiSet(pairs);
+}
+
+export async function restoreLocalBackup(
+  fileContents: string,
+  recoveryCode: string,
+): Promise<LocalRestoreResult> {
+  const userId = await currentAuthenticatedUserId();
+  const file = inspectLocalBackupFile(fileContents);
+  const payload = openLocalBackupFile(fileContents, {
+    open: (envelope) => openPortableBackupWithRecoveryCode(recoveryCode, envelope),
+  });
+  validateLocalBackupPayload(payload, validationOptions(userId));
+
+  return withExclusiveLocalMaintenance(async () => {
+    const db = database as unknown as LocalDatabase;
+    const before = await captureRawSnapshot(db, AsyncStorage);
+    let databaseChanged = false;
+    let storageChanged = false;
+
+    try {
+      await replaceDatabaseSnapshot(db, payload);
+      databaseChanged = true;
+
+      await replaceTenantStorage(AsyncStorage, payload.asyncStorage);
+      storageChanged = true;
+
+      await restoreFieldEncryptionRecoveryCode(recoveryCode, {
+        probeExistingEncryptedData: async () => ({
+          table: 'eventops_local_backup',
+          column: 'v1',
+          envelope: file.envelope,
+        }),
+      });
+    } catch (error) {
+      let rollbackError: unknown = null;
+      try {
+        if (databaseChanged) await replaceDatabaseSnapshot(db, before);
+        if (storageChanged) await replaceTenantStorage(AsyncStorage, before.asyncStorage);
+      } catch (caught) {
+        rollbackError = caught;
+      }
+      if (rollbackError) {
+        throw new Error(
+          'La restauración falló y la reversión automática también falló. Conservá el archivo de backup y no uses la app hasta recuperar el almacenamiento local. Causa: ' +
+            (rollbackError instanceof Error ? rollbackError.message : String(rollbackError)),
+        );
+      }
+      throw error;
+    }
+
+    return {
+      createdAt: payload.createdAt,
+      restoredAt: new Date().toISOString(),
+      counts: payload.counts,
+    };
+  });
+}
