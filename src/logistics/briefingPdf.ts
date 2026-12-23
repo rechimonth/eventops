@@ -1,4 +1,3 @@
-import * as Print from 'expo-print';
 import { buildBriefing, Briefing } from '../logistics/briefing';
 import { escapeHtml } from '../invites/landing';
 
@@ -13,6 +12,7 @@ export function buildBriefingPdfHtml(b: Briefing): string {
 
 // Briefing PDF desde la app (Cotizador Inverso) para enviar masivamente.
 export async function printBriefingPDF(b: Briefing) {
+  const Print = await import('expo-print');
   const { uri } = await Print.printToFileAsync({ html: buildBriefingPdfHtml(b) });
   return uri;
 }
