@@ -341,3 +341,56 @@ describe('pull periódico y al volver a primer plano (HITO 39)', () => {
     expect(h.calls).toHaveLength(0);
   });
 });
+
+
+describe('pausa del bucle para backup/restauración local', () => {
+  test('pause detiene timers y watchers, y bloquea ciclos manuales hasta resume', async () => {
+    const h = harness({ syncIntervalMs: 5, intervalMs: 5 });
+    const loop = createSyncLoop(h.deps);
+    const release = loop.acquire();
+    await flush();
+    await loop.pause();
+
+    const stoppedCalls = h.calls.length;
+    await loop.syncNow();
+    await loop.drainNow();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(h.calls).toHaveLength(stoppedCalls);
+    expect(h.unwatched()).toBe(1);
+    expect(h.unwatchedApp()).toBe(1);
+
+    loop.resume();
+    await flush();
+    expect(h.calls.filter((call) => call === 'watch')).toHaveLength(2);
+    expect(h.calls.filter((call) => call === 'sync').length).toBeGreaterThanOrEqual(1);
+    release();
+  });
+
+  test('pause espera a que finalice un ciclo ya iniciado', async () => {
+    let finishSync!: () => void;
+    let entered = false;
+    const h = harness({
+      sync: async () => {
+        entered = true;
+        await new Promise<void>((resolve) => { finishSync = resolve; });
+        return { status: 'ok' };
+      },
+      intervalMs: 60_000,
+      syncIntervalMs: 60_000,
+    });
+    const loop = createSyncLoop(h.deps);
+    const release = loop.acquire();
+    // El primer ciclo de arranque empieza automáticamente.
+    await flush(1);
+    expect(entered).toBe(true);
+
+    let paused = false;
+    const pausing = loop.pause().then(() => { paused = true; });
+    await Promise.resolve();
+    expect(paused).toBe(false);
+    finishSync();
+    await pausing;
+    expect(paused).toBe(true);
+    release();
+  });
+});
