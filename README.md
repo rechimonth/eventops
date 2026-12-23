@@ -101,6 +101,8 @@ No se deben guardar tokens, contraseñas, service-role keys ni archivos `.env` e
 
 ### Ejecución
 
+**Nota:** GitHub solo permite disparar `workflow_dispatch` cuando el archivo del workflow ya existe en la rama por defecto. Como esta implementación vive en el PR #1 y todavía no se fusionó, el botón **EventOps staging → Run workflow** aparecerá después de integrar esta etapa en la rama por defecto. Hasta ese momento el PR sí valida el preflight estático en CI, pero no intenta conectarse a EAS ni a Supabase remoto.
+
 En GitHub → Actions → **EventOps staging** → Run workflow:
 
 - `apply_supabase_migrations=false` (por defecto): ejecuta pruebas, preflight, revisa las migraciones pendientes con `supabase db push --dry-run` y genera el APK Android de staging.
