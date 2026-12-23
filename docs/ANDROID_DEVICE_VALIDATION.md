@@ -138,7 +138,8 @@ Resultado esperado: el código comienza con `eventops-recovery-v1:` y contiene 6
 ### Restauración negativa
 
 - Código alterado/incorrecto: debe rechazarse; SecureStore no debe cambiar.
-- Clave SecureStore válida pero distinta: no debe reemplazarse.
+- Clave SecureStore que autentica el ciphertext: no debe reemplazarse.
+- Clave SecureStore válida de otra instalación que no autentica el ciphertext: solo puede sustituirse después de que el código importado autentique el sobre local con AES-GCM.
 - Entrada SecureStore corrupta: solo se puede reparar con un código que autentique un sobre local real.
 - Inspección de SQLite/colas fallida: debe bloquear la inicialización, no asumir que la instalación está vacía.
 - Payload corrupto o sin contexto AAD conocido: debe mantenerse bloqueado; no borrar ni reescribir la cola.
