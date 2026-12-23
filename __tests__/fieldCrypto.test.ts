@@ -268,6 +268,28 @@ describe('llave del cifrado en reposo', () => {
   });
 
 
+
+  test('clave SecureStore válida pero ajena al ciphertext exige recuperación', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const secure = fakeSecure('33'.repeat(32));
+    const envelope = createFieldCipher(KEY, fixedIv).seal('dato local', 'guests.phone');
+    const state = await initFieldEncryption({
+      secure,
+      random: fixedIv,
+      probeExistingEncryptedData: async () => ({
+        table: 'guests',
+        column: 'phone',
+        envelope,
+      }),
+    });
+    expect(state.status).toBe('recovery_required');
+    expect(state.message).toMatch(/no autentica los datos cifrados/);
+    expect(fieldEncryptionEnabled()).toBe(false);
+    expect(secure.data.get(secureKeyFor(FIELD_KEY_ID))).toBe('33'.repeat(32));
+    expect(secure.writes).toBe(0);
+    warn.mockRestore();
+  });
+
   test('clave ausente con datos cifrados existentes exige recuperación y no rota', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     const secure = fakeSecure();
@@ -368,9 +390,28 @@ describe('llave del cifrado en reposo', () => {
     warn.mockRestore();
   });
 
-  test('restauración rechaza una clave ya existente diferente', async () => {
+  test('restauración sustituye una clave válida de otro dispositivo solo si no abre el ciphertext', async () => {
     const secure = fakeSecure('33'.repeat(32));
     const envelope = createFieldCipher(KEY, fixedIv).seal('dato local', 'guests.phone');
+    const state = await restoreFieldEncryptionRecoveryCode(FIELD_RECOVERY_PREFIX + '11'.repeat(32), {
+      secure,
+      random: fixedIv,
+      probeExistingEncryptedData: async () => ({
+        table: 'guests',
+        column: 'phone',
+        envelope,
+      }),
+    });
+    expect(state.status).toBe('enabled');
+    expect(secure.data.get(secureKeyFor(FIELD_KEY_ID))).toBe('11'.repeat(32));
+    expect(secure.writes).toBe(1);
+    expect(openColumnValue('guests', 'phone', envelope)).toBe('dato local');
+  });
+
+  test('una clave local válida que sí abre los datos no se reemplaza', async () => {
+    const currentKey = new Uint8Array(32).fill(0x33);
+    const secure = fakeSecure('33'.repeat(32));
+    const envelope = createFieldCipher(currentKey, fixedIv).seal('dato local', 'guests.phone');
     await expect(
       restoreFieldEncryptionRecoveryCode(FIELD_RECOVERY_PREFIX + '11'.repeat(32), {
         secure,
@@ -381,7 +422,7 @@ describe('llave del cifrado en reposo', () => {
           envelope,
         }),
       }),
-    ).rejects.toThrow(/clave local válida diferente/);
+    ).rejects.toThrow(/autenticar/);
     expect(secure.data.get(secureKeyFor(FIELD_KEY_ID))).toBe('33'.repeat(32));
     expect(secure.writes).toBe(0);
   });
@@ -411,6 +452,11 @@ describe('llave del cifrado en reposo', () => {
     const second = await initFieldEncryption({
       secure,
       random: (n) => new Uint8Array(n).fill(0x02),
+      probeExistingEncryptedData: async () => ({
+        table: 'guests',
+        column: 'phone',
+        envelope: sealed,
+      }),
     });
     expect(second.status).toBe('enabled');
     expect(openColumnValue('guests', 'phone', sealed)).toBe('+34 600');
