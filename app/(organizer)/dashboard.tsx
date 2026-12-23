@@ -787,16 +787,51 @@ function DashboardMock() {
 }
 
 function DashboardLive() {
-  const { eventId, eventRole, roleLoading, guests, providers, gantt, budget, advanceProvider, loading, error, createEvent } = useLiveDB();
+  const {
+    eventId,
+    eventRole,
+    roleLoading,
+    storageReady,
+    storageError,
+    guests,
+    providers,
+    gantt,
+    budget,
+    advanceProvider,
+    loading,
+    error,
+    createEvent,
+  } = useLiveDB();
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
+  if (!storageReady) {
+    return (
+      <View style={{ flex: 1, padding: 16 }}>
+        <SyncSemaphore />
+        <Text style={{ fontFamily: 'monospace' }}>Verificando cifrado local…</Text>
+      </View>
+    );
+  }
+  if (storageError) {
+    return (
+      <View style={{ flex: 1, padding: 16 }}>
+        <SyncSemaphore />
+        <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>{storageError}</Text>
+        <Text style={{ fontFamily: 'monospace', marginTop: 8 }}>
+          Usá un build nativo con SecureStore configurado o activá el modo demo sin datos reales.
+        </Text>
+        <LogoutButton />
+      </View>
+    );
+  }
   if (error) {
     return (
       <View style={{ flex: 1, padding: 16 }}>
         <SyncSemaphore />
         <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>Base local no disponible: {error}</Text>
+        <LogoutButton />
       </View>
     );
   }
