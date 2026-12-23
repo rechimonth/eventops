@@ -231,27 +231,6 @@ async function as(role, userId, fn, email) {
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
-const guestAudit = (await db.query(
-  "select diff from public.audit_logs where entity = 'guests' and entity_id = $1 and action = 'INSERT' order by created_at desc limit 1",
-  [gA1],
-)).rows[0]?.diff;
-ok(
-  guestAudit?.new &&
-    !('full_name' in guestAudit.new) &&
-    !('phone' in guestAudit.new) &&
-    !('dietary' in guestAudit.new) &&
-    !('invite_slug' in guestAudit.new),
-  'HITO 64: guest audit diffs redact PII and RSVP capability slugs',
-);
-const providerAudit = (await db.query(
-  "select diff from public.audit_logs where entity = 'providers' and entity_id = $1 and action = 'INSERT' order by created_at desc limit 1",
-  [pA1],
-)).rows[0]?.diff;
-ok(
-  providerAudit?.new && !('qr_token' in providerAudit.new) && !('phone' in providerAudit.new),
-  'HITO 64: provider audit diffs redact QR capabilities and phone numbers',
-);
-
 // ---- Fixtures: two independent owners -------------------------------------
 const A = randomUUID();
 const B = randomUUID();
@@ -292,6 +271,27 @@ await db.query(
      ($1, $2, 'Timeline A', now(), now() + interval '1 hour'),
      ($3, $4, 'Timeline B', now(), now() + interval '1 hour')`,
   [tA1, evA1, tB1, evB1],
+);
+
+const guestAudit = (await db.query(
+  "select diff from public.audit_logs where entity = 'guests' and entity_id = $1 and action = 'INSERT' order by created_at desc limit 1",
+  [gA1],
+)).rows[0]?.diff;
+ok(
+  guestAudit?.new &&
+    !('full_name' in guestAudit.new) &&
+    !('phone' in guestAudit.new) &&
+    !('dietary' in guestAudit.new) &&
+    !('invite_slug' in guestAudit.new),
+  'HITO 64: guest audit diffs redact PII and RSVP capability slugs',
+);
+const providerAudit = (await db.query(
+  "select diff from public.audit_logs where entity = 'providers' and entity_id = $1 and action = 'INSERT' order by created_at desc limit 1",
+  [pA1],
+)).rows[0]?.diff;
+ok(
+  providerAudit?.new && !('qr_token' in providerAudit.new) && !('phone' in providerAudit.new),
+  'HITO 64: provider audit diffs redact QR capabilities and phone numbers',
 );
 
 // Los clientes no pueden ejecutar DELETE físico: deben crear tombstones.
