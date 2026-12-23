@@ -1,7 +1,7 @@
 import type { Database } from '@nozbe/watermelondb';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { TENANT_STORAGE_KEYS, TENANT_STORAGE_PREFIXES } from './localTenant';
-import { fieldEncryptionEnabled, restoreFieldEncryptionRecoveryCode, sealPortableBackupPayload, openPortableBackupWithRecoveryCode, sealQueuePayloadWithRecoveryCode } from './keyStore';
+import { fieldEncryptionEnabled, restoreFieldEncryptionRecoveryCode, sealPortableBackupPayload, openPortableBackupWithRecoveryCode, sealQueuePayloadWithRecoveryCode, exportFieldEncryptionRecoveryCode, validateFieldEnvelopesWithRecoveryCode } from './keyStore';
 import { sealExistingRows } from './sealExisting';
 import {
   createBackupCounts,
@@ -272,6 +272,8 @@ export async function createLocalBackup(): Promise<LocalBackupResult> {
     }
 
     const snapshot = await captureRawSnapshot(database as unknown as LocalDatabase, AsyncStorage);
+    const recoveryCode = await exportFieldEncryptionRecoveryCode();
+    validateFieldEnvelopesWithRecoveryCode(recoveryCode, snapshot);
     sealOfflineQueueSnapshots(snapshot.asyncStorage, (table, value) => sealPayload(table, value));
 
     // Persist the queue migration as part of the same exclusive maintenance
@@ -378,6 +380,7 @@ export async function restoreLocalBackup(
     sealQueuePayloadWithRecoveryCode(recoveryCode, table, value),
   );
   validateLocalBackupPayload(payload, validationOptions(userId, database.schema.version));
+  validateFieldEnvelopesWithRecoveryCode(recoveryCode, payload);
 
   return withExclusiveLocalMaintenance(async () => {
     const db = database as unknown as LocalDatabase;
