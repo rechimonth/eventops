@@ -12,8 +12,24 @@ test('escapa HTML de terceros', () => {
   expect(html).toContain('&lt;img src=x');
 });
 
-test('bloquea javascript: en URLs y exige ISO', () => {
+test('bloquea javascript: en URLs y exige ISO estricto sin inyección en script', () => {
   const html = landingHtml({ ...base, mapsUrl: 'javascript:alert(1)' });
   expect(html).not.toContain('javascript:');
   expect(() => landingHtml({ ...base, dateISO: '");alert(1);//' })).toThrow(RangeError);
+  expect(() =>
+    landingHtml({ ...base, dateISO: '2026-12-12T14:00:00Z");alert(1);//' }),
+  ).toThrow(RangeError);
+});
+
+test('canonicaliza URL de RSVP antes de insertarla como literal JavaScript', () => {
+  const html = landingHtml({
+    ...base,
+    rsvpEndpoint: 'https://api.eventops.app/rsvp");alert(1);//',
+  });
+  expect(html).not.toContain('fetch("https://api.eventops.app/rsvp");alert(1)');
+  expect(html).toContain('fetch("https://api.eventops.app/rsvp%22);alert(1);//")');
+});
+
+test('rechaza slugs que no sean capabilities URL-safe', () => {
+  expect(() => landingHtml({ ...base, slug: '"><script>alert(1)</script>' })).toThrow(RangeError);
 });
