@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import type { LogoutDrainReport } from '../src/auth/logoutReport';
 import {
   collectUnsyncedWork,
   decideLogout,
@@ -234,6 +235,99 @@ describe('signOutWithGuard — drenaje final (HITO 46)', () => {
     );
     expect(out.status).toBe('signed-out');
     expect(signOut).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('signOutWithGuard — reporte del drenaje (HITO 48)', () => {
+  test('un drenaje que vacía la cola deja un reporte ok para la próxima pantalla', async () => {
+    let calls = 0;
+    const collect = async () => (++calls === 1 ? { retryQueue: 2 } : {});
+    const onDrainReport = jest.fn(async (_report: LogoutDrainReport) => {});
+    const out = await signOutWithGuard({
+      collect,
+      flush: async () => {},
+      signOut: async () => ({}),
+      onDrainReport,
+    });
+
+    expect(out.status).toBe('signed-out');
+    expect(onDrainReport).toHaveBeenCalledTimes(1);
+    const report = onDrainReport.mock.calls[0][0];
+    expect(report.tone).toBe('ok');
+    expect(report.emptied).toBe(true);
+    expect(report.pendingBefore).toBe(2);
+    if (out.status === 'signed-out') expect(out.report).toEqual(report);
+  });
+
+  test('si queda trabajo y el usuario confirma, el reporte es de advertencia', async () => {
+    const onDrainReport = jest.fn(async (_report: LogoutDrainReport) => {});
+    const out = await signOutWithGuard(
+      {
+        collect: async () => ({ retryQueue: 1 }),
+        flush: async () => {
+          throw new Error('offline');
+        },
+        signOut: async () => ({}),
+        onDrainReport,
+      },
+      { confirmed: true },
+    );
+    expect(out.status).toBe('signed-out');
+    const report = onDrainReport.mock.calls[0][0];
+    expect(report.tone).toBe('warn');
+    expect(report.pendingAfter).toBe(1);
+  });
+
+  test('un cierre cancelado no deja un aviso engañoso', async () => {
+    const onDrainReport = jest.fn(async () => {});
+    const out = await signOutWithGuard({
+      collect: async () => ({ retryQueue: 1 }),
+      flush: async () => {
+        throw new Error('offline');
+      },
+      signOut: async () => ({}),
+      onDrainReport,
+    });
+    expect(out.status).toBe('blocked');
+    expect(onDrainReport).not.toHaveBeenCalled();
+  });
+
+  test('sin pendientes no hay reporte que publicar', async () => {
+    const onDrainReport = jest.fn(async () => {});
+    const out = await signOutWithGuard({
+      collect: async () => ({}),
+      flush: jest.fn(async () => {}),
+      signOut: async () => ({}),
+      onDrainReport,
+    });
+    expect(out.status).toBe('signed-out');
+    expect(onDrainReport).not.toHaveBeenCalled();
+  });
+
+  test('un signOut fallido no publica el reporte (la sesión sigue abierta)', async () => {
+    let calls = 0;
+    const onDrainReport = jest.fn(async () => {});
+    const out = await signOutWithGuard({
+      collect: async () => (++calls === 1 ? { retryQueue: 1 } : {}),
+      flush: async () => {},
+      signOut: async () => ({ error: { message: 'boom' } }),
+      onDrainReport,
+    });
+    expect(out.status).toBe('sign-out-failed');
+    expect(onDrainReport).not.toHaveBeenCalled();
+  });
+
+  test('un fallo al persistir el aviso no impide la salida', async () => {
+    let calls = 0;
+    const out = await signOutWithGuard({
+      collect: async () => (++calls === 1 ? { retryQueue: 1 } : {}),
+      flush: async () => {},
+      signOut: async () => ({}),
+      onDrainReport: async () => {
+        throw new Error('storage lleno');
+      },
+    });
+    expect(out.status).toBe('signed-out');
   });
 });
 

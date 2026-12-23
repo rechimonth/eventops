@@ -4283,3 +4283,87 @@ la base.
 - Cifrado local en reposo.
 - Mostrar en la UI que el cierre hizo un intento de drenaje.
 
+
+## HITO 48 — El cierre de sesión informa qué pasó con el trabajo pendiente: COMPLETADO
+
+### Estado del entorno (ejecución HITO 48)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `606a44b`
+  (HITOS 1–47 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (1421 paquetes, 18 s).
+- Este hito no toca SQL: sin migración nueva; `test:rls`/`test:rls:pg`/`test:lww`/`test:sync:*`
+  no se reejecutaron (no cambió nada de base). Sí corrieron `npx jest` y `npm run test:logic`.
+
+### Problema
+
+El HITO 46 hacía un drenaje final best-effort antes de cerrar sesión, pero su
+resultado era invisible. Si lograba subir todo, el logout era silencioso; si no,
+el usuario confirmaba y salía **sin saber** que sus cambios seguían solo en el
+teléfono. La lista de pendientes del HITO 47 ya lo marcaba: «Mostrar en la UI que
+el cierre hizo un intento de drenaje». Sin ese aviso, el usuario cree que su
+trabajo quedó en el servidor cuando puede estar sin sincronizar.
+
+### Decisión de diseño
+
+- Nuevo módulo puro `src/auth/logoutReport.ts`: `buildLogoutReport(before, after)`
+  describe el intento (¿se intentó?, ¿quedó vacío?, pendientes antes/después,
+  cuarentena, lectura fallida) con `tone: 'ok' | 'warn'` y líneas humanas en
+  singular/plural. Regla estricta: solo es `ok` si la cola quedó vacía **y** se
+  pudo leer; un drenaje que deja la cola ilegible es `warn`, nunca éxito fingido.
+- Persistencia consume-once en AsyncStorage (`@eventops/last-logout-report`):
+  `save`/`load`/`consume`/`clear`, parse defensivo (JSON corrupto, tipos raros y
+  mensajes > 300 chars no rompen la pantalla) y descarte por antigüedad (24 h).
+- `signOutWithGuard` (HITO 45/46) calcula el reporte cuando hubo drenaje y lo
+  entrega a un `onDrainReport` inyectable **solo después** de que `signOut`
+  tuvo éxito. Un cierre cancelado o fallido no deja un aviso engañoso. Un fallo
+  al persistir el aviso no impide salir (best-effort).
+- `defaultLogoutDeps` cablea `onDrainReport → saveLogoutReport`.
+- `app/(auth)/login.tsx` —la pantalla que se ve tras salir— consume el reporte
+  una vez y muestra un banner (`Último cierre` / `Último cierre con pendientes`)
+  con las líneas y un botón «Entendido» para descartarlo.
+
+### Archivos
+
+- `src/auth/logoutReport.ts` (nuevo): reporte puro + almacén consume-once.
+- `src/auth/logoutGuard.ts`: `onDrainReport` en `LogoutDeps`, `report` en cada
+  `LogoutOutcome`, publicación tras un `signOut` exitoso, wiring en
+  `defaultLogoutDeps`.
+- `app/(auth)/login.tsx`: banner del último cierre (una sola vez).
+- `__tests__/logoutReport.test.ts` (nuevo, 16): reporte (ok/advertencia/lectura
+  fallida/cuarentena/normalización), persistencia (roundtrip, consume-once,
+  vencimiento, JSON corrupto, clear), parse defensivo y contrato de cableado.
+- `__tests__/logoutGuard.test.ts` (+6): publica reporte `ok` al vaciar; `warn`
+  si queda trabajo y se confirma; **no** publica en cierre cancelado, sin
+  pendientes, ni en `signOut` fallido; un fallo al persistir no bloquea la salida.
+- `package.json`: `logoutReport.test.ts` registrado en `test:logic`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest __tests__/logoutReport.test.ts __tests__/logoutGuard.test.ts` → 52/52.
+- `npm run test:logic` → 36 suites, **493** tests (antes 35/471; +22).
+- `npx jest` → 43 suites, **562** tests (antes 42/540), 0 fallos.
+
+### Control negativo
+
+- Publicar el reporte también en el camino cancelado: falla exactamente
+  «un cierre cancelado no deja un aviso engañoso» (1/36 en rojo). Restaurado.
+- Quitar el `clear` de `consumeLogoutReport`: falla «consumir lo entrega una sola
+  vez». Restaurado; 16/16 y 52/52 verdes.
+
+### Límites honestos
+
+- No se probó en dispositivo: la lógica y el contrato de la UI están testeados,
+  pero el banner se ve en Expo Go/dev build, no en este entorno.
+- El reporte sobrevive 24 h; si el usuario no abre la app en ese plazo, se
+  descarta en silencio (decisión deliberada para no mostrar avisos obsoletos).
+- La verificación de RLS/sync contra Supabase staging sigue pendiente (heredada).
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build.
+- Escáner de cámara (`expo-camera`) para el QR y background fetch real (nativos).
+- Cifrado local en reposo.

@@ -1,14 +1,30 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { View, Text, TextInput, Button } from 'react-native';
 import { useRouter } from 'expo-router';
 import { supabase } from '../../src/lib/supabase';
 import { isMockMode } from '../../src/lib/env';
+import { consumeLogoutReport, type LogoutDrainReport } from '../../src/auth/logoutReport';
+
+const monospace = { fontFamily: 'monospace' as const };
 
 // Login: Supabase Auth (email). En modo mock, entrada directa demo.
+// HITO 48: si la sesión anterior intentó drenar trabajo pendiente, se informa
+// acá una sola vez qué pasó con esos cambios.
 export default function Login() {
   const router = useRouter();
   const [email, setEmail] = useState('');
   const [err, setErr] = useState('');
+  const [drain, setDrain] = useState<LogoutDrainReport | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void consumeLogoutReport().then((report) => {
+      if (alive && report) setDrain(report);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const signIn = async () => {
     setErr('');
@@ -19,6 +35,31 @@ export default function Login() {
 
   return (
     <View style={{ flex: 1, justifyContent: 'center', padding: 24 }}>
+      {drain ? (
+        <View
+          style={{
+            borderWidth: 1,
+            borderColor: drain.tone === 'ok' ? '#2E7D32' : '#F0B429',
+            padding: 12,
+            marginBottom: 16,
+          }}
+        >
+          <Text
+            style={[
+              monospace,
+              { fontWeight: '700', color: drain.tone === 'ok' ? '#2E7D32' : '#F0B429' },
+            ]}
+          >
+            {drain.tone === 'ok' ? 'Último cierre' : 'Último cierre con pendientes'}
+          </Text>
+          {drain.lines.map((line, index) => (
+            <Text key={index} style={monospace}>
+              · {line}
+            </Text>
+          ))}
+          <Button title="Entendido" onPress={() => setDrain(null)} />
+        </View>
+      ) : null}
       <Text style={{ fontSize: 24, fontWeight: '700' }}>EventOps</Text>
       {isMockMode() ? (
         <Button title="Entrar en modo demo (sin backend)" onPress={() => router.replace('/(organizer)/dashboard' as any)} />

@@ -19,6 +19,7 @@ import {
   pendingMemberOpsCount,
   loadDeadMemberOps,
 } from '../lib/membersOutbox';
+import { buildLogoutReport, type LogoutDrainReport } from './logoutReport';
 
 export interface UnsyncedCounts {
   /** Cambios que fallaron y esperan reintento (cola activa). */
@@ -122,6 +123,12 @@ export interface LogoutDeps {
    * y el guard vuelve a medir (pedirá confirmación si algo quedó).
    */
   flush?: () => Promise<unknown>;
+  /**
+   * HITO 48: recibe el reporte del drenaje final para poder mostrarlo en la
+   * siguiente pantalla. Se invoca solo cuando la sesión terminó de verdad: un
+   * cierre cancelado o fallido no deja un aviso engañoso.
+   */
+  onDrainReport?: (report: LogoutDrainReport) => Promise<unknown> | unknown;
 }
 
 export interface LogoutOptions {
@@ -150,9 +157,22 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 export type LogoutOutcome =
-  | { status: 'blocked'; summary: UnsyncedSummary }
-  | { status: 'signed-out'; summary: UnsyncedSummary }
-  | { status: 'sign-out-failed'; summary: UnsyncedSummary; error: unknown };
+  | { status: 'blocked'; summary: UnsyncedSummary; report?: LogoutDrainReport }
+  | { status: 'signed-out'; summary: UnsyncedSummary; report?: LogoutDrainReport }
+  | {
+      status: 'sign-out-failed';
+      summary: UnsyncedSummary;
+      error: unknown;
+      report?: LogoutDrainReport;
+    };
+
+function snapshotOf(summary: UnsyncedSummary) {
+  return {
+    pending: summary.pending,
+    quarantined: summary.quarantined,
+    readFailed: summary.readFailed,
+  };
+}
 
 /**
  * Recolecta el trabajo local y ejecuta el logout solo si no hay pendientes o si
@@ -160,16 +180,22 @@ export type LogoutOutcome =
  * (HITO 46): si logra vaciar las colas, el cierre es silencioso; si falla, se
  * vuelve a medir y se pide confirmación como siempre. Un fallo del propio
  * `signOut` no se traga: se devuelve para que la UI muestre el error.
+ *
+ * HITO 48: si hubo drenaje, el resultado se pasa a `onDrainReport` solo cuando
+ * la sesión ya terminó, para que la siguiente pantalla informe qué pasó con los
+ * cambios. Un cierre cancelado no deja aviso.
  */
 export async function signOutWithGuard(
   deps: LogoutDeps,
   options: LogoutOptions = {},
 ): Promise<LogoutOutcome> {
   let summary = summarizeUnsynced(await deps.collect());
+  let report: LogoutDrainReport | undefined;
 
   // Solo vale la pena drenar si hay trabajo activo o si no pudimos leer las
   // colas. La cuarentena requiere decisión manual: drenarla no la vacía.
   if (deps.flush && (summary.pending > 0 || summary.readFailed)) {
+    const before = snapshotOf(summary);
     try {
       const flush = deps.flush;
       await withTimeout(
@@ -180,19 +206,31 @@ export async function signOutWithGuard(
       // Best-effort: el resumen re-colectado decide si hay que avisar.
     }
     summary = summarizeUnsynced(await deps.collect());
+    report = buildLogoutReport(before, snapshotOf(summary));
   }
 
   if (decideLogout(summary, options.confirmed === true) === 'warn') {
-    return { status: 'blocked', summary };
+    return { status: 'blocked', summary, report };
   }
+
+  const publish = async () => {
+    if (!report || !deps.onDrainReport) return;
+    try {
+      await deps.onDrainReport(report);
+    } catch {
+      // Un fallo al persistir el aviso no puede impedir la salida.
+    }
+  };
+
   try {
     const result = await deps.signOut();
     if (result && typeof result === 'object' && 'error' in result && result.error) {
-      return { status: 'sign-out-failed', summary, error: result.error };
+      return { status: 'sign-out-failed', summary, error: result.error, report };
     }
-    return { status: 'signed-out', summary };
+    await publish();
+    return { status: 'signed-out', summary, report };
   } catch (error) {
-    return { status: 'sign-out-failed', summary, error };
+    return { status: 'sign-out-failed', summary, error, report };
   }
 }
 
@@ -258,6 +296,11 @@ export function defaultLogoutDeps(): LogoutDeps {
     flush: async () => {
       const { finalFlush } = await import('../sync/finalFlush');
       return finalFlush();
+    },
+    // HITO 48: deja el resultado del drenaje para la pantalla de login.
+    onDrainReport: async (report) => {
+      const { saveLogoutReport } = await import('./logoutReport');
+      return saveLogoutReport(report);
     },
     signOut: async () => {
       const { supabase } = await import('../lib/supabase');
