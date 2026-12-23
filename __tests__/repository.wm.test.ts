@@ -523,6 +523,9 @@ describe('repositorio live (WatermelonDB)', () => {
       repo.createBudgetItem(db, { eventId: ev.id, concept: 'X', amount: 10, taxRate: -0.1 }),
     ).rejects.toThrow(/alícuota/);
     await expect(
+      repo.createBudgetItem(db, { eventId: ev.id, concept: 'X', amount: 10, taxRate: 1.1 }),
+    ).rejects.toThrow(/alícuota/);
+    await expect(
       repo.createBudgetItem(db, { eventId: ev.id, concept: 'X', amount: Number.NaN }),
     ).rejects.toThrow(/monto/i);
   });
