@@ -179,6 +179,20 @@ La interfaz actual es táctil/accesible (selección de mesa y acción por invita
 - WhatsApp no envía mensajes; solo existe el conteo de pendientes de RSVP.
 
 
+## Seguridad de la cola de colaboradores (etapa 4)
+
+La cola offline de cambios de rol/baja y su cuarentena se guardan cifradas en el dispositivo cuando está instalada la clave local. Reutilizan AES-256-GCM y el sobre enc1 existente, vinculado al contexto AAD event_members.payload.
+
+- Se cifran tanto las operaciones pendientes como las rechazadas permanentemente. Los identificadores del evento/usuario y los detalles de la operación no quedan visibles en el JSON de AsyncStorage.
+- Las colas antiguas en JSON plano siguen siendo legibles. Cuando existe la clave, la primera escritura posterior las vuelve a guardar cifradas.
+- Si falta la clave original, se restaura otra clave o el contenido está dañado, la cola se marca como bloqueada/no disponible. El contador se muestra como desconocido, no como cero; no se drena, no se interpreta como vacía y no se sobrescribe.
+- Antes de drenar cambios hacia Supabase se comprueba que se puedan abrir ambas colas. Los fallos permanentes se guardan en cuarentena antes de actualizar la cola activa.
+- El panel de colaboradores indica si el cifrado no está disponible en el entorno, si detecta una cola legacy o si hay contenido bloqueado.
+
+En Expo Go, web o modo de pruebas, si la inicialización local no instala una clave de cifrado, el almacenamiento sigue siendo texto plano y el panel lo advierte. Para datos reales se debe usar un build nativo con SecureStore inicializado y conservar la clave original del dispositivo. La recuperación de una cola cifrada no es posible usando una clave diferente.
+
+Esta etapa no agrega tablas ni migraciones de Supabase: protege las intenciones pendientes en el almacenamiento local. La validación automatizada cubre cifrado, compatibilidad legacy, clave ausente/ajena, cuarentena bloqueada y contenido corrupto; todavía hace falta verificar recuperación de la clave en un dispositivo Android real.
+
 ## Estado de lanzamiento
 
 Esta rama es una candidata de integración, no una versión de producción. Antes de publicar: configurar un EAS projectId real y `EXPO_TOKEN`, compilar Android con `EXPO_PUBLIC_USE_MOCKS=false`, aplicar migraciones en Supabase staging, validar dos tenants y roles reales, y revisar la política de cifrado para web. El webhook de Mercado Pago almacena notificaciones verificadas como `verified_unmapped`; no concede suscripciones ni acceso hasta completar el mapeo de producto/tenant. Las migraciones `0018` y `0019` normalizan alícuotas de IVA a fracciones y eliminan PII/capabilities de la bitácora histórica y futura. La migración `0020` crea el rate limiter compartido y el RPC de readiness; la `0021` agrega lectura pública de la invitación por capability con una lista cerrada de columnas. Ambas deben aplicarse en Supabase staging antes de desplegar el backend.

@@ -5103,3 +5103,45 @@ primera escritura posterior la migra; no hay migración explícita ni pérdida.
    `test:sync:pg`, `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
 3. Verificación en dispositivo/dev build (background fetch, SecureStore,
    cámara y cifrado en reposo de base + cola).
+
+
+## HITO 56 — Outbox de colaboradores cifrado y recuperable: IMPLEMENTADO
+
+### Problema verificado
+
+Después del HITO 55, la cola general de sincronización ya protegía el payload completo, pero el outbox offline de colaboradores seguía guardando en AsyncStorage el snapshot con eventId, userId, rol, operación, tiempo y motivo de cuarentena en JSON plano. La lectura anterior trataba un snapshot inválido como una lista vacía. Aplicar ese comportamiento a un blob cifrado sin llave habría permitido borrar silenciosamente la única copia de una intención pendiente al guardar una cola vacía.
+
+### Decisión
+
+Cerrar el hueco usando el mismo cifrador AES-256-GCM y el helper de cola existente, sin crear una segunda implementación criptográfica.
+
+- Se cifran los snapshots completos de la cola activa y de la cuarentena con el contexto AAD event_members.payload.
+- Se detecta y conserva la compatibilidad con snapshots heredados en JSON plano. Cuando la clave local está activa, la siguiente escritura los migra al sobre cifrado.
+- Una clave ausente, equivocada, un sobre alterado o un snapshot corrupto no se convierten en cero operaciones. La lectura devuelve error controlado; el estado de UI expone locked/corrupt y el conteo queda null.
+- Antes de escribir se lee y valida el contenido previo. Si está bloqueado, corrupto o falla la lectura, no se reemplaza.
+- Antes del drenaje remoto se exige que tanto el outbox activo como la cuarentena sean legibles. Se impide subir operaciones cuando alguna cola local no puede abrirse.
+- Los rechazos permanentes se persisten primero en cuarentena y luego se actualiza la cola activa, reduciendo el riesgo de perder la única copia de un cambio.
+- El panel muestra estado de cifrado disponible/no disponible, aviso de cola heredada, contador pendiente y advertencias separadas para outbox y cuarentena bloqueados.
+
+### Archivos
+
+- src/lib/membersOutbox.ts: snapshots cifrados, estado de almacenamiento, error tipado y escrituras protegidas contra sobrescritura.
+- src/lib/membersClient.ts: guard de legibilidad antes de cualquier drenaje y persistencia de cuarentena antes de actualizar la cola activa.
+- src/live/LiveMembersPanel.tsx: estados y avisos visibles para datos bloqueados, legacy y entornos sin clave.
+- __tests__/membersOutbox.test.ts: pruebas de cifrado de ambas colas, lectura/reescritura legacy, ausencia de clave, clave ajena, cuarentena bloqueada y blob corrupto.
+
+### Verificación
+
+- Se agregaron seis escenarios de regresión al test de outbox.
+- Los snapshots cifrados no exponen eventId/userId en el JSON de AsyncStorage; con la clave correcta se recuperan sin alterar operaciones ni motivos.
+- Una clave ausente/ajena o un blob corrupto se reporta como no disponible y las escrituras conservan exactamente el contenido almacenado.
+- La cuarentena bloqueada detiene el guard de drenaje aunque la cola activa sea legible.
+- La verificación de CI de este hito se registra en el PR cuando finalice la ejecución correspondiente.
+
+### Límites honestos
+
+- Si el entorno no ha inicializado un FieldCipher (por ejemplo, tests, web o Expo Go), el helper existente funciona en modo identidad: se conserva compatibilidad, pero los datos nuevos permanecen en claro. El panel lo advierte; no se afirma que esos entornos cifren.
+- Si se pierde la clave original, el contenido autenticado no puede descifrarse con otra clave. Se conserva el blob para recuperación posterior con la clave original; no se puede reconstruir a partir del ciphertext.
+- La recuperación de SecureStore/keystore y el ciclo de restauración de clave todavía requieren prueba en un Android físico/dev build.
+- No se aplicaron cambios de esquema ni migraciones remotas de Supabase.
+
