@@ -7,6 +7,7 @@ import {
   localToRemote,
   maxUpdatedAtMs,
   msToIso,
+  normalizeTaxRate,
   remoteToLocal,
   splitRemoteRows,
   type SyncTable,
@@ -60,6 +61,26 @@ describe('remoteToLocal (Supabase -> Watermelon)', () => {
   test('propaga el tombstone como booleano', () => {
     const local = remoteToLocal('guests', { id: 'g1', is_deleted: true });
     expect(local.is_deleted).toBe(true);
+  });
+});
+
+describe('tax_rate normalisation (fraction = 21% -> 0.21)', () => {
+  test('normaliza porcentajes históricos al leer desde Postgres', () => {
+    expect(remoteToLocal('budget_items', { id: 'b1', tax_rate: '21.00' }).tax_rate).toBe(0.21);
+    expect(remoteToLocal('budget_items', { id: 'b2', tax_rate: '10.50' }).tax_rate).toBe(0.105);
+    expect(remoteToLocal('budget_items', { id: 'b3', tax_rate: '0.2100' }).tax_rate).toBe(0.21);
+  });
+
+  test('normaliza filas locales heredadas antes del push', () => {
+    expect(localToRemote('budget_items', { id: 'b1', tax_rate: 21 }).tax_rate).toBe(0.21);
+    expect(localToRemote('budget_items', { id: 'b2', tax_rate: 10.5 }).tax_rate).toBe(0.105);
+    expect(localToRemote('budget_items', { id: 'b3', tax_rate: 0.105 }).tax_rate).toBe(0.105);
+  });
+
+  test('rechaza tasas inválidas', () => {
+    expect(normalizeTaxRate(21)).toBe(0.21);
+    expect(() => normalizeTaxRate(101)).toThrow(RangeError);
+    expect(() => normalizeTaxRate(-1)).toThrow(RangeError);
   });
 });
 
