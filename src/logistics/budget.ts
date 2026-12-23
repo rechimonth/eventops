@@ -5,10 +5,23 @@ export const SHADOW_RATE = 0.2;
 
 const cents = (n: number) => Math.round(n * 100) / 100;
 
+/**
+ * Canonical rate is fractional (0.21 = 21%). Values above 1 are treated as
+ * legacy percentages from older clients/database rows and normalized.
+ */
+export function normalizeTaxRate(value: unknown): number {
+  if (value === null || value === undefined || value === '') return 0.21;
+  const rate = Number(value);
+  if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
+    throw new RangeError('IVA inválido: debe estar entre 0% y 100%');
+  }
+  const fraction = rate > 1 ? rate / 100 : rate;
+  return Math.round(fraction * 10000) / 10000;
+}
+
 export function quoteWithShadow(amount: number, taxRate = 0.21) {
   if (!Number.isFinite(amount) || amount < 0) throw new RangeError('monto inválido');
-  if (!Number.isFinite(taxRate) || taxRate < 0 || taxRate > 1) throw new RangeError('IVA inválido (usar fracción entre 0 y 1)');
-  const tax = cents(amount * taxRate);
+  const tax = cents(amount * normalizeTaxRate(taxRate));
   const shadow = cents(amount * SHADOW_RATE);
   return { base: cents(amount), tax, shadow, total: cents(cents(amount) + tax + shadow) };
 }
