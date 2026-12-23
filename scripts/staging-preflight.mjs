@@ -56,6 +56,13 @@ function validate({ app, eas, env = {}, requireLive = false }) {
       errors.push('EXPO_PUBLIC_SUPABASE_URL must be a real HTTPS Supabase staging URL.');
     }
 
+    const expectedProjectRef = env.EXPECTED_SUPABASE_STAGING_PROJECT_REF?.trim();
+    if (!expectedProjectRef) {
+      errors.push('Missing EXPECTED_SUPABASE_STAGING_PROJECT_REF; refusing to validate an unbound Supabase URL.');
+    } else if (parsedUrl && parsedUrl.hostname.toLowerCase() !== (expectedProjectRef + '.supabase.co').toLowerCase()) {
+      errors.push('EXPO_PUBLIC_SUPABASE_URL does not match the configured Supabase staging project ref.');
+    }
+
     const anonKey = env.EXPO_PUBLIC_SUPABASE_ANON_KEY?.trim();
     if (!anonKey || anonKey.length < 20 || /\.\.\.|placeholder|replace.?me/i.test(anonKey)) {
       errors.push('Missing a real EXPO_PUBLIC_SUPABASE_ANON_KEY in the EAS preview environment.');
@@ -106,6 +113,7 @@ function selfTest() {
   };
   const validEnv = {
     EAS_PROJECT_ID: '123e4567-e89b-42d3-a456-426614174000',
+    EXPECTED_SUPABASE_STAGING_PROJECT_REF: 'eventops-staging',
     EXPO_PUBLIC_SUPABASE_URL: 'https://eventops-staging.supabase.co',
     EXPO_PUBLIC_SUPABASE_ANON_KEY: 'sb_publishable_staging_key_for_tests_only',
     EXPO_PUBLIC_USE_MOCKS: 'false',
@@ -117,6 +125,7 @@ function selfTest() {
     ['rejects a missing EAS project ID', { app, eas, env: { ...validEnv, EAS_PROJECT_ID: '' }, requireLive: true }, false],
     ['rejects enabled mocks', { app, eas, env: { ...validEnv, EXPO_PUBLIC_USE_MOCKS: 'true' }, requireLive: true }, false],
     ['rejects a Supabase placeholder URL', { app, eas, env: { ...validEnv, EXPO_PUBLIC_SUPABASE_URL: 'https://xyzcompany.supabase.co' }, requireLive: true }, false],
+    ['rejects a Supabase URL for the wrong project', { app, eas, env: { ...validEnv, EXPO_PUBLIC_SUPABASE_URL: 'https://production-project.supabase.co' }, requireLive: true }, false],
     ['rejects a public privileged key', { app, eas, env: { ...validEnv, EXPO_PUBLIC_SUPABASE_SERVICE_ROLE_KEY: 'never' }, requireLive: true }, false],
     ['rejects a demo staging profile', {
       app,
