@@ -18,7 +18,9 @@ import {
   captureRawSnapshot,
   replaceDatabaseSnapshot,
   replaceTenantStorage,
+  sealOfflineQueueSnapshots,
 } from '../src/db/localBackup';
+import { isSealedPayload, openPayload, sealPayload } from '../src/sync/queueCrypto';
 
 const KEY = new Uint8Array(32).fill(0x58);
 const IV = (n: number) => new Uint8Array(n).fill(0x32);
@@ -181,3 +183,43 @@ describe('backup lógico SQLite + colas locales', () => {
     expect(storage.values.get('@eventops/auth/token')).toBe('session-token');
   });
 });
+
+
+  test('normaliza colas legacy en claro a AES-GCM y mantiene sobres ya sellados', () => {
+    const existingSealed = sealPayload('guests', { full_name: 'Ya cifrado' });
+    const queues: Record<string, string> = {
+      '@eventops/retry-queue': JSON.stringify([
+        { id: 'retry-1', table: 'guests', payload: { full_name: 'Ana Pérez' } },
+        { id: 'retry-2', table: 'guests', payload: existingSealed },
+      ]),
+      '@eventops/retry-dead-letter': JSON.stringify([]),
+      '@eventops/members-outbox': JSON.stringify({ v: 1, ops: [{ eventId: 'event-1', role: 'staff' }] }),
+      '@eventops/members-outbox-dead': JSON.stringify({ v: 1, ops: [] }),
+    };
+
+    sealOfflineQueueSnapshots(queues, (table, payload) => sealPayload(table, payload));
+
+    const retry = JSON.parse(queues['@eventops/retry-queue']);
+    expect(isSealedPayload(retry[0].payload)).toBe(true);
+    expect(openPayload('guests', retry[0].payload)).toEqual({
+      payload: { full_name: 'Ana Pérez' },
+      locked: false,
+    });
+    expect(retry[1].payload).toEqual(existingSealed);
+
+    const outbox = JSON.parse(queues['@eventops/members-outbox']);
+    expect(isSealedPayload(outbox)).toBe(true);
+    expect(openPayload('event_members', outbox)).toEqual({
+      payload: { v: 1, ops: [{ eventId: 'event-1', role: 'staff' }] },
+      locked: false,
+    });
+    expect(JSON.parse(queues['@eventops/retry-dead-letter'])).toEqual([]);
+  });
+
+  test('rechaza una cola offline dañada antes de escribir un backup o reemplazar el dispositivo', () => {
+    const queues = {
+      '@eventops/retry-queue': '{"truncated":',
+    };
+    expect(() => sealOfflineQueueSnapshots(queues, (table, payload) => sealPayload(table, payload)))
+      .toThrow(/JSON dañado/);
+  });
