@@ -1,5 +1,6 @@
 import express, { Request, Response, NextFunction } from 'express';
 import { createClient } from '@supabase/supabase-js';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 
 // EventOps AI/ops backend (Node ligero), extraído a una factory para poder
 // probarlo sin efectos de import (server.ts solo valida env y hace listen).
@@ -18,6 +19,7 @@ import { createClient } from '@supabase/supabase-js';
 
 export interface SupabaseLike {
   from(table: string): any;
+  rpc(functionName: string, args?: Record<string, unknown>): any;
 }
 
 export interface AppDeps {
@@ -27,6 +29,8 @@ export interface AppDeps {
   groqApiKey?: string;
   groqModel?: string;
   landingOrigin?: string;
+  mercadoPagoWebhookSecret?: string;
+  mercadoPagoAccessToken?: string;
   /** Verifica el JWT y devuelve el usuario, o null si es inválido/expirado. */
   getUser?(token: string): Promise<{ id: string } | null>;
   /** Cliente anon atado al JWT del usuario: aplica RLS como ese usuario. */
@@ -39,6 +43,29 @@ export interface AppDeps {
 }
 
 const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
+
+function verifyMercadoPagoSignature(
+  header: string,
+  requestId: string,
+  resourceId: string,
+  secret: string,
+): boolean {
+  const parts = new Map<string, string>();
+  for (const part of header.split(',')) {
+    const separator = part.indexOf('=');
+    if (separator < 1) continue;
+    parts.set(part.slice(0, separator).trim(), part.slice(separator + 1).trim());
+  }
+  const timestamp = parts.get('ts');
+  const suppliedHash = parts.get('v1');
+  if (!timestamp || !/^\\d+$/.test(timestamp) || !suppliedHash || !/^[a-f0-9]{64}$/i.test(suppliedHash)) {
+    return false;
+  }
+  const manifest = `id:${resourceId};request-id:${requestId};ts:${timestamp};`;
+  const expected = createHmac('sha256', secret).update(manifest).digest();
+  const supplied = Buffer.from(suppliedHash, 'hex');
+  return supplied.length === expected.length && timingSafeEqual(supplied, expected);
+}
 
 function defaultGetUser(deps: AppDeps) {
   return async (token: string): Promise<{ id: string } | null> => {
@@ -223,46 +250,119 @@ export function createApp(deps: AppDeps): express.Express {
     }
   });
 
-  // RSVP inbound: solo con slug de invitación (nunca por teléfono). Público por
-  // capability: aquí sí se usa service_role, pero acotado al slug exacto.
+  // RSVP inbound: el slug es una capability aleatoria. La RPC aplica el
+  // reloj LWW monotónico, respeta tombstones y solo actualiza esa invitación.
   app.post('/rsvp', limiter(20), async (req: Request, res: Response) => {
     const { slug, status, dietary } = req.body as { slug?: string; status?: string; dietary?: string };
     if (!slug || typeof slug !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(slug)) {
-      return void res.status(400).json({ ok: false, error: 'slug inválido' });
+      return res.status(400).json({ ok: false, error: 'slug inválido' });
     }
     if (status !== undefined && status !== 'confirmed' && status !== 'declined') {
-      return void res.status(400).json({ ok: false, error: 'status inválido' });
+      return res.status(400).json({ ok: false, error: 'status inválido' });
+    }
+    if (dietary !== undefined && typeof dietary !== 'string') {
+      return res.status(400).json({ ok: false, error: 'dietary inválido' });
     }
     try {
       const sb = createServiceClient();
-      const diet = String(dietary ?? '').slice(0, 200);
-      const { data, error } = await sb
-        .from('guests')
-        .update({ rsvp_status: status ?? 'confirmed', dietary: diet, last_write_at: new Date().toISOString() })
-        .eq('invite_slug', slug)
-        .eq('is_deleted', false)
-        .select('id');
+      const { data, error } = await sb.rpc('rsvp_by_slug', {
+        p_slug: slug,
+        p_status: status ?? 'confirmed',
+        p_dietary: dietary === undefined ? null : dietary.slice(0, 200),
+      });
       if (error) throw error;
-      if (!data?.length) return void res.status(404).json({ ok: false });
-      res.json({ ok: true });
+      if (Number(data ?? 0) < 1) return res.status(404).json({ ok: false });
+      return res.json({ ok: true });
     } catch {
-      res.status(500).json({ ok: false });
+      return res.status(503).json({ ok: false, error: 'rsvp_unavailable' });
     }
   });
 
-  // Webhook Mercado Pago: secreto + anti-replay genérico (x-request-id único 10 min).
-  // TODO: migrar a HMAC-SHA256 según formato vigente de MP antes de activar en prod.
-  const seenWebhooks = new Map<string, number>();
-  app.post('/webhooks/mercadopago', (req: Request, res: Response) => {
-    const sig = req.headers['x-signature'];
-    const rid = req.headers['x-request-id'];
-    if (!sig || sig !== process.env.MERCADOPAGO_WEBHOOK_SECRET) return void res.status(401).json({ ok: false });
-    if (!rid || typeof rid !== 'string') return void res.status(400).json({ ok: false });
-    const now = Date.now();
-    for (const [k, t] of seenWebhooks) if (now - t > 10 * 60 * 1000) seenWebhooks.delete(k);
-    if (seenWebhooks.has(rid)) return void res.status(401).json({ ok: false });
-    seenWebhooks.set(rid, now);
-    res.json({ ok: true });
+  // Webhook Mercado Pago: manifiesto oficial HMAC-SHA256 y deduplicación
+  // durable en PostgreSQL. La notificación nunca concede acceso por sí sola:
+  // se recupera el pago desde MP y se guarda como verified_unmapped hasta que
+  // exista una regla explícita de producto/tenant/entitlement.
+  app.post('/webhooks/mercadopago', async (req: Request, res: Response) => {
+    const signature = req.headers['x-signature'];
+    const requestId = req.headers['x-request-id'];
+    const queryId = req.query['data.id'];
+    const bodyId = (req.body as { data?: { id?: unknown } } | undefined)?.data?.id;
+    const resourceId = typeof queryId === 'string'
+      ? queryId
+      : typeof bodyId === 'string' || typeof bodyId === 'number' ? String(bodyId) : '';
+    const resourceType = String((req.body as any)?.type ?? req.query.topic ?? '');
+
+    if (typeof requestId !== 'string' || requestId.length < 1 || requestId.length > 200) {
+      return res.status(400).json({ ok: false, error: 'missing_request_id' });
+    }
+    if (!resourceId || resourceId.length > 128) {
+      return res.status(400).json({ ok: false, error: 'missing_resource_id' });
+    }
+    if (!deps.mercadoPagoWebhookSecret) {
+      return res.status(503).json({ ok: false, error: 'webhook_not_configured' });
+    }
+    if (typeof signature !== 'string' ||
+        !verifyMercadoPagoSignature(signature, requestId, resourceId, deps.mercadoPagoWebhookSecret)) {
+      return res.status(401).json({ ok: false, error: 'invalid_signature' });
+    }
+
+    try {
+      let payment: Record<string, unknown> | null = null;
+      if (resourceType === 'payment') {
+        if (!/^\\d+$/.test(resourceId)) {
+          return res.status(400).json({ ok: false, error: 'invalid_payment_id' });
+        }
+        if (!deps.mercadoPagoAccessToken) {
+          return res.status(503).json({ ok: false, error: 'payment_lookup_not_configured' });
+        }
+        const upstream = await doFetch(
+          `https://api.mercadopago.com/v1/payments/${encodeURIComponent(resourceId)}`,
+          { headers: { Authorization: `Bearer ${deps.mercadoPagoAccessToken}` } },
+        );
+        if (!upstream.ok) return res.status(502).json({ ok: false, error: 'payment_lookup_failed' });
+        const resource = await upstream.json() as Record<string, unknown>;
+        if (String(resource.id ?? '') !== resourceId) {
+          return res.status(502).json({ ok: false, error: 'payment_id_mismatch' });
+        }
+        payment = {
+          id: resource.id,
+          status: resource.status,
+          status_detail: resource.status_detail,
+          external_reference: resource.external_reference,
+          transaction_amount: resource.transaction_amount,
+          currency_id: resource.currency_id,
+          live_mode: resource.live_mode,
+          date_approved: resource.date_approved,
+        };
+      }
+
+      const sb = createServiceClient();
+      const { error } = await sb.from('mercadopago_webhook_events').insert({
+        request_id: requestId,
+        resource_type: resourceType || 'unknown',
+        resource_id: resourceId,
+        action: typeof (req.body as any)?.action === 'string' ? (req.body as any).action : null,
+        live_mode: typeof payment?.live_mode === 'boolean' ? payment.live_mode : null,
+        payment_status: typeof payment?.status === 'string' ? payment.status : null,
+        payment_status_detail: typeof payment?.status_detail === 'string' ? payment.status_detail : null,
+        external_reference: typeof payment?.external_reference === 'string' ? payment.external_reference : null,
+        transaction_amount: typeof payment?.transaction_amount === 'number' ? payment.transaction_amount : null,
+        currency_id: typeof payment?.currency_id === 'string' ? payment.currency_id : null,
+        date_approved: typeof payment?.date_approved === 'string' ? payment.date_approved : null,
+        processing_status: payment ? 'verified_unmapped' : 'verified_unhandled',
+      });
+      if (error?.code === '23505') {
+        return res.status(200).json({ ok: true, duplicate: true });
+      }
+      if (error) return res.status(503).json({ ok: false, error: 'webhook_persistence_failed' });
+      return res.status(200).json({
+        ok: true,
+        stored: true,
+        processing: payment ? 'verified_unmapped' : 'verified_unhandled',
+      });
+    } catch {
+      return res.status(503).json({ ok: false, error: 'webhook_temporarily_unavailable' });
+    }
   });
 
   // Handler final: nunca stack ni mensajes internos.
