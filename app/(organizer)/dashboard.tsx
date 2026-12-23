@@ -787,7 +787,7 @@ function DashboardMock() {
 }
 
 function DashboardLive() {
-  const { eventId, guests, providers, gantt, budget, advanceProvider, loading, error, createEvent } = useLiveDB();
+  const { eventId, eventRole, roleLoading, guests, providers, gantt, budget, advanceProvider, loading, error, createEvent } = useLiveDB();
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -800,11 +800,13 @@ function DashboardLive() {
       </View>
     );
   }
-  if (loading) {
+  if (loading || (eventId && roleLoading)) {
     return (
       <View style={{ flex: 1, padding: 16 }}>
         <SyncSemaphore />
-        <Text style={{ fontFamily: 'monospace' }}>Cargando datos locales…</Text>
+        <Text style={{ fontFamily: 'monospace' }}>
+          {loading ? 'Cargando datos locales…' : 'Verificando permisos del evento…'}
+        </Text>
       </View>
     );
   }
@@ -842,12 +844,16 @@ function DashboardLive() {
       demo={false}
       actions={
         <>
-          <LiveEventEditor key={eventId} />
-          <LiveCreateForms />
-          <LiveManagePanel />
+          {eventRole === 'owner' ? <LiveEventEditor key={eventId} /> : null}
+          {eventRole === 'owner' || eventRole === 'manager' ? (
+            <>
+              <LiveCreateForms />
+              <LiveManagePanel />
+              <QrCheckin key={`qr:${eventId}`} eventId={eventId} />
+            </>
+          ) : null}
           <LiveMembersPanel key={`members:${eventId}`} />
           <LiveAIPanel key={`ai:${eventId}`} />
-          <QrCheckin key={`qr:${eventId}`} eventId={eventId} />
           <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>
             AUDITORÍA
           </Text>
