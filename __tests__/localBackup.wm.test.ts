@@ -185,6 +185,9 @@ describe('backup lógico SQLite + colas locales', () => {
 });
 
 
+describe('normalización cifrada de colas durante backup', () => {
+  beforeEach(() => setFieldCipher(cipher));
+  afterEach(() => resetFieldCrypto());
   test('normaliza colas legacy en claro a AES-GCM y mantiene sobres ya sellados', () => {
     const existingSealed = sealPayload('guests', { full_name: 'Ya cifrado' });
     const queues: Record<string, string> = {
@@ -223,3 +226,5 @@ describe('backup lógico SQLite + colas locales', () => {
     expect(() => sealOfflineQueueSnapshots(queues, (table, payload) => sealPayload(table, payload)))
       .toThrow(/JSON dañado/);
   });
+
+});
