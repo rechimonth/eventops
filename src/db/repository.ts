@@ -630,8 +630,8 @@ export async function createBudgetItem(
     throw new Error('El monto debe ser un número mayor o igual a cero');
   }
   const taxRate = input.taxRate ?? 0.21;
-  if (!Number.isFinite(taxRate) || taxRate < 0) {
-    throw new Error('La alícuota debe ser un número mayor o igual a cero');
+  if (!Number.isFinite(taxRate) || taxRate < 0 || taxRate > 1) {
+    throw new Error('La alícuota debe ser una fracción entre cero y uno');
   }
 
   const items = db.get<BudgetItemModel>('budget_items');
