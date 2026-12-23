@@ -28,7 +28,7 @@ import { resolveSecureStore, secureKeyFor, type SecureKVStore } from '../lib/sec
 
 export const FIELD_KEY_ID = '@eventops/db-field-key-v1';
 
-export type FieldEncryptionStatus = 'unknown' | 'enabled' | 'unavailable' | 'error';
+export type FieldEncryptionStatus = 'unknown' | 'enabled' | 'unavailable' | 'recovery_required' | 'error';
 
 export interface FieldEncryptionState {
   status: FieldEncryptionStatus;
@@ -40,6 +40,11 @@ export interface InitFieldEncryptionDeps {
   secure?: SecureKVStore | null;
   /** Fuente aleatoria; por defecto `expo-crypto`/WebCrypto. */
   random?: RandomBytes | null;
+  /**
+   * Inspecciona SQLite y las colas persistidas antes de crear una clave nueva.
+   * Es obligatorio cuando SecureStore no contiene todavía la clave.
+   */
+  hasExistingEncryptedData?: () => Promise<boolean>;
 }
 
 let state: FieldEncryptionState = { status: 'unknown' };
@@ -147,6 +152,36 @@ async function load(deps: InitFieldEncryptionDeps): Promise<FieldEncryptionState
   }
 
   if (key === null) {
+    if (!deps.hasExistingEncryptedData) {
+      state = {
+        status: 'error',
+        message: 'no se verificó el almacenamiento local antes de crear una clave nueva',
+      };
+      console.warn(`[db] ${state.message}`);
+      return state;
+    }
+
+    let hasEncryptedData: boolean;
+    try {
+      hasEncryptedData = await deps.hasExistingEncryptedData();
+    } catch (error) {
+      state = {
+        status: 'error',
+        message: `no se pudo inspeccionar el almacenamiento local; no se generó otra clave: ${messageOf(error)}`,
+      };
+      console.warn(`[db] ${state.message}`);
+      return state;
+    }
+
+    if (hasEncryptedData) {
+      state = {
+        status: 'recovery_required',
+        message: 'hay datos cifrados pero falta la clave original; no se generó ni guardó una clave nueva',
+      };
+      console.warn(`[db] ${state.message}`);
+      return state;
+    }
+
     try {
       key = random(KEY_BYTES);
       if (!(key instanceof Uint8Array) || key.length !== KEY_BYTES) {
