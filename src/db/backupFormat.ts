@@ -71,7 +71,7 @@ function fail(message: string): never {
 
 export function createLocalBackupFile(
   payload: LocalBackupPayload,
-  cipher: BackupCipher,
+  cipher: Pick<BackupCipher, 'seal'>,
 ): string {
   const plaintext = JSON.stringify(payload);
   if (plaintext.length > LOCAL_BACKUP_MAX_PAYLOAD_CHARS) {
