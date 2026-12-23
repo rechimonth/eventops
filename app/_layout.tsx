@@ -13,11 +13,6 @@ import * as Sentry from 'sentry-expo';
 
 Sentry.init({ dsn: process.env.EXPO_PUBLIC_SENTRY_DSN, enableInExpoDevelopment: false });
 
-// HITO 51: el pull periódico vive en el proceso React y muere al cerrar la app.
-// Al cargar el bundle (también en un arranque headless de background fetch) se
-// registra la tarea; si no hay módulos nativos (web/Expo Go) no hace nada.
-if (!isMockMode()) void registerBackgroundPull();
-
 // HITO 54: la llave del cifrado en reposo se resuelve antes de que la UI lea
 // la base. No bloquea el render: si llega tarde, el motor de sync la espera
 // antes de traer datos (ver syncEngine).
@@ -31,6 +26,11 @@ if (!isMockMode()) {
     if (state.status === 'enabled') void sealExistingRows(database, { store: AsyncStorage });
   });
 }
+
+// HITO 51: el pull periódico vive en el proceso React y muere al cerrar la app.
+// Al cargar el bundle (también en un arranque headless de background fetch) se
+// registra la tarea; si no hay módulos nativos (web/Expo Go) no hace nada.
+if (!isMockMode()) void registerBackgroundPull();
 
 export default function Layout() {
   return (
