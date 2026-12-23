@@ -36,7 +36,7 @@ La restauración puede ser necesaria después de restaurar un backup local compa
 5. La app inspecciona un sobre cifrado existente y prueba su autenticación AES-GCM con el código. Solo después de una verificación correcta guarda la clave en SecureStore.
 6. Comprobar que la app vuelve a abrir los datos y que no aparece `enc1.*` en la interfaz. Revisar que las colas pendientes siguen presentes y pueden drenarse al recuperar conectividad.
 
-La restauración no reemplaza una clave local válida diferente. Una clave importada incorrecta no se guarda. Si no se puede inspeccionar SQLite o las colas, la app permanece bloqueada: no genera una clave nueva a ciegas.
+La restauración no reemplaza una clave local que ya autentica el ciphertext presente. En cambio, si el SecureStore contiene una clave válida de otra instalación que no puede abrir los datos locales, el código importado puede sustituirla únicamente después de autenticar correctamente un sobre AES-GCM existente. Una clave importada incorrecta no se guarda. Si no se puede inspeccionar SQLite o las colas, la app permanece bloqueada: no genera una clave nueva a ciegas.
 
 ## Instalación nueva sin ciphertext
 
