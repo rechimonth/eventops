@@ -94,6 +94,7 @@ async function withServer(
     rsvpResult?: { data: unknown; error: unknown };
     webhookInsertError?: unknown;
     paymentResource?: Record<string, unknown>;
+    landingOrigin?: string;
   },
   fn: (h: Harness) => Promise<void>,
 ): Promise<void> {
@@ -126,6 +127,7 @@ async function withServer(
     llm: async () => 'tres opciones',
     mercadoPagoWebhookSecret: 'test-webhook-secret',
     mercadoPagoAccessToken: 'test-access-token',
+    landingOrigin: opts.landingOrigin,
     // Stubs deterministas: el scraper y la consulta a Mercado Pago no usan red.
     fetchImpl: (async (url: string) => ({
       ok: true,
@@ -194,6 +196,24 @@ function post(
   });
 }
 
+function options(
+  port: number,
+  path: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; headers: http.IncomingHttpHeaders }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, path, method: 'OPTIONS', headers },
+      (res) => {
+        res.resume();
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers }));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 const EVENT_ID = '11111111-1111-4111-8111-111111111111';
 const AUTH = { Authorization: 'Bearer good' };
 
@@ -202,6 +222,34 @@ function mercadoPagoSignature(requestId: string, resourceId: string, ts = '17664
   const v1 = createHmac('sha256', 'test-webhook-secret').update(manifest).digest('hex');
   return `ts=${ts},v1=${v1}`;
 }
+
+describe('CORS de la landing', () => {
+  it('permite preflight JSON/Authorization solo para el origen configurado', async () => {
+    await withServer({ landingOrigin: 'https://mi-boda.eventops.app' }, async (h) => {
+      const res = await options(h.port, '/rsvp', {
+        Origin: 'https://mi-boda.eventops.app',
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'authorization,content-type',
+      });
+      expect(res.status).toBe(204);
+      expect(res.headers['access-control-allow-origin']).toBe('https://mi-boda.eventops.app');
+      expect(res.headers['access-control-allow-methods']).toContain('POST');
+      expect(res.headers['access-control-allow-headers']).toContain('Authorization');
+      expect(res.headers.vary).toContain('Origin');
+    });
+  });
+
+  it('rechaza preflight de un origen no autorizado', async () => {
+    await withServer({ landingOrigin: 'https://mi-boda.eventops.app' }, async (h) => {
+      const res = await options(h.port, '/rsvp', {
+        Origin: 'https://evil.example',
+        'Access-Control-Request-Method': 'POST',
+      });
+      expect(res.status).toBe(403);
+      expect(res.headers['access-control-allow-origin']).toBeUndefined();
+    });
+  });
+});
 
 describe('/ai/rsvp-chase: autorización por pertenencia (HITO 47)', () => {
   it('sin JWT devuelve 401 y no crea clientes', async () => {
