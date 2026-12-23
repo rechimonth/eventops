@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useRouter } from 'expo-router';
 import { View, Text, ScrollView, Button, TextInput, Share } from 'react-native';
 import { useEventStore } from '../../src/store/useEventStore';
 import { isMockMode } from '../../src/lib/env';
@@ -848,6 +849,8 @@ function LocalEncryptionRecoveryPanel() {
 }
 
 function DashboardLive() {
+  const router = useRouter();
+  const openBackup = () => router.push('/backup' as any);
   const {
     eventId,
     eventRole,
@@ -876,6 +879,7 @@ function DashboardLive() {
       <View style={{ flex: 1, padding: 16 }}>
         <SyncSemaphore />
         <Text style={{ fontFamily: 'monospace' }}>Verificando cifrado local…</Text>
+        <Button title="Backup / restauración local" onPress={openBackup} />
       </View>
     );
   }
@@ -883,6 +887,7 @@ function DashboardLive() {
     return (
       <View style={{ flex: 1, padding: 16 }}>
         <SyncSemaphore />
+        <Button title="Backup / restauración local" onPress={openBackup} />
         <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>{storageError}</Text>
         <Text style={{ fontFamily: 'monospace', marginTop: 8 }}>
           Usá un build nativo con SecureStore configurado o activá el modo demo sin datos reales.
@@ -927,6 +932,7 @@ function DashboardLive() {
     return (
       <View style={{ flex: 1, padding: 16 }}>
         <SyncSemaphore />
+        <Button title="Backup / restauración local" onPress={openBackup} />
         <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>Base local no disponible: {error}</Text>
         <LogoutButton />
       </View>
@@ -936,6 +942,7 @@ function DashboardLive() {
     return (
       <View style={{ flex: 1, padding: 16 }}>
         <SyncSemaphore />
+        <Button title="Backup / restauración local" onPress={openBackup} />
         <Text style={{ fontFamily: 'monospace' }}>
           {loading ? 'Cargando datos locales…' : 'Verificando permisos del evento…'}
         </Text>
@@ -957,6 +964,7 @@ function DashboardLive() {
     return (
       <View style={{ flex: 1, padding: 16 }}>
         <SyncSemaphore />
+        <Button title="Backup / restauración local" onPress={openBackup} />
         <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>Sin eventos todavía</Text>
         <TextInput
           placeholder="Nombre del evento"
@@ -976,6 +984,7 @@ function DashboardLive() {
       demo={false}
       actions={
         <>
+          <Button title="Backup / restauración local" onPress={openBackup} />
           {eventRole === 'owner' ? <LocalEncryptionRecoveryPanel /> : null}
           {eventRole === 'owner' ? <LiveEventEditor key={eventId} /> : null}
           {eventRole === 'owner' || eventRole === 'manager' ? (
