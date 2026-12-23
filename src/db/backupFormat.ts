@@ -1,3 +1,5 @@
+import { isSealed, SENSITIVE_COLUMNS } from './fieldCrypto';
+
 export const LOCAL_BACKUP_MAGIC = 'EVENTOPS_LOCAL_BACKUP';
 export const LOCAL_BACKUP_VERSION = 1;
 export const LOCAL_BACKUP_MAX_FILE_CHARS = 30 * 1024 * 1024;
@@ -13,7 +15,7 @@ export const LOCAL_BACKUP_TABLES = [
 ] as const;
 
 export type BackupTable = (typeof LOCAL_BACKUP_TABLES)[number];
-export type BackupSyncStatus = 'created' | 'updated' | 'synced';
+export type BackupSyncStatus = 'created' | 'updated' | 'synced' | 'deleted';
 
 export interface BackupRawRecord {
   id: string;
@@ -29,7 +31,7 @@ export interface LocalBackupPayload {
   createdAt: string;
   createdByUserId: string;
   tables: Record<BackupTable, BackupRawRecord[]>;
-  deletedRecordIds: Record<BackupTable, string[]>;
+  deletedRecords: Record<BackupTable, BackupRawRecord[]>;
   asyncStorage: Record<string, string>;
   counts: {
     records: number;
@@ -88,50 +90,32 @@ export function createLocalBackupFile(
   return serialized;
 }
 
-export function openLocalBackupFile(
-  fileContents: string,
-  cipher: BackupCipher,
-): LocalBackupPayload {
-  if (typeof fileContents !== 'string' || fileContents.length === 0) {
-    fail('el archivo está vacío');
-  }
-  if (fileContents.length > LOCAL_BACKUP_MAX_FILE_CHARS) {
-    fail('el archivo supera el tamaño máximo permitido');
-  }
-
+export function inspectLocalBackupFile(fileContents: string): LocalBackupFile {
+  if (typeof fileContents !== 'string' || fileContents.length === 0) fail('el archivo está vacío');
+  if (fileContents.length > LOCAL_BACKUP_MAX_FILE_CHARS) fail('el archivo supera el tamaño máximo permitido');
   let file: unknown;
-  try {
-    file = JSON.parse(fileContents);
-  } catch {
-    fail('el contenedor JSON está dañado');
-  }
-
+  try { file = JSON.parse(fileContents); } catch { fail('el contenedor JSON está dañado'); }
   if (!isObject(file)) fail('el contenedor no es un objeto');
   if (file.magic !== LOCAL_BACKUP_MAGIC) fail('la firma del archivo no coincide');
   if (file.version !== LOCAL_BACKUP_VERSION) fail('versión de backup no compatible');
   if (file.algorithm !== 'AES-256-GCM') fail('algoritmo criptográfico no compatible');
-  if (typeof file.envelope !== 'string' || !file.envelope.startsWith('enc1.')) {
-    fail('falta el sobre cifrado');
-  }
+  if (typeof file.createdAt !== 'string' || !Number.isFinite(Date.parse(file.createdAt))) fail('fecha del contenedor inválida');
+  if (typeof file.envelope !== 'string' || !file.envelope.startsWith('enc1.')) fail('falta el sobre cifrado');
+  return file as unknown as LocalBackupFile;
+}
 
+export function openLocalBackupFile(
+  fileContents: string,
+  cipher: Pick<BackupCipher, 'open'>,
+): LocalBackupPayload {
+  const file = inspectLocalBackupFile(fileContents);
   let plaintext: string;
-  try {
-    plaintext = cipher.open(file.envelope);
-  } catch {
-    throw new Error('No se pudo autenticar el backup. Verificá el código de recuperación y la integridad del archivo.');
-  }
-  if (plaintext.length > LOCAL_BACKUP_MAX_PAYLOAD_CHARS) {
-    fail('el contenido descifrado supera el tamaño máximo');
-  }
-
+  try { plaintext = cipher.open(file.envelope); }
+  catch { throw new Error('No se pudo autenticar el backup. Verificá el código de recuperación y la integridad del archivo.'); }
+  if (plaintext.length > LOCAL_BACKUP_MAX_PAYLOAD_CHARS) fail('el contenido descifrado supera el tamaño máximo');
   let payload: unknown;
-  try {
-    payload = JSON.parse(plaintext);
-  } catch {
-    fail('el contenido autenticado no contiene JSON válido');
-  }
+  try { payload = JSON.parse(plaintext); } catch { fail('el contenido autenticado no contiene JSON válido'); }
   if (!isObject(payload)) fail('el contenido no es un objeto');
-
   return payload as unknown as LocalBackupPayload;
 }
 
@@ -151,7 +135,7 @@ export function validateLocalBackupPayload(
   if (typeof payload.createdByUserId !== 'string' || payload.createdByUserId !== options.ownerUserId) {
     fail('el backup no pertenece al usuario autenticado');
   }
-  if (!isObject(payload.tables) || !isObject(payload.deletedRecordIds) || !isObject(payload.asyncStorage)) {
+  if (!isObject(payload.tables) || !isObject(payload.deletedRecords) || !isObject(payload.asyncStorage)) {
     fail('faltan secciones obligatorias');
   }
 
@@ -161,7 +145,7 @@ export function validateLocalBackupPayload(
 
   for (const table of LOCAL_BACKUP_TABLES) {
     const rows = payload.tables[table];
-    const tombstones = payload.deletedRecordIds[table];
+    const tombstones = payload.deletedRecords[table];
     if (!Array.isArray(rows) || !Array.isArray(tombstones)) {
       fail(`faltan filas o tombstones de ${table}`);
     }
@@ -188,18 +172,27 @@ export function validateLocalBackupPayload(
       }
     }
 
-    for (const id of tombstones) {
-      if (typeof id !== 'string' || id.length === 0 || id.length > 128) {
-        fail(`tombstone inválido en ${table}`);
-      }
-      if (ids.has(id)) fail(`el ID ${id} aparece como fila y tombstone en ${table}`);
-      ids.add(id);
+    for (const row of tombstones) {
+      if (!isObject(row)) fail('tombstone inválido en ' + table);
+      if (typeof row.id !== 'string' || row.id.length === 0 || row.id.length > 128) fail('ID de tombstone inválido en ' + table);
+      if (ids.has(row.id)) fail('el ID ' + row.id + ' aparece como fila y tombstone en ' + table);
+      ids.add(row.id);
+      if (row._status !== 'deleted' || typeof row._changed !== 'string') fail('estado de tombstone inválido en ' + table + '#' + row.id);
       tombstoneCount += 1;
       if (recordCount + tombstoneCount > 100000) fail('demasiados registros y tombstones');
+      if (table === 'events') {
+        if (typeof row.owner_id !== 'string' || row.owner_id !== options.ownerUserId) fail('el tombstone de evento no pertenece al propietario autenticado');
+        eventIds.add(row.id);
+      }
+    }
+    const sensitive = SENSITIVE_COLUMNS[table] ?? [];
+    for (const row of [...rows, ...tombstones]) {
+      for (const column of sensitive) {
+        const value = row[column];
+        if (typeof value === 'string' && value !== '' && !isSealed(value)) fail('el campo sensible ' + table + '.' + column + ' no está cifrado');
+      }
     }
   }
-
-  if (eventIds.size === 0) fail('no hay eventos para verificar la propiedad del backup');
 
   for (const table of ['guests', 'providers', 'budget_items', 'timeline_nodes'] as const) {
     for (const row of payload.tables[table]) {
@@ -241,12 +234,12 @@ export function validateLocalBackupPayload(
 
 export function createBackupCounts(
   tables: Record<BackupTable, BackupRawRecord[]>,
-  deletedRecordIds: Record<BackupTable, string[]>,
+  deletedRecords: Record<BackupTable, BackupRawRecord[]>,
   asyncStorage: Record<string, string>,
 ): LocalBackupPayload['counts'] {
   return {
     records: LOCAL_BACKUP_TABLES.reduce((sum, table) => sum + tables[table].length, 0),
-    tombstones: LOCAL_BACKUP_TABLES.reduce((sum, table) => sum + deletedRecordIds[table].length, 0),
+    tombstones: LOCAL_BACKUP_TABLES.reduce((sum, table) => sum + deletedRecords[table].length, 0),
     asyncStorageKeys: Object.keys(asyncStorage).length,
   };
 }
