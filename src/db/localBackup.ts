@@ -31,7 +31,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
  * Convert pre-HITO-55 plaintext queue payloads into the same AES-GCM envelope
  * used by the live queue readers. Already sealed envelopes are preserved.
  */
-function sealOfflineQueueSnapshots(
+export function sealOfflineQueueSnapshots(
   entries: Record<string, string>,
   seal: (table: string, payload: unknown) => unknown,
 ): void {
