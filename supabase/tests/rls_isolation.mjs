@@ -193,6 +193,7 @@ await db.query(
   [tax21Id, tax105Id, taxEventId],
 );
 await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
+await db.exec(readSql('supabase/migrations/0019_redact_audit_capabilities.sql'));
 const migratedTax21 = (await db.query(
   'select tax_rate::text as value from public.budget_items where id = $1',
   [tax21Id],
@@ -229,6 +230,27 @@ async function as(role, userId, fn, email) {
 }
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
+
+const guestAudit = (await db.query(
+  "select diff from public.audit_logs where entity = 'guests' and entity_id = $1 and action = 'INSERT' order by created_at desc limit 1",
+  [gA1],
+)).rows[0]?.diff;
+ok(
+  guestAudit?.new &&
+    !('full_name' in guestAudit.new) &&
+    !('phone' in guestAudit.new) &&
+    !('dietary' in guestAudit.new) &&
+    !('invite_slug' in guestAudit.new),
+  'HITO 64: guest audit diffs redact PII and RSVP capability slugs',
+);
+const providerAudit = (await db.query(
+  "select diff from public.audit_logs where entity = 'providers' and entity_id = $1 and action = 'INSERT' order by created_at desc limit 1",
+  [pA1],
+)).rows[0]?.diff;
+ok(
+  providerAudit?.new && !('qr_token' in providerAudit.new) && !('phone' in providerAudit.new),
+  'HITO 64: provider audit diffs redact QR capabilities and phone numbers',
+);
 
 // ---- Fixtures: two independent owners -------------------------------------
 const A = randomUUID();
@@ -965,6 +987,7 @@ try {
   await db.exec(readSql('supabase/migrations/0016_mercadopago_webhook_events.sql'));
   await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
   await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
+  await db.exec(readSql('supabase/migrations/0019_redact_audit_capabilities.sql'));
 } catch {
   idempotent = false;
 }
