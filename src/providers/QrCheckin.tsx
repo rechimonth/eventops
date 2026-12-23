@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { View, Text, TextInput, Button } from 'react-native';
 import { database } from '../db/database';
 import * as repo from '../db/repository';
 import { supabase } from '../lib/supabase';
 import { describeCheckIn, normalizeQrToken, type CheckInDisplay } from '../logistics/checkin';
+import { QrScannerView } from './QrScannerView';
 
 // Gestor de Accesos: cada proveedor tiene qr_token. Al escanear/teclear el
 // token se avanza el estado de despacho. Escribe en WatermelonDB (offline-first)
@@ -17,11 +18,16 @@ async function currentWriter(): Promise<string | undefined> {
 export function QrCheckin({ eventId }: { eventId: string }) {
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
+  const [scanning, setScanning] = useState(false);
   const [msg, setMsg] = useState<CheckInDisplay | null>(null);
+  const busyRef = useRef(false);
 
-  const advance = async () => {
-    const value = normalizeQrToken(token);
-    if (busy || !value) return; // anti doble-toque / token vacío
+  // Un ref, no solo el estado: dos escaneos seguidos en el mismo frame no deben
+  // adelantar dos estados del proveedor.
+  const advanceToken = async (raw: string) => {
+    const value = normalizeQrToken(raw);
+    if (busyRef.current || !value) return;
+    busyRef.current = true;
     setBusy(true);
     setMsg(null);
     try {
@@ -30,6 +36,7 @@ export function QrCheckin({ eventId }: { eventId: string }) {
     } catch (e: unknown) {
       setMsg({ tone: 'error', text: `Error local: ${e instanceof Error ? e.message : String(e)}` });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -39,6 +46,20 @@ export function QrCheckin({ eventId }: { eventId: string }) {
   return (
     <View style={{ paddingVertical: 8 }}>
       <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>CHECK-IN PROVEEDOR (QR)</Text>
+      <Button
+        title={scanning ? 'Cerrar cámara' : 'Escanear QR'}
+        onPress={() => setScanning((v) => !v)}
+      />
+      {scanning ? (
+        <QrScannerView
+          active={!busy}
+          onScan={(scanned) => {
+            setToken(scanned);
+            void advanceToken(scanned);
+          }}
+          onClose={() => setScanning(false)}
+        />
+      ) : null}
       <TextInput
         placeholder="Token del QR"
         value={token}
@@ -49,7 +70,7 @@ export function QrCheckin({ eventId }: { eventId: string }) {
       />
       <Button
         title={busy ? 'Avanzando…' : 'Check-in / avanzar estado'}
-        onPress={() => void advance()}
+        onPress={() => void advanceToken(token)}
         disabled={busy || normalizeQrToken(token) === ''}
       />
       {msg ? <Text style={{ color, fontFamily: 'monospace' }}>{msg.text}</Text> : null}

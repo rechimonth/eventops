@@ -4664,3 +4664,101 @@ quedaba cojo justo en el caso “dejé el teléfono en el bolsillo”.
 - Verificación en dispositivo/dev build (ahora también del background fetch y
   del plugin SecureStore).
 - Escáner de cámara (`expo-camera`) para el QR.
+
+## HITO 52 — Escáner QR de cámara para el check-in: COMPLETADO
+
+### Estado del entorno (ejecución HITO 52)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Esta sesión arrancó desde `main` (`9687a8e`) sin el trabajo remoto y produjo
+  un commit local de RLS que **duplicaba** el HITO 1 ya hecho. Se detectó al
+  pushear (la rama remota iba 54 commits adelante). Ese commit **no se empujó**;
+  quedó guardado en la rama local `local/rls-duplicate-2026-12-23` y la rama de
+  trabajo se recreó en el tip real (`0390191`). No se reescribió ni se perdió
+  nada del trabajo remoto.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- PostgreSQL 17 nativo disponible: se corrieron **también** las suites que este
+  entorno suele saltar.
+- Baseline antes de tocar código: `test:logic` 39 suites / **556** tests;
+  `test:rls` (PGlite) **109/109**; `test:rls:pg` **PASS**; `test:sync:pg`
+  **66/66**; `tsc --noEmit` OK.
+
+### Problema (verificado, no supuesto)
+
+`QrCheckin` solo aceptaba el token tecleado a mano. En la puerta del evento eso
+es lento y propenso a errores: el operario debe transcribir `QR-<uuid>`. El
+pendiente “escáner de cámara” llevaba abierto desde el HITO 40.
+
+### Decisión de diseño
+
+- `src/logistics/qrPayload.ts` (nuevo, puro, sin RN ni red):
+  - `extractQrToken(raw)`: acepta token pelado, `eventops://checkin/<token>`,
+    URL con `/checkin|qr|p/<token>` o `?token|qr|code=`, y JSON
+    `{token|qr_token|code|id}` (incluido JSON anidado como string). Recorta,
+    decodifica percent-encoding, rechaza payloads >512 chars y tokens fuera de
+    un charset conservador (sin espacios ni controles). **Nunca lanza**: un QR
+    roto se descarta.
+  - `createScanGate({cooldownMs, now})`: la cámara emite varios frames por
+    segundo; la compuerta ignora el mismo token dentro del cooldown (1.5 s) y
+    deja pasar uno distinto de inmediato (el operario escanea al siguiente).
+- `src/providers/QrScannerView.tsx` (nuevo): `expo-camera` se carga con
+  `require` perezoso; en web, Jest o un build sin el módulo compilado muestra
+  “Cámara no disponible” y el ingreso manual sigue funcionando. Pide permiso,
+  escanea **solo QR**, valida con `extractQrToken`, filtra con la compuerta y
+  deja de emitir mientras `active=false` (check-in en curso).
+- `src/providers/QrCheckin.tsx`: botón “Escanear QR” que monta/desmonta la
+  cámara; el escaneo llena el campo y dispara el mismo camino offline-first
+  (`repo.checkInProviderByQr` → WatermelonDB → sync). Se agregó `busyRef` para
+  que dos escaneos en el mismo frame no adelanten dos estados.
+- `app.json`: plugin `expo-camera` con `cameraPermission` propio,
+  `microphonePermission: false` y `recordAudioAndroid: false` (no se pide
+  micrófono ni RECORD_AUDIO).
+- `package.json`: dep `expo-camera ~14.1.3` (versión que resuelve `expo install`
+  para SDK 50); tests nuevos en `test:logic`.
+
+### Archivos
+
+- `src/logistics/qrPayload.ts` (nuevo).
+- `src/providers/QrScannerView.tsx` (nuevo).
+- `src/providers/QrCheckin.tsx`.
+- `app.json`, `package.json`, `package-lock.json`.
+- `__tests__/qrPayload.test.ts` (nuevo, 16), `__tests__/qrScanner.test.ts`
+  (nuevo, 10).
+
+### Verificación ejecutada
+
+- `npx jest __tests__/qrPayload.test.ts __tests__/qrScanner.test.ts` → **26/26**.
+- `npm run test:logic` → 41 suites, **582** tests (antes 39/556; +26), 0 fallos.
+- `npx tsc --noEmit` → OK.
+- `npx expo config --type public` → parsea OK; incluye `cameraPermission`.
+- `npm run test:rls` (PGlite) → **109/109** (sin cambios de SQL, regresión).
+- `npm run test:rls:pg` (PostgreSQL 17 real) → **PASS**; `npm run test:sync:pg`
+  → **66/66** (baseline de esta ejecución, antes del cambio).
+
+### Control negativo
+
+- Anular la compuerta (`if (false) return false`) hace fallar exactamente
+  «acepta el primer valor y rechaza el mismo dentro del cooldown» (15/16).
+  Restaurado; 16/16.
+
+### Límites honestos
+
+- **No se probó con cámara real**: este entorno no tiene dispositivo ni cámara.
+  Lo verificado es el parseo del payload, la compuerta anti-duplicado, el
+  contrato del componente (módulo perezoso, solo QR, permiso, `active`) y la
+  configuración declarada. El escaneo físico requiere dev build/prebuild.
+- `expo-camera` no existe en Expo Go para SDK 50 con módulos nuevos: sin dev
+  build, el botón muestra el aviso y queda el ingreso manual.
+- No se validó el QR contra el `qr_token` remoto en este hito: la búsqueda
+  sigue siendo local (`findProviderByQrToken`) y el resultado se sincroniza
+  después, igual que el ingreso manual.
+
+### Pendientes (actualizados)
+
+- Cifrado en reposo de la base local (SQLCipher o campo a campo) — el pendiente
+  de seguridad de mayor peso; requiere decidir alcance (modelo/repositorio vs
+  adaptador) porque los campos cifrados también viajan por el sync.
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (background fetch, SecureStore y ahora
+  la cámara).

@@ -14,7 +14,15 @@
       ],
       "@morrowdigital/watermelondb-expo-plugin",
       "sentry-expo",
-      "expo-secure-store"
+      "expo-secure-store",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Escanea el QR del proveedor para el check-in del evento.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ]
     ],
     "ios": {
       "infoPlist": {
