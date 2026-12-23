@@ -4367,3 +4367,95 @@ trabajo quedó en el servidor cuando puede estar sin sincronizar.
 - Verificación en dispositivo/dev build.
 - Escáner de cámara (`expo-camera`) para el QR y background fetch real (nativos).
 - Cifrado local en reposo.
+
+
+## HITO 49 — La sesión de Supabase sobrevive al cierre de la app: COMPLETADO
+
+### Estado del entorno (ejecución HITO 49)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `669dc49`
+  (HITOS 1–48 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (1421
+  paquetes, 18 s).
+- Este hito no toca SQL: sin migración nueva. `test:rls`, `test:lww`,
+  `test:rls:pg` y `test:sync:*` no se reejecutaron (no cambió nada de base).
+  Sí corrieron `npx jest`, `npm run test:logic` y `npx tsc --noEmit`.
+
+### Problema (verificado, no supuesto)
+
+`src/lib/supabase.ts` creaba el cliente con `persistSession: true` pero **sin
+`auth.storage`**. GoTrue entonces usa `localStorage` y, si no existe, cae a
+`memoryLocalStorageAdapter`. React Native no tiene `localStorage`, así que la
+sesión vivía solo en memoria:
+
+- Al matar/reabrir la app, el usuario aparecía deslogueado aunque su token
+  siguiera vigente.
+- Sin sesión no hay sincronización: abrir el evento sin red tras reiniciar era
+  imposible (el corazón del offline-first).
+- Cualquier pull en segundo plano (pendiente del roadmap) no tendría credenciales.
+
+Se comprobó con la librería real (`@supabase/supabase-js` 2.116.0): sembrar el
+almacén y crear un cliente **sin** `storage` deja `getSession()` en `null`;
+crearlo **con** el adaptador recupera `user.id` y `access_token` sin red.
+
+### Decisión de diseño
+
+- Nuevo `src/lib/authStorage.ts`: adaptador `getItem/setItem/removeItem` sobre
+  AsyncStorage con prefijo `@eventops/auth/`, de modo que el espacio de GoTrue
+  se pueda auditar/limpiar sin tocar el resto de claves.
+- **Fail closed y best-effort**: una lectura fallida devuelve `null` (se pide
+  login otra vez, nunca se inventa sesión); escritura/borrado fallidos avisan y
+  no tumban el arranque (la sesión dura lo que dure el proceso).
+- Los avisos de error **no incluyen el valor almacenado** (lleva tokens); solo
+  la operación y el mensaje.
+- Un único punto de configuración `supabaseAuthOptions()` (`storage`,
+  `persistSession`, `autoRefreshToken`, `detectSessionInUrl: false`) para que el
+  cliente real y los tests no puedan divergir.
+- Fuera de `TENANT_STORAGE_KEYS` a propósito: la sesión es del dispositivo y la
+  reescribe el propio `signIn`/`signOut`; borrarla durante la purga de inquilino
+  (HITO 44) destruiría la sesión nueva recién establecida.
+
+### Archivos
+
+- `src/lib/authStorage.ts` (nuevo): prefijo, adaptador defensivo y opciones de
+  auth; comentario con el motivo de cada decisión.
+- `src/lib/supabase.ts`: `auth: supabaseAuthOptions()`.
+- `__tests__/authStorage.test.ts` (nuevo, 13): prefijo, round-trip, tolerancia a
+  fallos, no fuga de tokens en logs, contrato de cableado estático y **prueba de
+  integración con `createClient` real** (recuperación tras “reinicio”, control
+  negativo sin `storage`, aislamiento por prefijo).
+- `package.json`: `authStorage.test.ts` registrado en `test:logic`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest __tests__/authStorage.test.ts` → 13/13.
+- `npm run test:logic` → 37 suites, **506** tests (antes 36/493; +13).
+- `npx jest --forceExit` → 44 suites, **575** tests (antes 43/562; +13), 0 fallos.
+
+### Control negativo
+
+- `authStorageKey` devolviendo la clave sin prefijo: fallan exactamente las 4
+  pruebas de prefijo/aislamiento (9/13 quedan verdes). Restaurado, 13/13.
+
+### Límites honestos
+
+- No se probó en dispositivo ni en un Supabase real: la integración usa
+  `createClient` real con almacén en memoria y una sesión sembrada; valida
+  serialización, recuperación y claves, no el flujo de red de `signIn`.
+- Los tokens quedan en AsyncStorage **sin cifrar** (sandbox del SO). Mejor que
+  perderlos, pero el cifrado en reposo sigue pendiente; `expo-secure-store` con
+  troceado por el límite de tamaño sería el siguiente paso.
+- El pull en segundo plano con la app cerrada no está implementado todavía;
+  este hito solo lo desbloquea (sesión disponible en un arranque headless).
+
+### Pendientes (actualizados)
+
+- Pull en segundo plano real (`expo-background-fetch` + `expo-task-manager`):
+  ahora viable porque la sesión persiste al reiniciar.
+- Cifrado en reposo de la sesión (SecureStore troceado) y de la base local.
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build.
+- Escáner de cámara (`expo-camera`) para el QR.

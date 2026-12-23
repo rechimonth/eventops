@@ -47,7 +47,7 @@ flowchart LR
 
 **Problema 1 — el build local moría por timeout.** El `npm install` de Expo no terminaba con red inestable. Solución: `scripts/setup.ps1` resiliente (caché agresivo, 3 reintentos, fallback pnpm/yarn) + **CI que compila por nosotros**: `.github/workflows/build.yml` (`npm ci` → `test:logic` → `typecheck` → `eas build preview`). Solo hace falta red para `git push`.
 
-**Problema 2 — el Wi-Fi del salón falla el día del evento.** Solución offline-first real: WatermelonDB como fuente local, **prohibido el DELETE** (soft delete `is_deleted`), conflictos **Last-Write-Wins** por `updated_at`, y **dead-letter queue con exponential backoff** (3 min · 2ⁿ, 24 intentos). Semáforo en UI: 🟢 Sincronizado · 🟡 Guardado Local · 🔴 Error de Sync.
+**Problema 2 — el Wi-Fi del salón falla el día del evento.** Solución offline-first real: WatermelonDB como fuente local, **prohibido el DELETE** (soft delete `is_deleted`), conflictos **Last-Write-Wins** por `updated_at`, y **dead-letter queue con exponential backoff** (3 min · 2ⁿ, 24 intentos). Semáforo en UI: 🟢 Sincronizado · 🟡 Guardado Local · 🔴 Error de Sync. La sesión de Supabase se persiste en AsyncStorage: reiniciar la app no expulsa al usuario (antes GoTrue caía a memoria en React Native y el arranque sin red pedía login).
 
 ## Módulos
 
