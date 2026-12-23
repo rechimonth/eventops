@@ -167,7 +167,7 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [eventId]);
+  }, [eventId, events]);
 
   const fail = useCallback((e: unknown) => {
     setError(e instanceof Error ? e.message : String(e));
