@@ -3,7 +3,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../lib/supabase';
 import { TENANT_STORAGE_KEYS, TENANT_STORAGE_PREFIXES } from './localTenant';
 import { database } from './database';
-import { fieldEncryptionEnabled, restoreFieldEncryptionRecoveryCode, sealPortableBackupPayload, openPortableBackupWithRecoveryCode, LOCAL_BACKUP_AAD } from './keyStore';
+import { fieldEncryptionEnabled, restoreFieldEncryptionRecoveryCode, sealPortableBackupPayload, openPortableBackupWithRecoveryCode } from './keyStore';
 import { sealExistingRows } from './sealExisting';
 import {
   createBackupCounts,
@@ -92,7 +92,7 @@ function emptyTables<T>(): Record<BackupTable, T[]> {
   };
 }
 
-async function captureRawSnapshot(
+export async function captureRawSnapshot(
   db: LocalDatabase,
   store: LocalAsyncStorage,
 ): Promise<RawLocalSnapshot> {
@@ -223,7 +223,6 @@ export async function createLocalBackup(): Promise<LocalBackupResult> {
 
     const fileContents = createLocalBackupFile(payload, {
       seal: sealPortableBackupPayload,
-      open: (envelope) => openPortableBackupWithRecoveryCode('', envelope),
     });
 
     const stamp = createdAt.replace(/[:.]/g, '-');
@@ -236,7 +235,7 @@ export async function createLocalBackup(): Promise<LocalBackupResult> {
   });
 }
 
-async function replaceDatabaseSnapshot(
+export async function replaceDatabaseSnapshot(
   db: LocalDatabase,
   snapshot: Pick<RawLocalSnapshot, 'tables' | 'deletedRecords' | 'syncMetadata'>,
 ): Promise<void> {
@@ -285,7 +284,7 @@ async function replaceDatabaseSnapshot(
   });
 }
 
-async function replaceTenantStorage(
+export async function replaceTenantStorage(
   store: LocalAsyncStorage,
   entries: Record<string, string>,
 ): Promise<void> {
@@ -315,11 +314,11 @@ export async function restoreLocalBackup(
     let storageChanged = false;
 
     try {
-      await replaceDatabaseSnapshot(db, payload);
       databaseChanged = true;
+      await replaceDatabaseSnapshot(db, payload);
 
-      await replaceTenantStorage(AsyncStorage, payload.asyncStorage);
       storageChanged = true;
+      await replaceTenantStorage(AsyncStorage, payload.asyncStorage);
 
       await restoreFieldEncryptionRecoveryCode(recoveryCode, {
         probeExistingEncryptedData: async () => ({
@@ -329,13 +328,22 @@ export async function restoreLocalBackup(
         }),
       });
     } catch (error) {
-      let rollbackError: unknown = null;
-      try {
-        if (databaseChanged) await replaceDatabaseSnapshot(db, before);
-        if (storageChanged) await replaceTenantStorage(AsyncStorage, before.asyncStorage);
-      } catch (caught) {
-        rollbackError = caught;
+      const rollbackErrors: string[] = [];
+      if (databaseChanged) {
+        try {
+          await replaceDatabaseSnapshot(db, before);
+        } catch (caught) {
+          rollbackErrors.push('SQLite: ' + (caught instanceof Error ? caught.message : String(caught)));
+        }
       }
+      if (storageChanged) {
+        try {
+          await replaceTenantStorage(AsyncStorage, before.asyncStorage);
+        } catch (caught) {
+          rollbackErrors.push('AsyncStorage: ' + (caught instanceof Error ? caught.message : String(caught)));
+        }
+      }
+      const rollbackError = rollbackErrors.length > 0 ? new Error(rollbackErrors.join('; ')) : null;
       if (rollbackError) {
         throw new Error(
           'La restauración falló y la reversión automática también falló. Conservá el archivo de backup y no uses la app hasta recuperar el almacenamiento local. Causa: ' +
