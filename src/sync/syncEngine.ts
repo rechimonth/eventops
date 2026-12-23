@@ -148,10 +148,36 @@ async function runSync(): Promise<SyncOutcome> {
 // llamador recibe el estado final.
 const syncFlight = createSingleFlight<SyncOutcome>();
 const statusListeners = new Set<(status: SyncStatus, failure?: SyncFailure) => void>();
+let syncPausedForLocalMaintenance = false;
+
+/**
+ * Stops both interactive and headless fullSync callers. The shared loop is
+ * paused by the backup coordinator as well; this second gate covers Expo
+ * background-fetch invocations that call fullSync directly.
+ */
+export async function pauseFullSyncForLocalMaintenance(): Promise<void> {
+  syncPausedForLocalMaintenance = true;
+  // If a sync is already running, SingleFlight returns that exact promise.
+  // If idle, this creates and completes a no-op barrier in the same flight.
+  await syncFlight.run(async () => ({ status: 'ok' }));
+}
+
+export function resumeFullSyncAfterLocalMaintenance(): void {
+  syncPausedForLocalMaintenance = false;
+}
 
 export function fullSync(
   onStatus?: (status: SyncStatus, failure?: SyncFailure) => void,
 ): Promise<SyncOutcome> {
+  if (syncPausedForLocalMaintenance) {
+    const failure: SyncFailure = {
+      kind: 'offline',
+      message: 'Sincronización pospuesta durante el mantenimiento de datos locales.',
+      retriable: true,
+    };
+    onStatus?.('offline', failure);
+    return Promise.resolve({ status: 'offline', failure });
+  }
   if (onStatus) {
     statusListeners.add(onStatus);
     onStatus('syncing');
