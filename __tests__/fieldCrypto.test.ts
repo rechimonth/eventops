@@ -426,12 +426,52 @@ describe('llave del cifrado en reposo', () => {
       secure,
       random: (n) => new Uint8Array(n).fill(0x01),
     });
-    expect(state.status).toBe('error');
+    expect(state.status).toBe('recovery_required');
     expect(state.message).toMatch(/corrupta/);
     expect(fieldEncryptionEnabled()).toBe(false);
     expect(secure.data.get(secureKeyFor(FIELD_KEY_ID))).toBe(corrupt);
     expect(secure.writes).toBe(0);
     warn.mockRestore();
+  });
+
+
+  test('código válido repara una entrada SecureStore corrupta después de autenticar GCM', async () => {
+    const secure = fakeSecure('zz'.repeat(32));
+    const envelope = createFieldCipher(KEY, fixedIv).seal('dato local', 'guests.phone');
+    const state = await restoreFieldEncryptionRecoveryCode(
+      FIELD_RECOVERY_PREFIX + '11'.repeat(32),
+      {
+        secure,
+        random: fixedIv,
+        probeExistingEncryptedData: async () => ({
+          table: 'guests',
+          column: 'phone',
+          envelope,
+        }),
+      },
+    );
+    expect(state.status).toBe('enabled');
+    expect(secure.data.get(secureKeyFor(FIELD_KEY_ID))).toBe('11'.repeat(32));
+    expect(secure.writes).toBe(1);
+    expect(openColumnValue('guests', 'phone', envelope)).toBe('dato local');
+  });
+
+  test('código inválido no reemplaza una entrada SecureStore corrupta', async () => {
+    const secure = fakeSecure('zz'.repeat(32));
+    const envelope = createFieldCipher(KEY, fixedIv).seal('dato local', 'guests.phone');
+    await expect(
+      restoreFieldEncryptionRecoveryCode(FIELD_RECOVERY_PREFIX + '22'.repeat(32), {
+        secure,
+        random: fixedIv,
+        probeExistingEncryptedData: async () => ({
+          table: 'guests',
+          column: 'phone',
+          envelope,
+        }),
+      }),
+    ).rejects.toThrow(/autenticar/);
+    expect(secure.data.get(secureKeyFor(FIELD_KEY_ID))).toBe('zz'.repeat(32));
+    expect(secure.writes).toBe(0);
   });
 
   test('sin SecureStore (web/Expo Go) el estado es unavailable y sigue en claro', async () => {
