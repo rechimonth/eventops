@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="470" viewBox="0 0 1280 470" role="img" aria-labelledby="title desc">
+<title id="title">Protección y recuperación de la clave local</title><desc id="desc">SecureStore guarda la clave local; AES-256-GCM protege datos y outbox. Si la clave no está disponible, la cola se bloquea sin sobrescribir ni enviar.</desc>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0B1220"/><stop offset="1" stop-color="#1A2033"/></linearGradient><marker id="arr" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0 L9 3 L0 6Z" fill="#90E4C0"/></marker></defs>
+<rect width="1280" height="470" rx="24" fill="url(#bg)"/>
+<g font-family="Inter,Segoe UI,Arial,sans-serif">
+<text x="60" y="65" font-size="29" fill="#F8FAFC" font-weight="700">La clave protege los datos. La pérdida de clave no se disimula.</text>
+<text x="60" y="97" font-size="16" fill="#9CB1C8">Modelo actual del almacenamiento cifrado local en builds nativos.</text>
+<rect x="60" y="145" width="300" height="205" rx="18" fill="#172B3D" stroke="#3F718C" stroke-width="2"/>
+<path d="M110 211 v-20 a28 28 0 0 1 56 0 v20" stroke="#9BEAFF" stroke-width="6" fill="none"/><rect x="100" y="210" width="76" height="65" rx="12" fill="#24516A"/><circle cx="138" cy="238" r="7" fill="#DDF8FF"/><path d="M138 244 v13" stroke="#DDF8FF" stroke-width="4"/>
+<text x="198" y="207" font-size="20" fill="#F0FAFF" font-weight="700">SecureStore</text><text x="198" y="234" font-size="14" fill="#B6D1E1">Android Keystore</text><text x="86" y="316" font-size="14" fill="#9EBBD0">Conserva la misma clave</text><text x="86" y="336" font-size="14" fill="#9EBBD0">entre reinicios normales.</text>
+<path d="M370 246 H430" stroke="#90E4C0" stroke-width="3" marker-end="url(#arr)"/>
+<rect x="445" y="145" width="340" height="205" rx="18" fill="#153329" stroke="#3B896B" stroke-width="2"/>
+<path d="M500 190 l35 -18 35 18 v34 c0 27 -17 43 -35 54 -18 -11 -35 -27 -35 -54z" fill="#21563F" stroke="#96E8BA" stroke-width="3"/><path d="M519 226 l11 11 22 -27" fill="none" stroke="#D6FFE7" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="590" y="207" font-size="20" fill="#F2FFF7" font-weight="700">AES-256-GCM</text><text x="590" y="234" font-size="14" fill="#BCE4CE">Datos sensibles y outbox</text><text x="475" y="316" font-size="14" fill="#A9D5BD">Integridad autenticada</text><text x="475" y="336" font-size="14" fill="#A9D5BD">con contexto AAD.</text>
+<path d="M795 246 H855" stroke="#90E4C0" stroke-width="3" marker-end="url(#arr)"/>
+<rect x="870" y="145" width="350" height="205" rx="18" fill="#342530" stroke="#925D70" stroke-width="2"/>
+<circle cx="928" cy="214" r="28" fill="#673C4B"/><path d="M916 202 l24 24 M940 202 l-24 24" stroke="#FFD8E0" stroke-width="5" stroke-linecap="round"/>
+<text x="976" y="207" font-size="20" fill="#FFF4F6" font-weight="700">Clave no válida</text><text x="976" y="234" font-size="14" fill="#E9BBC5">o contenido corrupto</text><text x="900" y="316" font-size="14" fill="#EDC7CF">Cola bloqueada: no se vacía,</text><text x="900" y="336" font-size="14" fill="#EDC7CF">sobrescribe ni se envía.</text>
+<text x="60" y="408" font-size="14" fill="#AEBBD0">Límite: desinstalar o borrar datos puede eliminar la clave. No hay backup/exportación ni recuperación criptográfica tras perderla.</text>
+</g></svg>
