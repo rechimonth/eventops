@@ -33,6 +33,7 @@ import {
   resetFieldEncryptionForTests,
   restoreFieldEncryptionRecoveryCode,
   resolveCryptoRandom,
+  sealQueuePayloadWithRecoveryCode,
 } from '../src/db/keyStore';
 import { secureKeyFor, type SecureKVStore } from '../src/lib/secureSessionStorage';
 
@@ -346,6 +347,26 @@ describe('llave del cifrado en reposo', () => {
     await expect(exportFieldEncryptionRecoveryCode({ secure })).resolves.toBe(
       FIELD_RECOVERY_PREFIX + '11'.repeat(32),
     );
+  });
+
+  test('sella una cola legacy con la clave importada sin mutar SecureStore', () => {
+    const code = FIELD_RECOVERY_PREFIX + '11'.repeat(32);
+    const legacy = { full_name: 'Ana Pérez', phone: '+54 11 5555 0000' };
+    const sealed = sealQueuePayloadWithRecoveryCode(code, 'guests', legacy);
+    expect(sealed).toHaveProperty('__eventops_sealed');
+    const envelope = (sealed as { __eventops_sealed: string }).__eventops_sealed;
+    expect(createFieldCipher(KEY, fixedIv).open(envelope, 'guests.payload')).toBe(
+      JSON.stringify(legacy),
+    );
+
+    const secure = fakeSecure();
+    expect(secure.writes).toBe(0);
+    expect(sealQueuePayloadWithRecoveryCode(code, 'guests', sealed)).toBe(sealed);
+  });
+
+  test('rechaza el código y la entrada si el formato es inválido', () => {
+    expect(() => sealQueuePayloadWithRecoveryCode('bad-code', 'guests', { phone: '123' }))
+      .toThrow(/Código de recuperación inválido/);
   });
 
   test('restaura una clave solo después de autenticar un sobre local', async () => {
