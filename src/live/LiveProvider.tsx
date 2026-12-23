@@ -103,6 +103,7 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let active = true;
     setEventRole(null);
+    useEventStore.getState().setRole('invitado');
     setRoleLoading(Boolean(eventId));
     if (!eventId) {
       useEventStore.getState().setRole('invitado');
