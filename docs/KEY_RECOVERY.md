@@ -4,14 +4,12 @@
 
 EventOps cifra determinadas columnas locales y los payloads de las colas offline con AES-256-GCM. La clave de 32 bytes se conserva en Expo SecureStore, respaldado por el almacenamiento seguro del sistema operativo.
 
-Este procedimiento recupera **la clave para datos cifrados que ya estén presentes en el almacenamiento local restaurado**. No descarga una copia de la base de datos, no restaura archivos eliminados y no funciona como escrow en la nube.
+EventOps ofrece dos piezas complementarias:
 
-Para recuperar datos después de cambiar de dispositivo tienen que existir las dos cosas:
+- El código de recuperación permite validar y reinstalar la clave AES-256.
+- El backup lógico `.eobak` conserva WatermelonDB/SQLite, estados de sincronización, tombstones, cursor y colas/cachés allowlist del tenant, cifrados con esa clave.
 
-1. Una copia intacta de la base/colas cifradas que se quiera recuperar.
-2. El código de recuperación exportado previamente desde esa instalación.
-
-Sin ambos elementos, el texto cifrado no se puede reconstruir.
+Para migrar a otro Android se necesitan ambos elementos: archivo íntegro y código de recuperación. No hay escrow en la nube ni recuperación posible si se pierden ambos. El backup es local; no descarga ni restaura datos remotos, medios externos o tokens de sesión.
 
 ## Exportar desde la instalación que todavía funciona
 
@@ -25,18 +23,32 @@ El código contiene la clave AES-256 en formato hexadecimal. No es una contrase�
 
 **No** incluir el código en Git, tickets, capturas, logs, chats, correo sin protección ni variables `EXPO_PUBLIC_`. No se envía a Supabase ni a ningún servicio externo.
 
-## Restaurar en un almacenamiento local que ya contiene ciphertext
+## Restaurar un backup en otro Android
 
-La restauración puede ser necesaria después de restaurar un backup local compatible en un dispositivo nuevo, o cuando la clave en SecureStore está ausente/corrupta pero el ciphertext local permanece.
+La vía recomendada para migrar entre dispositivos es el backup lógico integrado, disponible desde **Backup / restauración local** del dashboard.
 
-1. Preparar el dispositivo con un build nativo de EventOps.
-2. Restaurar primero la copia de los datos locales cifrados mediante el procedimiento de backup que corresponda a ese entorno. **EventOps todavía no implementa una herramienta integrada para exportar/importar el archivo SQLite ni las colas.**
-3. Abrir EventOps. Si encuentra ciphertext pero no puede leer la clave, bloquea el modo LIVE y muestra **RECUPERAR CLAVE LOCAL**.
-4. Pegar el código guardado y seleccionar **Verificar y restaurar clave**.
-5. La app inspecciona un sobre cifrado existente y prueba su autenticación AES-GCM con el código. Solo después de una verificación correcta guarda la clave en SecureStore.
-6. Comprobar que la app vuelve a abrir los datos y que no aparece `enc1.*` en la interfaz. Revisar que las colas pendientes siguen presentes y pueden drenarse al recuperar conectividad.
+1. En el dispositivo de origen, exportar el código desde **RESPALDO DE CLAVE LOCAL** y guardarlo en un gestor de contraseñas o soporte físico protegido.
+2. Desde **Backup / restauración local**, elegir una carpeta con el selector de Android y crear el archivo `.eobak`.
+3. Transferir el archivo al segundo dispositivo por un medio privado y conservarlo sin modificar.
+4. Instalar un build nativo compatible de EventOps en el segundo dispositivo e iniciar sesión con el mismo owner que creó el backup.
+5. Abrir **Backup / restauración local**, seleccionar el archivo e introducir el código de recuperación.
+6. Confirmar **Verificar y restaurar backup**. Antes de sustituir datos, la app autentica AES-GCM y comprueba usuario, versión de schema, referencias, estados, tombstones, contadores, PII cifrada y allowlist de AsyncStorage.
+7. Tras la restauración, comprobar los eventos, invitados y operaciones offline; después recuperar conectividad y verificar la sincronización posterior.
 
-La restauración no reemplaza una clave local que ya autentica el ciphertext presente. En cambio, si el SecureStore contiene una clave válida de otra instalación que no puede abrir los datos locales, el código importado puede sustituirla únicamente después de autenticar correctamente un sobre AES-GCM existente. Una clave importada incorrecta no se guarda. Si no se puede inspeccionar SQLite o las colas, la app permanece bloqueada: no genera una clave nueva a ciegas.
+La restauración pausa sincronización y escritores de colas, sustituye SQLite y AsyncStorage bajo una operación exclusiva y guarda la clave en SecureStore solo después de autenticar el código contra el sobre del backup. Si una escritura falla, intenta revertir SQLite y AsyncStorage.
+
+### Recuperación de una clave con ciphertext ya presente
+
+El código también se puede utilizar cuando una copia compatible de SQLite/colas ya se restauró por otro medio, o cuando SecureStore perdió/corrompió la clave pero el ciphertext sigue presente:
+
+1. Abrir EventOps. Si encuentra ciphertext y la clave no puede abrirlo, bloquea LIVE en estado `recovery_required`.
+2. Introducir el código guardado en **RECUPERAR CLAVE LOCAL**.
+3. La app inspecciona un sobre cifrado existente y prueba AES-GCM antes de escribir SecureStore.
+4. Verificar que los campos se abren y que las colas se mantienen disponibles.
+
+La restauración no reemplaza una clave local que ya autentica los datos presentes. Si el dispositivo tiene una clave válida de otra instalación que no abre esos datos, solo puede sustituirse después de que el código importado autentique un sobre existente. Los códigos incorrectos nunca se guardan.
+
+[Guía detallada de backup y restauración](LOCAL_BACKUP.md).
 
 ## Instalación nueva sin ciphertext
 
@@ -68,9 +80,10 @@ Estas pruebas automatizadas no sustituyen la validación de SecureStore/Android 
 
 ## Pendientes no cubiertos por este flujo
 
-- Exportación e importación integrada de la base SQLite y de las colas.
-- Copia de seguridad externa cifrada, con control de versiones e integridad.
-- Prueba física en Android de creación, exportación, borrado/reinstalación controlada y restauración.
-- Estrategia equivalente para web y escritorio.
+- Validación física en Android de SAF, SQLite nativo y Android Keystore con dos dispositivos/builds reales.
+- Simular escritura fallida/rollback en SQLite y AsyncStorage en un build Android nativo.
+- Prueba de volumen cerca del límite de 20 MiB y experiencia de usuario para backups grandes.
+- Soporte de migración entre versiones de schema; actualmente exige coincidencia exacta.
+- Copia de seguridad de medios externos y estrategia equivalente para web/escritorio.
 
-Hasta completar esos puntos, no considerar la recuperación entre dispositivos un flujo completo de backup/restore.
+Las pruebas automatizadas y el formato lógico están implementados, pero no declarar el flujo aprobado en producción hasta completar la matriz física Android.
