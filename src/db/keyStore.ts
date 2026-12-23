@@ -96,10 +96,7 @@ export function sealPortableBackupPayload(plaintext: string): string {
  */
 export function validateFieldEnvelopesWithRecoveryCode(
   recoveryCode: string,
-  snapshot: {
-    tables: Record<string, Array<Record<string, unknown>>>;
-    deletedRecords: Record<string, Array<Record<string, unknown>>>;
-  },
+  snapshot: { tables: object; deletedRecords: object },
 ): void {
   const match = typeof recoveryCode === 'string'
     ? /^eventops-recovery-v1:([0-9a-f]{64})$/i.exec(recoveryCode.trim())
@@ -111,10 +108,13 @@ export function validateFieldEnvelopesWithRecoveryCode(
   if (!random) throw new Error('No hay una fuente aleatoria segura disponible');
   const cipher = createFieldCipher(key, random);
 
+  const liveTables = snapshot.tables as Record<string, Array<Record<string, unknown>>>;
+  const deletedTables = snapshot.deletedRecords as Record<string, Array<Record<string, unknown>>>;
+
   for (const [table, columns] of Object.entries(SENSITIVE_COLUMNS)) {
     const rows = [
-      ...(snapshot.tables[table] ?? []),
-      ...(snapshot.deletedRecords[table] ?? []),
+      ...(liveTables[table] ?? []),
+      ...(deletedTables[table] ?? []),
     ];
     for (const row of rows) {
       for (const column of columns) {
