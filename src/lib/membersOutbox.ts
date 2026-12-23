@@ -28,6 +28,7 @@ import { fieldEncryptionEnabled } from '../db/fieldCrypto';
 import { isSealedPayload, openPayload, sealPayload } from '../sync/queueCrypto';
 import { classifySyncError, type SyncErrorKind, type SyncFailure } from '../sync/syncErrors';
 import { isMemberRole, type MemberRole } from './team';
+import { withLocalStorageMutation } from '../db/localMaintenance';
 
 export type MemberOpKind = 'upsert' | 'role' | 'remove';
 
@@ -372,7 +373,7 @@ async function writeRaw(key: string, value: string): Promise<boolean> {
   }
 }
 
-async function saveBucket(
+async function saveBucketUnlocked(
   key: string,
   bucket: MemberOutboxBucket,
   ops: readonly MemberOp[],
@@ -387,6 +388,15 @@ async function saveBucket(
   const ok = await writeRaw(key, JSON.stringify(stored));
   if (!ok) throw new MemberOutboxUnavailableError(bucket, 'STORAGE_WRITE');
   return true;
+}
+
+async function saveBucket(
+  key: string,
+  bucket: MemberOutboxBucket,
+  ops: readonly MemberOp[],
+  now: number,
+): Promise<boolean> {
+  return withLocalStorageMutation(() => saveBucketUnlocked(key, bucket, ops, now));
 }
 
 /** Estado seguro de ambas colas; null significa que el conteo es desconocido. */
@@ -442,10 +452,12 @@ export async function enqueueMemberOpPersistent(
   op: MemberOp,
   now: number = Date.now(),
 ): Promise<number> {
-  const ops = await loadMemberOps(now);
-  const next = enqueueMemberOp(ops, op, now);
-  await saveMemberOps(next, now);
-  return next.length;
+  return withLocalStorageMutation(async () => {
+    const ops = await loadMemberOps(now);
+    const next = enqueueMemberOp(ops, op, now);
+    await saveBucketUnlocked(MEMBERS_OUTBOX_KEY, 'active', next, now);
+    return next.length;
+  });
 }
 
 export async function pendingMemberOps(eventId?: string): Promise<MemberOp[]> {
@@ -461,10 +473,12 @@ export async function pendingMemberOpsCount(eventId?: string): Promise<number> {
 
 /** Solo elimina una cola activa que primero pudo leerse íntegramente. */
 export async function clearMemberOps(): Promise<void> {
-  await loadMemberOps();
-  try {
-    await AsyncStorage.removeItem(MEMBERS_OUTBOX_KEY);
-  } catch {
-    // best-effort
-  }
+  await withLocalStorageMutation(async () => {
+    await loadMemberOps();
+    try {
+      await AsyncStorage.removeItem(MEMBERS_OUTBOX_KEY);
+    } catch {
+      // best-effort
+    }
+  });
 }
