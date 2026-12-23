@@ -115,7 +115,7 @@ admin_psql "$DB_NAME" -f supabase/tests/seed.sql >/dev/null
 
 echo "[rls] smoke test de lectura pública limitada por capability"
 admin_psql "$DB_NAME" -c "insert into public.events(id, owner_id, name, event_date, venue) values ('d0000000-0000-4000-8000-000000000021','d1000000-0000-4000-8000-000000000021','Public invitation smoke','2027-04-10T18:00:00Z','Smoke venue'); insert into public.guests(id,event_id,full_name,invite_slug,phone,dietary,table_id,rsvp_status) values ('d2000000-0000-4000-8000-000000000021','d0000000-0000-4000-8000-000000000021','Public Guest','public-read-smoke-0001','+54 11 5555 1234','private diet','M1','pending');" >/dev/null
-INVITATION_FIELDS="$(admin_psql "$DB_NAME" -At -c "set role service_role; select string_agg(key, ',' order by key) from (select jsonb_object_keys(to_jsonb(row_value)) as key from public.guest_invitation_by_slug('public-read-smoke-0001') row_value) fields; reset role;" | tail -n 1)"
+INVITATION_FIELDS="$(admin_psql "$DB_NAME" -At -c "set role service_role; select string_agg(key, ',' order by key) from (select jsonb_object_keys(to_jsonb(row_value)) as key from public.guest_invitation_by_slug('public-read-smoke-0001') row_value) fields; reset role;" | grep -Fx "event_date,event_name,guest_name,rsvp_status,table_id,venue" | tail -n 1 || true)"
 [[ "$INVITATION_FIELDS" == "event_date,event_name,guest_name,rsvp_status,table_id,venue" ]] || {
   echo "ERROR: la lectura RSVP expone columnas inesperadas ($INVITATION_FIELDS)" >&2
   exit 1
