@@ -344,6 +344,20 @@ describe('regresiones del refactor a createApp', () => {
 });
 
 describe('Mercado Pago webhook: HMAC + persistencia idempotente', () => {
+  it('no toma data.id del body como sustituto del parámetro firmado', async () => {
+    await withServer({}, async (h) => {
+      const res = await post(
+        h.port,
+        '/webhooks/mercadopago',
+        { type: 'payment', data: { id: '12345678' } },
+        { 'x-request-id': 'mp-no-query-id', 'x-signature': mercadoPagoSignature('mp-no-query-id', '12345678') },
+      );
+      expect(res.status).toBe(400);
+      expect(res.json).toEqual({ ok: false, error: 'missing_resource_id' });
+      expect(h.serviceCreations()).toBe(0);
+    });
+  });
+
   it('rechaza una firma inválida antes de tocar la base', async () => {
     await withServer({}, async (h) => {
       const res = await post(
