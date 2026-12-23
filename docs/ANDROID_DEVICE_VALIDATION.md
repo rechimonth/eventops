@@ -146,19 +146,50 @@ Resultado esperado: el código comienza con `eventops-recovery-v1:` y contiene 6
 
 Las pruebas automatizadas cubren clave ausente, clave incorrecta, blob corrupto, cuarentena bloqueada y validación del código de recuperación.
 
-## 8. Límite real de backup y recuperación
+## 8. Backup lógico y restauración entre dispositivos
 
-SecureStore usa Android Keystore. Expo indica que sus valores no se conservan al desinstalar la app en Android. En consecuencia:
+El flujo integrado está disponible desde **Backup / restauración local** en el dashboard. En Android nativo:
 
-- Reiniciar el proceso, reiniciar Android o actualizar instalando el APK encima sin desinstalar son pruebas de persistencia de la misma clave.
-- El código de recuperación permite reinstalar la clave **solo si la base/colas cifradas correspondientes siguen disponibles**.
-- EventOps ahora exporta/importa el código de clave y lo valida con AES-GCM, pero **todavía no tiene una función integrada para exportar/importar la base SQLite ni las colas locales**.
-- Desinstalar, borrar datos, restablecer el teléfono o migrar a otro dispositivo puede eliminar la clave y también los datos locales. La recuperación requiere conservar por separado una copia válida del ciphertext y el código.
-- Si se pierde la clave original y no existe un código válido, otra clave no puede descifrar el contenido AES-GCM. Los datos que ya llegaron a Supabase pueden sincronizarse de nuevo en una instalación limpia; los cambios exclusivamente locales que nunca se enviaron no se recuperan por este mecanismo.
+### Exportación
+
+1. En el dispositivo de origen, abrir Mission Control y exportar el código desde **RESPALDO DE CLAVE LOCAL**.
+2. Guardar el código fuera del dispositivo en un gestor de contraseñas o soporte protegido; el código no se incluye dentro del archivo.
+3. Abrir **Backup / restauración local**, elegir una carpeta con el selector SAF y confirmar que el código ya está guardado.
+4. Crear el archivo `.eobak`. Verificar que la UI informa el nombre y los contadores de filas, tombstones y colas/cachés.
+5. Copiar el archivo a un segundo Android de prueba sin enviar el código junto con el archivo.
+
+### Restauración en un dispositivo de prueba
+
+1. Instalar un build nativo compatible de EventOps en un segundo perfil/dispositivo desechable e iniciar sesión con el mismo usuario owner.
+2. Abrir la pantalla Backup / restauración local, seleccionar la carpeta y elegir el archivo `.eobak`.
+3. Introducir el código de recuperación de origen y confirmar **Verificar y restaurar backup**.
+4. Comprobar que los eventos, invitados, proveedores, presupuesto, cronograma, auditoría y tombstones se ven correctamente.
+5. Verificar que los registros con cambios pendientes conservan `_status` y `_changed`, que el cursor de sincronización fue restaurado y que las colas offline pueden abrirse.
+6. Recuperar conectividad y verificar que el pull/push continúa sin duplicados ni pérdida de operaciones.
+7. Comprobar que el usuario/token de sesión del dispositivo de destino se mantuvo y que el backup no lo reemplazó.
+
+**Pruebas negativas obligatorias:**
+- Código incorrecto o archivo alterado: debe fallar antes de mutar SQLite, AsyncStorage o SecureStore.
+- Usuario diferente o evento con otro `owner_id`: debe rechazarse.
+- Versión de schema distinta: debe rechazarse sin adaptación implícita.
+- Referencias huérfanas, tombstones inconsistentes, PII en claro o claves AsyncStorage no permitidas: debe rechazarse.
+- Escritura fallida de SQLite o AsyncStorage: debe intentar revertir ambas capas y comunicar claramente si la reversión también falla.
+
+La copia es lógica y local. No sube datos a Supabase, no incluye tokens de auth ni medios remotos y exige coincidencia exacta de schema. Los límites de tamaño son 20 MiB de contenido JSON y 30 MiB de contenedor.
+
+## 9. Límites de recuperación
+
+SecureStore usa Android Keystore. Expo indica que los valores de SecureStore no se conservan al desinstalar la app en Android. En consecuencia:
+
+- El código de recuperación y el archivo `.eobak` deben conservarse **por separado**.
+- La copia de seguridad permite recuperar SQLite/WatermelonDB y las colas/cachés incluidas, siempre que el archivo y el código sean válidos, el mismo owner esté autenticado y la versión de schema coincida.
+- El backup no reemplaza un backup del servidor, no restaura archivos de medios externos y no puede contener datos remotos que nunca estuvieron sincronizados en el dispositivo.
+- Si se pierde el código y ya no existe una clave válida en SecureStore, el contenido AES-GCM no se puede abrir con una clave nueva.
+- El flujo integrado está en CI con LokiJS/WatermelonDB. La validación final con SQLite nativo, Android Keystore, Android SAF y una restauración real entre dos dispositivos sigue pendiente.
 
 Referencia: https://docs.expo.dev/versions/latest/sdk/securestore/
 
-## 9. Informe de ejecución
+## 10. Informe de ejecución
 
 Completar con información no sensible:
 
@@ -175,7 +206,9 @@ Completar con información no sensible:
 | Clave perdida bloquea creación automática | Cubierto por CI | Clave ausente + ciphertext local |
 | Código correcto restaura clave | Cubierto por CI; hardware pendiente | Sobre GCM autenticado |
 | Código incorrecto no modifica SecureStore | Cubierto por CI; hardware pendiente | Entrada no escrita |
-| Restaurar ciphertext y reabrir campos en Android | Pendiente | Modelo / versión / evidencia |
-| Exportar/importar backup de SQLite y colas | No implementado | Pendiente de diseño |
+| Exportar backup lógico cifrado | Cubierto por CI; hardware pendiente | `.eobak` autenticado |
+| Round-trip SQLite/tombstones/cursor | Cubierto por CI con LokiJS; SQLite nativo pendiente | Conteos y filas |
+| Restauración real Android entre dispositivos | Pendiente | Dos dispositivos / build / evidencia |
+| Sincronización posterior a la restauración | Pendiente | Estado remoto en staging |
 
 No marcar esta matriz como aprobada hasta ejecutarla en un teléfono real y verificar los cambios en el proyecto Supabase de staging.
