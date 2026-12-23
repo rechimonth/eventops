@@ -362,6 +362,9 @@ describe('pausa del bucle para backup/restauración local', () => {
     loop.resume();
     await flush();
     expect(h.calls.filter((call) => call === 'watch')).toHaveLength(2);
+    // El ciclo completo se dispara cuando NetInfo confirma conectividad.
+    h.emitNetwork(true);
+    await flush();
     expect(h.calls.filter((call) => call === 'sync').length).toBeGreaterThanOrEqual(1);
     release();
   });
@@ -380,8 +383,10 @@ describe('pausa del bucle para backup/restauración local', () => {
     });
     const loop = createSyncLoop(h.deps);
     const release = loop.acquire();
-    // El primer ciclo de arranque empieza automáticamente.
-    await flush(1);
+    // El bucle drena al arrancar; un evento online inicia el pull completo.
+    await flush();
+    h.emitNetwork(true);
+    await flush(2);
     expect(entered).toBe(true);
 
     let paused = false;
