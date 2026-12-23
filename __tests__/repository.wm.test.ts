@@ -509,6 +509,16 @@ describe('repositorio live (WatermelonDB)', () => {
     expect(rows.map((b) => b.concept).sort()).toEqual(['Catering', 'Salón']);
   });
 
+  test('updateBudgetItem convierte alícuotas legacy en porcentaje a fracción', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const item = await repo.createBudgetItem(db, { eventId: ev.id, concept: 'IVA legacy', amount: 1000 });
+    await db.write(async () => item.update((row) => { row.taxRate = 21; }));
+
+    const updated = await repo.setBudgetItemAmount(db, item.id, 1200, 'u2');
+    expect(updated.taxRate).toBe(0.21);
+  });
+
   test('createBudgetItem rechaza concepto vacío, monto negativo y alícuota inválida', async () => {
     const db = makeDb();
     const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
