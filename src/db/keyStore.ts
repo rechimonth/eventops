@@ -260,15 +260,7 @@ export async function restoreFieldEncryptionRecoveryCode(
   recoveryCode: string,
   deps: InitFieldEncryptionDeps = {},
 ): Promise<FieldEncryptionState> {
-  const match = new RegExp('^' + FIELD_RECOVERY_PREFIX + '([0-9a-f]{64})
-export function resetFieldEncryptionForTests(): void {
-  inflight = null;
-  state = { status: 'unknown' };
-  setFieldCipher(null);
-}
-, 'i').exec(
-    typeof recoveryCode === 'string' ? recoveryCode.trim() : '',
-  );
+  const match = recoveryCode.match(/^eventops-recovery-v1:([0-9a-f]{64})$/i);
   if (!match) throw new Error('Código de recuperación inválido o con formato desconocido');
 
   const secure = deps.secure === undefined ? resolveSecureStore() : deps.secure;
