@@ -173,6 +173,7 @@ await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
 
 // HITO 63: simulate the legacy percentage-based database and verify 0018
 // converts 21 -> 0.21 and 10.5 -> 0.105 before enforcing fractional rates.
+await db.exec("alter table public.budget_items drop constraint if exists budget_items_tax_rate_fraction_check");
 await db.exec(
   "alter table public.budget_items alter column tax_rate type numeric(7,2) using round(tax_rate * 100, 2)",
 );
