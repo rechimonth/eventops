@@ -66,6 +66,7 @@ function fakeServiceClient(opts: {
     used,
     rpc(functionName: string) {
       used.push(`rpc:${functionName}`);
+      if (functionName === 'backend_healthcheck') return Promise.resolve({ data: true, error: null });
       return Promise.resolve(opts.rsvpResult);
     },
     from(table: string) {
@@ -83,6 +84,9 @@ interface Harness {
   serviceClient: FakeServiceClient;
   serviceCreations: () => number;
   userCreations: () => number;
+  rateLimitCalls: () => number;
+  rateLimitHashes: () => string[];
+  logEntries: Record<string, unknown>[];
 }
 
 async function withServer(
@@ -95,6 +99,8 @@ async function withServer(
     webhookInsertError?: unknown;
     paymentResource?: Record<string, unknown>;
     landingOrigin?: string;
+    rateLimitAllowed?: boolean;
+    rateLimitFailure?: boolean;
   },
   fn: (h: Harness) => Promise<void>,
 ): Promise<void> {
@@ -110,6 +116,9 @@ async function withServer(
   });
   let serviceCreations = 0;
   let userCreations = 0;
+  let rateLimitCalls = 0;
+  const rateLimitHashes: string[] = [];
+  const logEntries: Record<string, unknown>[] = [];
 
   const deps: AppDeps = {
     supabaseUrl: 'http://localhost',
@@ -125,6 +134,17 @@ async function withServer(
       return serviceClient;
     },
     llm: async () => 'tres opciones',
+    consumeRateLimit: async (keyHash) => {
+      rateLimitCalls += 1;
+      rateLimitHashes.push(keyHash);
+      if (opts.rateLimitFailure) throw new Error('rate limit database unavailable');
+      return {
+        allowed: opts.rateLimitAllowed !== false,
+        remaining: opts.rateLimitAllowed === false ? 0 : 9,
+        resetAt: new Date(Date.now() + 60000).toISOString(),
+      };
+    },
+    logger: (entry) => logEntries.push(entry),
     mercadoPagoWebhookSecret: 'test-webhook-secret',
     mercadoPagoAccessToken: 'test-access-token',
     landingOrigin: opts.landingOrigin,
@@ -151,6 +171,9 @@ async function withServer(
       serviceClient,
       serviceCreations: () => serviceCreations,
       userCreations: () => userCreations,
+      rateLimitCalls: () => rateLimitCalls,
+      rateLimitHashes,
+      logEntries,
     });
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -162,7 +185,7 @@ function post(
   path: string,
   body: unknown,
   headers: Record<string, string> = {},
-): Promise<{ status: number; json: any }> {
+): Promise<{ status: number; json: any; headers: http.IncomingHttpHeaders }> {
   const data = JSON.stringify(body ?? {});
   return new Promise((resolve, reject) => {
     const req = http.request(
@@ -187,12 +210,36 @@ function post(
           } catch {
             json = null;
           }
-          resolve({ status: res.statusCode ?? 0, json });
+          resolve({ status: res.statusCode ?? 0, json, headers: res.headers });
         });
       },
     );
     req.on('error', reject);
     req.end(data);
+  });
+}
+
+
+function get(
+  port: number,
+  path: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; json: any; headers: http.IncomingHttpHeaders }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, path, method: 'GET', headers },
+      (res) => {
+        let buf = '';
+        res.on('data', (chunk) => (buf += chunk));
+        res.on('end', () => {
+          let json: any = null;
+          try { json = buf ? JSON.parse(buf) : null; } catch { json = null; }
+          resolve({ status: res.statusCode ?? 0, json, headers: res.headers });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end();
   });
 }
 
@@ -222,6 +269,59 @@ function mercadoPagoSignature(requestId: string, resourceId: string, ts = '17664
   const v1 = createHmac('sha256', 'test-webhook-secret').update(manifest).digest('hex');
   return `ts=${ts},v1=${v1}`;
 }
+
+
+describe('backend health and shared rate limiting', () => {
+  it('liveness is independent from Supabase readiness', async () => {
+    await withServer({}, async (h) => {
+      const live = await get(h.port, '/health/live');
+      expect(live.status).toBe(200);
+      expect(live.json).toEqual({ status: 'ok' });
+      expect(h.serviceCreations()).toBe(0);
+
+      const ready = await get(h.port, '/health/ready');
+      expect(ready.status).toBe(200);
+      expect(ready.json).toEqual({ status: 'ready' });
+      expect(h.serviceClient.used).toContain('rpc:backend_healthcheck');
+      expect(h.serviceCreations()).toBe(1);
+    });
+  });
+
+  it('fails closed when the shared rate-limit store is unavailable', async () => {
+    await withServer({ rateLimitFailure: true }, async (h) => {
+      const result = await post(h.port, '/ai/boundary', { input: 'hola' }, AUTH);
+      expect(result.status).toBe(503);
+      expect(result.json.error).toBe('rate_limit_unavailable');
+      expect(result.headers['x-request-id']).toBeTruthy();
+      expect(h.userCreations()).toBe(0);
+      expect(h.rateLimitCalls()).toBe(1);
+      expect(h.logEntries.some((entry) => entry.event === 'rate_limit.unavailable')).toBe(true);
+    });
+  });
+
+  it('returns retry metadata when a shared limit is exceeded', async () => {
+    await withServer({ rateLimitAllowed: false }, async (h) => {
+      const result = await post(h.port, '/ai/boundary', { input: 'hola' }, AUTH);
+      expect(result.status).toBe(429);
+      expect(result.json.error).toBe('rate_limited');
+      expect(result.headers['ratelimit-limit']).toBe('10');
+      expect(result.headers['ratelimit-remaining']).toBe('0');
+      expect(result.headers['retry-after']).toBeTruthy();
+      expect(h.userCreations()).toBe(0);
+    });
+  });
+
+  it('hashes the client identity and bucket instead of storing an IP address', async () => {
+    await withServer({}, async (h) => {
+      await post(h.port, '/rsvp', { slug: 'abcdefgh1234' });
+      await post(h.port, '/rsvp', { slug: 'abcdefgh1234' });
+      expect(h.rateLimitHashes).toHaveLength(2);
+      expect(h.rateLimitHashes[0]).toMatch(/^[a-f0-9]{64}$/);
+      expect(h.rateLimitHashes[0]).toBe(h.rateLimitHashes[1]);
+      expect(h.rateLimitHashes[0]).not.toContain('127.0.0.1');
+    });
+  });
+});
 
 describe('CORS de la landing', () => {
   it('permite preflight JSON/Authorization solo para el origen configurado', async () => {
