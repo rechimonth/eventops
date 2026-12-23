@@ -6,6 +6,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund --legacy-peer-deps
 
 COPY functions ./functions
+COPY tsconfig.json ./
 COPY tsconfig.server.json ./
 RUN npm run build:server
 RUN npm prune --omit=dev --no-audit --no-fund --legacy-peer-deps
