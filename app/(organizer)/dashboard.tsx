@@ -61,7 +61,7 @@ function DashboardBody({
       <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 12 }}>PROVEEDORES (despacho)</Text>
       {data.providers.map((p) => (
         <View key={p.id} style={{ flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 4 }}>
-          <Text style={{ fontFamily: 'monospace' }}>{p.name} · {p.status} · {p.qr_token}</Text>
+          <Text style={{ fontFamily: 'monospace' }}>{p.name} · {p.status} · QR asignado</Text>
           <Button title="›" onPress={() => data.advanceProvider(p.id)} />
         </View>
       ))}
@@ -501,20 +501,14 @@ function LiveTimelineNodeRow({
 // estado de despacho, monto) conserva su valor.
 function LiveGuestRow({
   guest,
-  tableValue,
-  onChangeTable,
   onSave,
-  onAssign,
   onConfirm,
   onDelete,
   onShare,
   busy,
 }: {
   guest: LiveGuest;
-  tableValue: string;
-  onChangeTable: (value: string) => void;
   onSave: (input: { fullName: string; phone: string | null }) => Promise<void>;
-  onAssign: () => Promise<void>;
   onConfirm: () => Promise<void>;
   onDelete: () => Promise<void>;
   onShare: () => Promise<void>;
@@ -553,14 +547,7 @@ function LiveGuestRow({
           onPress={() => onSave({ fullName: fullName.trim(), phone: phone.trim() || null })}
         />
       </View>
-      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-        <TextInput
-          placeholder="Mesa"
-          value={tableValue}
-          onChangeText={onChangeTable}
-          style={{ ...inputStyle, flex: 1, marginVertical: 0 }}
-        />
-        <Button title="Asignar" disabled={busy || tableValue.trim() === ''} onPress={onAssign} />
+      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap' }}>
         <Button title={confirmed ? 'Confirmado' : 'Confirmar'} disabled={busy || confirmed} onPress={onConfirm} />
         {guest.inviteSlug ? (
           <Button title="Compartir RSVP" disabled={busy} onPress={() => void onShare()} />
@@ -684,7 +671,6 @@ function LiveManagePanel() {
     moveTimelineNode,
     deleteRecord,
   } = useLiveDB();
-  const [tables, setTables] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
 
@@ -700,9 +686,6 @@ function LiveManagePanel() {
     }
   };
 
-  const setTableInput = (guestId: string, value: string) =>
-    setTables((prev) => ({ ...prev, [guestId]: value }));
-
   return (
     <View style={{ marginTop: 16 }}>
       <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>GESTIÓN DE INVITADOS</Text>
@@ -710,15 +693,11 @@ function LiveManagePanel() {
         <Text style={{ fontFamily: 'monospace' }}>Sin invitados todavía</Text>
       ) : (
         guests.map((g) => {
-          const tableValue = tables[g.id] ?? g.tableId ?? '';
           return (
             <LiveGuestRow
               key={g.id}
               guest={g}
-              tableValue={tableValue}
-              onChangeTable={(v) => setTableInput(g.id, v)}
               onSave={(input) => run(`edit-guest:${g.id}`, () => updateGuest(g.id, input))}
-              onAssign={() => run(`table:${g.id}`, () => assignTable(g.id, tableValue.trim()))}
               onConfirm={() => run(`rsvp:${g.id}`, () => confirmRsvp(g.id))}
               onDelete={() => run(`del:${g.id}`, () => deleteRecord('guests', g.id))}
               onShare={() => run(`share-rsvp:${g.id}`, async () => {
