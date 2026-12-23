@@ -110,26 +110,50 @@ Requiere dos cuentas de prueba: owner y colaborador. No quitar ni degradar el ú
 
 Repetir con una baja de un colaborador de prueba. El servidor debe reflejar la baja una sola vez. La operación no debe desaparecer si la conexión cae durante el envío.
 
-## 6. Pruebas negativas de clave — solo en entorno desechable
+## 6. Exportar y verificar el código de recuperación
 
-No borrar SecureStore, datos de aplicación ni instalar/desinstalar encima de la única copia que contenga datos necesarios.
+Ejecutar esta prueba con una cuenta owner y un evento sintético. El código es un secreto de alta sensibilidad: no copiarlo a logs, tickets, chats ni capturas.
 
-Las pruebas automatizadas de CI ya cubren una clave ausente, una clave equivocada, una cuarentena cifrada bloqueada y un blob corrupto. Si se desea repetirlas en hardware, hacerlo con un dispositivo o perfil de prueba desechable y datos sintéticos, no con la instalación de staging que se quiere conservar.
+1. Con la app en estado LIVE y SecureStore inicializado, ir a Mission Control → **RESPALDO DE CLAVE LOCAL**.
+2. Seleccionar **Mostrar código de recuperación**.
+3. Guardarlo en un gestor de contraseñas o soporte offline protegido.
+4. Ocultarlo de nuevo en la interfaz.
+5. Confirmar que no aparece en AsyncStorage, logs de Android ni repositorio.
 
-Criterios de fallo seguro:
+Resultado esperado: el código comienza con `eventops-recovery-v1:` y contiene 64 caracteres hexadecimales después del prefijo. No se transmite a Supabase ni a ningún servicio externo.
 
-- Una cola cifrada sin su clave original aparece como bloqueada/desconocida, nunca como una cola vacía.
-- El outbox y su cuarentena no se sobrescriben.
-- No se envían operaciones cuyo payload no pueda abrirse.
-- El usuario recibe un estado explícito; no se presenta una escritura local como aplicada en el servidor.
+## 7. Restauración controlada y pruebas negativas
 
-## 7. Límite real de recuperación en Android
+**No** borrar SecureStore, datos de aplicación ni desinstalar encima de la única copia que contenga datos necesarios. Para pruebas físicas de pérdida/corrupción de clave, usar un dispositivo, emulador o perfil desechable con datos sintéticos y copia recuperable.
 
-SecureStore usa Android Keystore. La documentación de Expo indica que los valores de SecureStore no se conservan al desinstalar la app en Android. En consecuencia:
+### Restauración positiva
 
-- Reiniciar el proceso o Android, o actualizar instalando el APK sobre la app existente, son las pruebas válidas de persistencia de clave.
-- Desinstalar, borrar datos de la app, restablecer el teléfono o migrar a otro dispositivo puede eliminar la clave local. El proyecto no implementa exportación/backup de esa clave ni recuperación criptográfica desde el ciphertext.
-- Si se pierde la clave original, otra clave no puede descifrar el contenido AES-GCM. No probar una desinstalación como si fuera una recuperación soportada.
+1. Preparar un perfil de prueba con ciphertext local conservado (SQLite/WatermelonDB y, cuando corresponda, colas AsyncStorage).
+2. Eliminar únicamente la entrada de clave de ese perfil desechable o preparar una instalación donde la clave no esté disponible; no alterar la copia original.
+3. Abrir la app. Si encuentra ciphertext y falta la clave, debe bloquear LIVE y mostrar **RECUPERAR CLAVE LOCAL**. No debe crear una clave nueva.
+4. Introducir el código guardado en la prueba 6 y seleccionar **Verificar y restaurar clave**.
+5. Comprobar que la app valida el sobre AES-GCM antes de guardar la clave en SecureStore y vuelve a abrir los campos sensibles.
+6. Confirmar que outbox y cuarentena siguen disponibles; cuando corresponda, verificar el drenaje posterior contra Supabase staging.
+
+### Restauración negativa
+
+- Código alterado/incorrecto: debe rechazarse; SecureStore no debe cambiar.
+- Clave SecureStore válida pero distinta: no debe reemplazarse.
+- Entrada SecureStore corrupta: solo se puede reparar con un código que autentique un sobre local real.
+- Inspección de SQLite/colas fallida: debe bloquear la inicialización, no asumir que la instalación está vacía.
+- Payload corrupto o sin contexto AAD conocido: debe mantenerse bloqueado; no borrar ni reescribir la cola.
+
+Las pruebas automatizadas cubren clave ausente, clave incorrecta, blob corrupto, cuarentena bloqueada y validación del código de recuperación.
+
+## 8. Límite real de backup y recuperación
+
+SecureStore usa Android Keystore. Expo indica que sus valores no se conservan al desinstalar la app en Android. En consecuencia:
+
+- Reiniciar el proceso, reiniciar Android o actualizar instalando el APK encima sin desinstalar son pruebas de persistencia de la misma clave.
+- El código de recuperación permite reinstalar la clave **solo si la base/colas cifradas correspondientes siguen disponibles**.
+- EventOps ahora exporta/importa el código de clave y lo valida con AES-GCM, pero **todavía no tiene una función integrada para exportar/importar la base SQLite ni las colas locales**.
+- Desinstalar, borrar datos, restablecer el teléfono o migrar a otro dispositivo puede eliminar la clave y también los datos locales. La recuperación requiere conservar por separado una copia válida del ciphertext y el código.
+- Si se pierde la clave original y no existe un código válido, otra clave no puede descifrar el contenido AES-GCM. Los datos que ya llegaron a Supabase pueden sincronizarse de nuevo en una instalación limpia; los cambios exclusivamente locales que nunca se enviaron no se recuperan por este mecanismo.
 
 Referencia: https://docs.expo.dev/versions/latest/sdk/securestore/
 
@@ -147,6 +171,10 @@ Completar con información no sensible:
 | Reconexión sincroniza WatermelonDB | Pendiente | Registro remoto |
 | Outbox miembro drena sin reabrir panel | Pendiente | Cambio desde segunda cuenta |
 | Baja offline llega una sola vez | Pendiente | Estado remoto |
-| Clave perdida falla cerrada | Cubierto por CI; hardware opcional | Solo entorno desechable |
+| Clave perdida bloquea creación automática | Cubierto por CI | Clave ausente + ciphertext local |
+| Código correcto restaura clave | Cubierto por CI; hardware pendiente | Sobre GCM autenticado |
+| Código incorrecto no modifica SecureStore | Cubierto por CI; hardware pendiente | Entrada no escrita |
+| Restaurar ciphertext y reabrir campos en Android | Pendiente | Modelo / versión / evidencia |
+| Exportar/importar backup de SQLite y colas | No implementado | Pendiente de diseño |
 
 No marcar esta matriz como aprobada hasta ejecutarla en un teléfono real y verificar los cambios en el proyecto Supabase de staging.
