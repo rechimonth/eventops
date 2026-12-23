@@ -1,218 +1,320 @@
 <p align="center">
-  <img src="assets/logo.svg" width="120" alt="EventOps logo"/>
-</p>
-<h1 align="center">EventOps — Logística de Eventos Offline-First</h1>
-
-<p align="center">
-  <a href="https://github.com/rechimonth/eventops/actions"><img src="https://github.com/rechimonth/eventops/actions/workflows/build.yml/badge.svg" alt="CI"/></a>
+  <img src="assets/logo.svg" width="104" alt="Logo de EventOps" />
 </p>
 
+<h1 align="center">EventOps</h1>
+
 <p align="center">
-  <strong>Prototipo móvil de logística de eventos con base offline-first: invitados, proveedores, presupuestos, cronograma y control de accesos.</strong>
+  <strong>Logística de eventos. Planificación clara. Operación resiliente.</strong>
 </p>
 
 <p align="center">
-  <img src="assets/banner.svg" width="100%" alt="EventOps banner"/>
+  <a href="https://github.com/rechimonth/eventops/actions/workflows/build.yml">
+    <img src="https://github.com/rechimonth/eventops/actions/workflows/build.yml/badge.svg" alt="Estado de CI" />
+  </a>
+  <a href="https://github.com/rechimonth/eventops/pull/1">
+    <img src="https://img.shields.io/badge/release%20candidate-Draft-orange" alt="Release candidate en borrador" />
+  </a>
 </p>
 
-## Pantallas
+<p align="center">
+  <img src="assets/eventops-cover.svg" width="100%" alt="Ilustración conceptual de EventOps y su consola de operación" />
+</p>
 
-| Zen (planificación) | Mission Control (día del evento) | Kiosk (invitados) |
-|---|---|---|
-| <img src="assets/screen-zen.svg" width="220" alt="Modo Zen"/> | <img src="assets/screen-mission.svg" width="220" alt="Mission Control"/> | <img src="assets/screen-kiosk.svg" width="220" alt="Kiosk invitados"/> |
+<p align="center">
+  <em>Una aplicación móvil offline-first para organizar invitados, proveedores, presupuestos, cronogramas y la operación del día del evento.</em>
+</p>
 
-## Demo en 3 minutos (sin backend)
+> **Estado del proyecto:** candidato de integración en `release/eventops-2026-12-23`, con [PR #1 en estado Draft](https://github.com/rechimonth/eventops/pull/1). No está fusionado ni debe considerarse una versión de producción. Las ilustraciones de este README son diagramas conceptuales; no son capturas de la aplicación ejecutándose.
+
+---
+
+## Índice
+
+- [Qué es EventOps](#qué-es-eventops)
+- [Funciones principales](#funciones-principales)
+- [Arquitectura](#arquitectura)
+- [Cómo funciona el modo offline](#cómo-funciona-el-modo-offline)
+- [Tecnologías](#tecnologías)
+- [Ejecutar una demo local](#ejecutar-una-demo-local)
+- [Configurar staging y Android](#configurar-staging-y-android)
+- [Backend](#backend)
+- [Pruebas y calidad](#pruebas-y-calidad)
+- [Seguridad y protección de datos](#seguridad-y-protección-de-datos)
+- [Limitaciones conocidas](#limitaciones-conocidas)
+- [Documentación](#documentación)
+
+## Qué es EventOps
+
+EventOps busca reunir en una sola herramienta el trabajo previo y la coordinación operativa de un evento. La aplicación está construida con React Native y Expo, con persistencia local y sincronización posterior con Supabase.
+
+El principio central es **local-first**: la interfaz trabaja contra los datos locales y no necesita esperar una respuesta de red para registrar cada cambio. Cuando vuelve la conectividad, el motor de sincronización procesa las operaciones pendientes y actualiza los datos remotos.
+
+El proyecto contempla dos contextos de uso:
+
+- **Planificación:** invitados, proveedores, presupuesto, tareas y cronograma.
+- **Operación:** check-in, asignaciones, estado de invitados y coordinación del equipo durante el evento.
+
+## Funciones principales
+
+| Área | Capacidades implementadas |
+|---|---|
+| Invitados y RSVP | Gestión de invitados, estado de asistencia y enlace individual para confirmar o declinar sin crear una cuenta. |
+| Proveedores y check-in | Flujo de estados operativos y registro de acciones de check-in con persistencia local. |
+| Cronograma | Dependencias entre tareas y detección de colisiones para ayudar a anticipar conflictos. |
+| Presupuesto | Cálculo de gastos con IVA según la alícuota y margen de contingencia (*Shadow Budgeting*). |
+| Plano de mesas | Ocupación, capacidad y asignación/movimiento de invitados en mesas predefinidas. |
+| Kiosk del equipo | Búsqueda, filtros y contadores RSVP para miembros autorizados del evento. |
+| Auditoría | Registro de cambios con datos sensibles y capabilities excluidos o redactados en los diffs. |
+| Sincronización | Persistencia offline, cola de operaciones, reintentos, cursor incremental y resolución de conflictos LWW. |
+| API | Endpoints independientes para salud del backend, RSVP y funciones de integración habilitadas. |
+
+### RSVP individual sin cuenta
+
+Cada invitado puede acceder a su enlace individual para consultar los datos permitidos de su invitación y confirmar o declinar. El endpoint público usa una capability individual y devuelve una lista cerrada de campos; no expone el listado general de invitados, teléfonos, dietas, códigos QR, presupuesto ni auditoría.
+
+La aplicación solo informa que la respuesta quedó registrada después de recibir una confirmación exitosa del backend. Un error, timeout o corte de conexión no se presenta como una confirmación completada.
+
+### Plano de mesas y Kiosk live
+
+El plano actual trabaja con mesas predefinidas (M1/M2/M3), muestra ocupación y capacidad, y valida las asignaciones antes de persistirlas. La interfaz utiliza selección de mesa e invitado; todavía no es un editor libre de salón con drag-and-drop.
+
+El Kiosk live requiere una sesión y un rol autorizado. Owner y manager pueden realizar confirmaciones; staff tiene acceso de lectura. Los invitados sin cuenta no obtienen acceso al listado completo del evento.
+
+## Arquitectura
+
+<p align="center">
+  <img src="assets/architecture.svg" width="100%" alt="Diagrama de arquitectura de EventOps: aplicación, base local, sincronización, Supabase y API" />
+</p>
+
+Los componentes principales son:
+
+- **Aplicación:** React Native, Expo Router y `LiveProvider`.
+- **Persistencia local:** WatermelonDB; SQLite en Android nativo. La implementación web usa su adaptador correspondiente y no debe tratarse como almacenamiento cifrado equivalente al build nativo.
+- **Sincronización:** coordinación de conectividad, cursor, lotes, reintentos, outbox y resolución LWW.
+- **Backend de datos:** Supabase Auth, PostgreSQL, RLS y funciones RPC.
+- **API independiente:** Express con validación de sesión/JWT para las rutas de servidor e integraciones.
+
+La API de Express y el motor de sincronización cumplen funciones distintas: la primera atiende endpoints de servidor; el segundo intercambia cambios entre la base local y Supabase.
+
+## Cómo funciona el modo offline
+
+<p align="center">
+  <img src="assets/offline-sync.svg" width="100%" alt="Flujo de edición local, espera offline y sincronización al recuperar conectividad" />
+</p>
+
+1. La persona crea o modifica un registro y el cambio se persiste en la base local.
+2. Si no hay red, la operación queda pendiente en la cola local. La interfaz no debe presentarla como confirmada por el servidor.
+3. Al recuperar conectividad, NetInfo informa el cambio de estado y el motor reanuda el envío y la descarga de novedades.
+4. Los reintentos agotados se conservan en cuarentena para evitar descartar silenciosamente una operación.
+
+La estrategia de conflictos implementada es **Last-Write-Wins (LWW)**, apoyada en los campos de actualización y marcas de tiempo del servidor. Las bajas se representan mediante tombstones para que puedan propagarse durante la sincronización.
+
+La cobertura automatizada valida lógica y componentes de sincronización. La aceptación final del comportamiento en un teléfono Android real —incluidos reinicios, modo avión y reconexión— continúa pendiente.
+
+## Tecnologías
+
+| Capa | Tecnología |
+|---|---|
+| Aplicación móvil | React Native, Expo SDK 50, Expo Router y TypeScript |
+| Estado y persistencia | LiveProvider, WatermelonDB y SQLite en Android |
+| Conectividad | React Native NetInfo |
+| Backend de datos | Supabase Auth, PostgreSQL, RLS y RPC |
+| API | Node.js 22 y Express |
+| Cifrado local | AES-256-GCM y Expo SecureStore en builds nativos |
+| Pruebas | Jest, PGlite y PostgreSQL |
+| Infraestructura | Docker y GitHub Actions |
+| Builds móviles | Expo Application Services (EAS) |
+
+## Ejecutar una demo local
+
+### Requisitos
+
+- Node.js 22.
+- npm.
+- Git.
+
+### Instalación en Windows PowerShell
+
+Cloná el repositorio y seleccioná la rama candidata:
 
 ```powershell
-npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps
+git clone https://github.com/rechimonth/eventops.git
+cd eventops
+git fetch origin release/eventops-2026-12-23
+git switch --track origin/release/eventops-2026-12-23
+
+npm ci --no-audit --no-fund --legacy-peer-deps
+```
+
+Iniciá la aplicación con datos de demostración:
+
+```powershell
 $env:EXPO_PUBLIC_USE_MOCKS = "true"
 npx expo start
 ```
 
-Con `EXPO_PUBLIC_USE_MOCKS=true` la app usa datos de demostración (15 invitados, 3 proveedores y Gantt demo). No requiere Supabase ni claves. En Expo Go los datos LokiJS de demo son volátiles; no uses este modo para datos reales.
+El modo mock permite recorrer la experiencia sin configurar Supabase ni credenciales de servicios externos. Los datos de demostración no representan información persistida en un entorno productivo. En Expo Go, el almacenamiento de demo puede ser volátil: no lo uses para datos personales o reales de un evento.
 
-## Arquitectura actual
+Para detener Expo, usá `Ctrl + C`.
 
-```mermaid
-flowchart TD
-    UI["React Native + Expo Router"] --> LIVE["LiveProvider / repositorio"]
-    UI --> MOCK["MockProvider (demo explícita)"]
-    LIVE --> LOCAL["WatermelonDB · SQLite Android / IndexedDB web"]
-    LOCAL <--> SYNC["Motor de sincronización · cursor · lotes · LWW"]
-    SYNC <--> SB["Supabase · Postgres · Auth · RLS"]
-    UI --> API["Express · JWT"]
-    API --> AI["Groq · funciones IA"]
-    API --> MP["Webhook Mercado Pago · inbox verificado"]
+## Configurar staging y Android
+
+El perfil `staging` de `eas.json` genera un APK de distribución interna y fija `EXPO_PUBLIC_USE_MOCKS=false`. Usa las variables configuradas en el entorno EAS `preview`.
+
+### Variables necesarias
+
+Configurar en Expo → Project → Environment variables → `preview`:
+
+| Variable | Uso |
+|---|---|
+| `EXPO_PUBLIC_SUPABASE_URL` | URL HTTPS del proyecto Supabase de staging. |
+| `EXPO_PUBLIC_SUPABASE_ANON_KEY` | Clave pública/anon correspondiente a ese proyecto. |
+| `EXPO_PUBLIC_USE_MOCKS` | Debe ser `false` para staging live. |
+| `EXPO_PUBLIC_BACKEND_URL` | URL HTTPS del backend de staging. |
+| `EXPO_PUBLIC_RSVP_BASE_URL` | URL HTTPS de la aplicación web que sirve `/rsvp/:slug`. |
+
+En GitHub Actions también se requieren la variable `EAS_PROJECT_ID` y el secret `EXPO_TOKEN`. El UUID debe corresponder al proyecto EAS real; no se debe inventar ni copiar de otro proyecto.
+
+**Nunca** incluir `service_role`, secretos de backend, tokens privados o claves privilegiadas bajo el prefijo `EXPO_PUBLIC_`.
+
+### Validar configuración y generar el APK
+
+Desde la rama candidata:
+
+```powershell
+npm run preflight:staging
+npm run test:staging-preflight
+
+$env:EAS_PROJECT_ID = "UUID-REAL-DEL-PROYECTO-EAS"
+$secureToken = Read-Host "Expo access token" -AsSecureString
+$env:EXPO_TOKEN = (New-Object System.Net.NetworkCredential("", $secureToken)).Password
+
+npx eas-cli@28.5.0 project:info
+npx eas-cli@28.5.0 build --platform android --profile staging --non-interactive --wait
 ```
 
-La implementación móvil está en `app/` y `src/`. No existe aún un cliente Tauri/desktop independiente ni una carpeta `apps/mobile`; `packages/core-logic` contiene por ahora el contrato `IStorageProvider`, no una biblioteca de negocio completa compartida.
+El preflight estático valida la configuración del perfil; no demuestra que existan credenciales remotas válidas. La comprobación live se ejecuta dentro del workflow staging con las variables reales del entorno EAS.
 
-## El diferencial: red hostil por diseño
+El workflow manual **EventOps staging** realiza preflight, valida que el proyecto Supabase de staging sea distinto del de producción, ejecuta un dry-run de migraciones y genera el APK. La opción para aplicar migraciones requiere activación explícita; por defecto no las aplica. Mientras el workflow exista solo en esta rama y el PR siga sin fusionarse, puede generarse el APK desde el checkout de la candidata usando EAS CLI.
 
-**CI y builds.** GitHub Actions ejecuta instalación, pruebas de lógica, RLS, LWW, sincronización y TypeScript. En PRs valida además el perfil de staging y prueba los guards fail-closed. El APK real no se presenta como un check verde cuando no se ejecutó: se genera desde el workflow manual `EventOps staging`, que exige credenciales y un proyecto EAS real. El perfil `preview` se reserva para demo; `staging` genera un APK interno con `EXPO_PUBLIC_USE_MOCKS=false` y variables del entorno EAS `preview`.
+### Validación física pendiente
 
-**Operación sin conexión.** En Android nativo, WatermelonDB/SQLite es la base local; Supabase es la fuente remota al sincronizar. Las bajas se propagan como tombstones `is_deleted`, los conflictos usan `last_write_at` y `updated_at` de servidor, y la cola tiene backoff exponencial de 3 minutos, tope de 30 minutos y 16 intentos antes de cuarentena. La sesión se guarda con SecureStore en builds nativos. Web/Expo Go no se deben usar con datos reales hasta cerrar la estrategia de cifrado de clave local.
+La compilación del APK no equivale a una prueba en un teléfono. La instalación, recuperación de la clave local, persistencia tras reinicios, uso en modo avión y sincronización tras reconectar deben comprobarse en un Android físico.
 
-## Módulos
+Procedimiento paso a paso: [Validación física Android](docs/ANDROID_DEVICE_VALIDATION.md).
 
-| Módulo | Qué hace |
-|---|---|
-| Logistics Engine | Motor local que recalcula dependencias y detecta colisiones. La notificación real a proveedores todavía no está conectada |
-| Shadow Budgeting | +20 % imprevistos + IVA real por gasto (`src/logistics/budget.ts`) |
-| QR Check-in | Proveedores avanzan `pending → … → load_in → live → load_out → done`; escribe en WatermelonDB (offline-first) y `late`/`cancelled` no se reinician |
-| Cotizador Inverso | Briefing estandarizado (texto + PDF + link) que obliga al proveedor a responder si entra en presupuesto |
-| Info Diet | Roles: presupuesto y timeline interno ocultos a familia/invitados |
-| Auditoría | Bitácora de cambios escrita por triggers Postgres; diffs redactados para no exponer nombres, teléfonos, dietas, slugs RSVP ni tokens QR; viaja al espejo local por pull (pull-only) |
-| Seating Plan | Plano de mesas M1/M2/M3 con ocupación visible, capacidad validada y asignación/movimiento persistente por invitado; sigue siendo selección táctil, no drag-and-drop libre |
-| Boundary Manager | 3 respuestas diplomáticas ante familiares/proveedores difíciles |
-| RSVP público | Ruta `app/rsvp/[slug]` sin inicio de sesión, POST al backend con capability individual, estados 429/503 y confirmación solo tras respuesta exitosa. El organizador puede compartir el enlace desde la ficha del invitado |
-| Kiosk live | Panel offline-first con invitados del evento activo, búsqueda, filtros y contadores RSVP; solo miembros validados pueden verlo, staff es lectura y owner/manager puede confirmar |
-| WhatsApp | El envío automático y la recepción de mensajes siguen sin estar implementados |
+## Backend
 
-## Próximos objetivos de arquitectura
-
-- Extraer lógica de dominio probada a `packages/core-logic` y completar adaptadores reales de almacenamiento.
-- Crear un cliente web/desktop solo después de definir cifrado local, autenticación y sincronización multi-dispositivo.
-- Completar el Kiosk público, álbum de fotos y automatizaciones de mensajería; hoy son parciales o placeholders.
-
-## Staging operativo (etapa 1)
-
-La rama incorpora un flujo manual y fail-closed para validar el backend de staging y generar un APK instalable. No usa credenciales ni proyectos de producción.
-
-### Configuración única
-
-**Expo / EAS**
-1. Crear o vincular el proyecto EventOps en Expo con `npx eas-cli@28.5.0 project:init` (o desde el dashboard). No inventar un UUID.
-2. Crear la variable de repositorio GitHub Actions `EAS_PROJECT_ID` con el UUID real del proyecto EAS.
-3. En Expo → Project → Environment variables → `preview`, configurar:
-   - `EXPO_PUBLIC_SUPABASE_URL`: URL HTTPS del proyecto Supabase de staging.
-   - `EXPO_PUBLIC_SUPABASE_ANON_KEY`: clave pública/anon de ese mismo proyecto.
-   - `EXPO_PUBLIC_USE_MOCKS=false`.
-4. Crear el secret GitHub Actions `EXPO_TOKEN` con un token Expo que tenga acceso al proyecto.
-
-**Supabase**
-1. Crear un proyecto Supabase separado para staging. No reutilizar la base de producción.
-2. Definir variables GitHub Actions:
-   - `SUPABASE_STAGING_PROJECT_REF`: ref del proyecto de staging.
-   - `SUPABASE_PRODUCTION_PROJECT_REF`: ref del proyecto productivo; se usa únicamente como guard de seguridad.
-3. Crear secrets GitHub Actions:
-   - `SUPABASE_ACCESS_TOKEN`: token de acceso personal de Supabase.
-   - `SUPABASE_DB_PASSWORD_STAGING`: contraseña de la base de staging.
-
-No se deben guardar tokens, contraseñas, service-role keys ni archivos `.env` en Git.
-
-### Ejecución
-
-**Nota:** GitHub solo permite disparar `workflow_dispatch` cuando el archivo del workflow ya existe en la rama por defecto. Como esta implementación vive en el PR #1 y todavía no se fusionó, el botón **EventOps staging → Run workflow** aparecerá después de integrar esta etapa en la rama por defecto. Hasta ese momento el PR sí valida el preflight estático en CI, pero no intenta conectarse a EAS ni a Supabase remoto.
-
-En GitHub → Actions → **EventOps staging** → Run workflow:
-
-- `apply_supabase_migrations=false` (por defecto): ejecuta pruebas, preflight, revisa las migraciones pendientes con `supabase db push --dry-run` y genera el APK Android de staging.
-- `apply_supabase_migrations=true`: además aplica las migraciones pendientes al proyecto cuyo ref está configurado como staging. El workflow rechaza la ejecución si ese ref coincide con el ref de producción.
-
-El APK queda publicado como artefacto de build en Expo EAS. Esta automatización no instala ni prueba el APK en un teléfono: después de descargarlo hay que instalarlo en un Android real y probar arranque, login, modo avión, reconexión, cambio de usuario, QR y sincronización. Tampoco aplica migraciones automáticamente en cada push.
-
-El preflight local se ejecuta con `npm run preflight:staging`; sus casos de seguridad se prueban con `npm run test:staging-preflight`. El modo `--require-live` se ejecuta dentro de `eas env:exec preview`, de modo que valida los valores realmente configurados en EAS sin imprimirlos.
-
-## Backend API — operación y confiabilidad (etapa 2)
-
-El proceso Express se compila y ejecuta de forma independiente de Expo:
+El backend Express puede compilarse y ejecutarse sin iniciar Expo:
 
 ```bash
 npm run build:server
 npm run start:server
 ```
 
-También se puede desplegar como contenedor:
+También existe una imagen Docker multi-stage:
 
 ```bash
 docker build -t eventops-backend .
 docker run --rm -p 8787:8787 --env-file .env eventops-backend
 ```
 
-El `Dockerfile` usa Node 22, una build multi-stage, dependencias de producción solamente en la imagen final y usuario no root. El contenedor escucha en `0.0.0.0:$PORT` (por defecto 8787).
+El archivo `.env` debe crearse localmente y mantenerse fuera de Git. El contenedor corre con Node.js 22 y un usuario no root.
 
-**Health probes**
-- `GET /health/live`: comprueba que el proceso responde; no depende de Supabase.
-- `GET /health/ready`: comprueba conectividad y la función `backend_healthcheck()` de Supabase. Requiere aplicar `0020_backend_reliability.sql`.
+### Health checks
 
-**Rate limiting compartido.** Las rutas AI limitan 10 solicitudes/minuto por IP y bucket; RSVP limita 20/minuto. El contador es atómico en PostgreSQL (`private.api_rate_limits`) mediante `consume_api_rate_limit()`, por lo que se comparte entre réplicas y reinicios. La clave de cliente se guarda como HMAC-SHA256; no se almacena la IP en la tabla. Si Supabase no está disponible, la API responde 503 (`rate_limit_unavailable`) en vez de desactivar el límite. La migración también agrega `prune_api_rate_limits()`; debe invocarse desde un scheduler diario si se habilita el servicio de forma sostenida. La limpieza no se ejecuta en cada request.
-
-**Proxy y seguridad.** `TRUST_PROXY_HOPS` es 0 por defecto. Solo debe ajustarse al número exacto de proxies confiables que sobrescriben `X-Forwarded-For`; configurarlo mal permite falsificar la IP que usa el rate limiter. `RATE_LIMIT_HASH_SECRET` es opcional, pero en despliegues duraderos conviene configurar un secreto aleatorio propio de al menos 32 bytes para mantener las claves estables aunque se rote la service-role key.
-
-**Observabilidad y shutdown.** Cada request recibe o genera `X-Request-Id`; los logs JSON incluyen método, ruta sin query, estado y duración. No registran cuerpo, IP, query string ni credenciales. Los errores internos se registran por clase/categoría, nunca por mensaje o stack. `SIGTERM`/`SIGINT` detienen la aceptación y esperan hasta 10 segundos antes de cerrar conexiones pendientes. Las llamadas a Groq, DuckDuckGo y Mercado Pago tienen timeout propio.
-
-**Mercado Pago.** La consulta de pago tiene timeout de 8 segundos y los eventos siguen persistidos de forma idempotente. La verificación y el almacenamiento no conceden entitlements: se mantienen como `verified_unmapped` hasta que se implemente y pruebe el vínculo producto/tenant/suscripción.
-
-Variables adicionales de backend: `TRUST_PROXY_HOPS` y `RATE_LIMIT_HASH_SECRET`. Mantener `SUPABASE_SERVICE_ROLE_KEY`, `MERCADOPAGO_ACCESS_TOKEN`, `MERCADOPAGO_WEBHOOK_SECRET` y `GROQ_API_KEY` exclusivamente en el entorno del servidor; nunca usar prefijo `EXPO_PUBLIC_` ni incluirlos en la app móvil.
-
-## Experiencia frontend (etapa 3)
-
-### Confirmación RSVP sin cuenta
-La ruta pública `/rsvp/:slug` permite a un invitado ver su invitación y confirmar o declinar asistencia sin crear una cuenta. El slug individual es una capability URL-safe. `GET /rsvp/:slug` consulta `guest_invitation_by_slug()` y devuelve solo seis campos allowlist: nombre del invitado, nombre/fecha/lugar del evento, mesa y estado RSVP. La función `SECURITY DEFINER` es ejecutable únicamente por `service_role`; el cliente no obtiene acceso a las tablas `guests` o `events`. No se exponen teléfonos, dietas, slug, QR, presupuesto, cronograma ni auditoría. `POST /rsvp` registra el estado mediante `rsvp_by_slug()`.
-
-La pantalla muestra una confirmación únicamente cuando el backend responde correctamente. Los errores 404, 429 y 502/503 se traducen a mensajes seguros; un timeout o una desconexión nunca se presenta como una confirmación exitosa.
-
-Desde la gestión de invitados, owner/manager puede compartir el enlace individual con el diálogo nativo del dispositivo. Configurar en EAS el entorno `preview` (o el entorno de build correspondiente):
-
-- `EXPO_PUBLIC_BACKEND_URL`: base HTTPS del servidor Express (ej. `https://api.eventops.app`). Si no se define, se mantiene compatibilidad con `EXPO_PUBLIC_AI_API`.
-- `EXPO_PUBLIC_RSVP_BASE_URL`: base HTTPS de la ruta web pública (ej. `https://app.eventops.app/rsvp`). El enlace final agrega el slug. Debe apuntar a una app Expo Router web desplegada que sirva la ruta `/rsvp/:slug`.
-
-No se deben poner tokens de Supabase ni service-role keys en estas variables.
-
-### Kiosk live para el equipo del evento
-
-La ruta `/(guest)/kiosk` ya no devuelve un placeholder en modo live. Usa `LiveProvider` y el evento seleccionado, muestra nombre/fecha/lugar, invitados, mesa, nota alimentaria y estado RSVP. Incluye búsqueda por nombre o mesa, filtros por estado y contadores en vivo. La lectura funciona desde la base local offline-first del usuario y sincroniza a través del motor existente.
-
-El acceso live requiere que `LiveProvider` valide un rol de miembro del evento. Owner y manager pueden confirmar asistentes; staff solo tiene lectura. No se muestran presupuesto ni cronograma. El modo mock sigue disponible, explícitamente marcado como demo local.
-
-Esto no es una pantalla pública anónima para mostrar el listado completo de invitados. Los asistentes sin cuenta reciben únicamente sus propios datos a través del link individual `/rsvp/:slug`.
-
-### Seating planner con capacidad
-El plano se integra al panel live del organizador. Muestra ocupación y lugares disponibles de las mesas predefinidas, permite seleccionar una mesa y asignar/mover invitados; la operación se persiste en WatermelonDB y luego sincroniza. La capa de dominio impide asignar invitados desconocidos o sobrepasar la capacidad de las mesas conocidas.
-
-La interfaz actual es táctil/accesible (selección de mesa y acción por invitado); no implementa todavía drag-and-drop libre, mesas personalizadas ni posiciones editables. Para esas capacidades hace falta definir y persistir el layout de salón, no solo el `table_id` de cada invitado.
-
-### Límites funcionales que siguen abiertos
-- No existe un kiosk público anónimo que revele el listado completo de invitados; se evita exponer datos de todo el evento mediante un link compartido. Los asistentes sin cuenta usan su invitación individual.
-- Álbum y subida de fotos siguen siendo un placeholder: no se habilitó Storage ni una política de carga moderada.
-- WhatsApp no envía mensajes; solo existe el conteo de pendientes de RSVP.
-
-
-## Seguridad de la cola de colaboradores (etapa 4)
-
-La cola offline de cambios de rol/baja y su cuarentena se guardan cifradas en el dispositivo cuando está instalada la clave local. Reutilizan AES-256-GCM y el sobre enc1 existente, vinculado al contexto AAD event_members.payload.
-
-- Se cifran tanto las operaciones pendientes como las rechazadas permanentemente. Los identificadores del evento/usuario y los detalles de la operación no quedan visibles en el JSON de AsyncStorage.
-- Las colas antiguas en JSON plano siguen siendo legibles. Cuando existe la clave, la primera escritura posterior las vuelve a guardar cifradas.
-- Si falta la clave original, se restaura otra clave o el contenido está dañado, la cola se marca como bloqueada/no disponible. El contador se muestra como desconocido, no como cero; no se drena, no se interpreta como vacía y no se sobrescribe.
-- Antes de drenar cambios hacia Supabase se comprueba que se puedan abrir ambas colas. Los fallos permanentes se guardan en cuarentena antes de actualizar la cola activa.
-- El outbox se integra al coordinador de conectividad: se vuelve a intentar al arrancar, al reconectar y periódicamente mientras la app está activa. Sin sesión autenticada se conserva pendiente.
-- El panel espera a que LiveProvider termine de inicializar SecureStore antes de leer el outbox, evitando un falso estado bloqueado durante el arranque.
-- El panel de colaboradores indica si el cifrado no está disponible en el entorno, si detecta una cola legacy o si hay contenido bloqueado.
-
-En Expo Go, web o modo de pruebas, si la inicialización local no instala una clave de cifrado, el almacenamiento sigue siendo texto plano y el panel lo advierte. Para datos reales se debe usar un build nativo con SecureStore inicializado y conservar la clave original del dispositivo. La recuperación de una cola cifrada no es posible usando una clave diferente.
-
-Esta etapa no agrega tablas ni migraciones de Supabase: protege las intenciones pendientes en el almacenamiento local. La validación automatizada cubre cifrado, compatibilidad legacy, clave ausente/ajena, cuarentena bloqueada y contenido corrupto; todavía hace falta verificar recuperación de la clave en un dispositivo Android real.
-
-## Validación en Android físico
-
-Guía de instalación del APK de staging, persistencia de SecureStore y pruebas offline/online: [docs/ANDROID_DEVICE_VALIDATION.md](docs/ANDROID_DEVICE_VALIDATION.md).
-
-## Estado de lanzamiento
-
-Esta rama es una candidata de integración, no una versión de producción. Antes de publicar: configurar un EAS projectId real y `EXPO_TOKEN`, compilar Android con `EXPO_PUBLIC_USE_MOCKS=false`, aplicar migraciones en Supabase staging, validar dos tenants y roles reales, y revisar la política de cifrado para web. El webhook de Mercado Pago almacena notificaciones verificadas como `verified_unmapped`; no concede suscripciones ni acceso hasta completar el mapeo de producto/tenant. Las migraciones `0018` y `0019` normalizan alícuotas de IVA a fracciones y eliminan PII/capabilities de la bitácora histórica y futura. La migración `0020` crea el rate limiter compartido y el RPC de readiness; la `0021` agrega lectura pública de la invitación por capability con una lista cerrada de columnas. Ambas deben aplicarse en Supabase staging antes de desplegar el backend.
-
-## Scripts
-
-| Comando | Uso |
+| Endpoint | Propósito |
 |---|---|
-| `npm run test:logic` | Jest: lógica pura (budget, gantt, backoff, mapping, LWW, equipo…) |
-| `npm run test:rls` | Aislamiento RLS (PGlite, roles + claims reales) |
-| `npm run test:lww` | Last-Write-Wins aplicado en la base (PGlite) |
-| `npm run test:rls:pg` | RLS sobre PostgreSQL real (clúster temporal o `PGHOST`) |
-| `npm run test:sync:pg` | Sync bidireccional con dos usuarios (PGlite + código real) |
-| `npm run test:sync:wm` | Sync con WatermelonDB real (LokiJS) |
-| `npm run typecheck` | `tsc --noEmit` |
-| `powershell scripts/verify.ps1` | Verificación sin dependencias |
-| `powershell scripts/setup.ps1` | Instalación resiliente |
+| `GET /health/live` | Comprueba que el proceso responde, sin depender de Supabase. |
+| `GET /health/ready` | Comprueba la disponibilidad de Supabase mediante `backend_healthcheck()`; requiere la migración correspondiente. |
+
+Cada request incorpora o genera `X-Request-Id`. Los logs estructurados evitan registrar cuerpos, query strings, IPs y credenciales. El rate limiting compartido utiliza PostgreSQL; si el servicio necesario no está disponible, la API falla de forma cerrada en vez de desactivar silenciosamente el límite.
+
+### Mercado Pago
+
+El webhook valida la firma y persiste las notificaciones de forma idempotente. El pago verificado todavía queda en estado `verified_unmapped`: no se concede una suscripción ni un entitlement hasta implementar y probar el vínculo entre producto, tenant y suscripción.
+
+## Pruebas y calidad
+
+Los workflows de GitHub Actions automatizan controles de lógica, RLS, conflictos, sincronización, TypeScript y compilación del backend.
+
+Comandos disponibles en `package.json`:
+
+| Comando | Qué valida |
+|---|---|
+| `npm run test:logic` | Pruebas de lógica y reglas de dominio. |
+| `npm run test:rls` | Aislamiento por tenant y políticas RLS en el entorno de pruebas. |
+| `npm run test:lww` | Resolución de conflictos Last-Write-Wins. |
+| `npm run test:sync:pg` | Sincronización con dos usuarios en el entorno de prueba configurado. |
+| `npm run test:sync:wm` | Repositorios y motor WatermelonDB. |
+| `npm run test:rls:pg` | Validación RLS contra PostgreSQL real. |
+| `npm run typecheck` | Verificación TypeScript. |
+| `npm run build:server` | Compilación independiente del backend. |
+| `npm run preflight:staging` | Validación estática de la configuración staging. |
+| `npm run test:staging-preflight` | Casos de aceptación y rechazo del preflight. |
+
+Para reproducir la instalación usada por CI:
+
+```bash
+npm ci --no-audit --no-fund --legacy-peer-deps
+```
+
+Un resultado verde en CI demuestra que pasaron los controles automatizados ejecutados por ese workflow. No demuestra por sí solo que el backend esté desplegado, que las credenciales reales estén configuradas ni que el APK funcione en hardware físico.
+
+## Seguridad y protección de datos
+
+<p align="center">
+  <img src="assets/local-key-safety.svg" width="100%" alt="Diagrama de SecureStore, cifrado AES-GCM y bloqueo seguro ante pérdida o corrupción de la clave" />
+</p>
+
+### Cifrado local y clave
+
+En builds nativos con la inicialización de cifrado disponible:
+
+- La clave local se conserva mediante Expo SecureStore; en Android, el almacenamiento está respaldado por Android Keystore.
+- Los payloads protegidos usan AES-256-GCM con contexto de autenticación (AAD).
+- La cola offline y la cuarentena de operaciones de colaboradores se guardan cifradas cuando la clave está inicializada.
+- Una clave ausente, incorrecta o un payload corrupto debe bloquear la cola. No debe interpretarse como una cola vacía, sobrescribirse ni enviarse al servidor.
+- Los datos legacy en texto plano pueden leerse y se cifran en la siguiente escritura cuando la clave está disponible.
+
+**Límite importante:** SecureStore no garantiza conservar sus valores después de desinstalar la app o borrar los datos de la aplicación. EventOps todavía no implementa exportación, backup ni recuperación criptográfica de una clave perdida. Reiniciar la app o el teléfono y actualizar el APK sin desinstalar son escenarios distintos de perder la clave.
+
+Expo Go, web y entornos de pruebas pueden no inicializar el cifrado nativo. El panel advierte cuando el almacenamiento no está cifrado; esos entornos no deben usarse para datos reales.
+
+### Backend y acceso
+
+- Supabase RLS aplica el aislamiento de datos por tenant.
+- El endpoint público RSVP usa una lista permitida de campos y una función RPC restringida.
+- Las claves privilegiadas permanecen exclusivamente en el backend.
+- Los logs omiten datos personales, tokens y contenido de requests.
+- Los límites de requests se comparten mediante PostgreSQL y fallan cerrados ante errores del servicio.
+
+## Limitaciones conocidas
+
+Las siguientes tareas no deben confundirse con funcionalidades terminadas:
+
+- **Prueba en Android físico:** pendiente. La matriz de instalación, persistencia de SecureStore, modo avión y reconexión debe completarse en un dispositivo real.
+- **Staging remoto:** las migraciones no se consideran aplicadas a Supabase hasta ejecutar y verificar el procedimiento en el proyecto de staging.
+- **Backend cloud:** el contenedor se construye y prueba en CI, pero eso no significa que ya esté desplegado en un servicio cloud.
+- **RSVP público:** el flujo está implementado en código; falta validarlo de punta a punta con el dominio web y el backend desplegados.
+- **Mercado Pago:** los eventos verificados aún no habilitan suscripciones.
+- **Plano de mesas:** sin mesas personalizadas, posiciones editables ni drag-and-drop libre.
+- **Fotos y álbum:** la carga y moderación de imágenes no están terminadas.
+- **WhatsApp:** no se envían mensajes ni se reciben respuestas automáticamente.
+- **Cifrado web:** no debe asumirse una protección equivalente al almacenamiento nativo Android.
+
+## Documentación
+
+- [Validación de Android físico](docs/ANDROID_DEVICE_VALIDATION.md)
+- [Pull request de integración — release candidate](https://github.com/rechimonth/eventops/pull/1)
+- [Código fuente](https://github.com/rechimonth/eventops)
+- [GitHub Actions](https://github.com/rechimonth/eventops/actions)
+- [Expo SecureStore](https://docs.expo.dev/versions/latest/sdk/securestore/)
+
+---
+
+<p align="center">
+  <strong>EventOps</strong><br />
+  <sub>Construido para que la operación del evento no dependa de una conexión perfecta.</sub>
+</p>
