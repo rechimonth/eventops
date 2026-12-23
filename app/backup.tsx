@@ -13,6 +13,7 @@ import { useRouter } from 'expo-router';
 import * as FileSystem from 'expo-file-system';
 import { isMockMode } from '../src/lib/env';
 import { createLocalBackup, restoreLocalBackup } from '../src/db/localBackup';
+import { exportFieldEncryptionRecoveryCode } from '../src/db/keyStore';
 
 interface BackupFileEntry {
   uri: string;
@@ -35,6 +36,8 @@ export default function LocalBackupScreen() {
   const [selectedUri, setSelectedUri] = useState<string | null>(null);
   const [selectedContents, setSelectedContents] = useState<string | null>(null);
   const [recoveryCode, setRecoveryCode] = useState('');
+  const [exportedRecoveryCode, setExportedRecoveryCode] = useState<string | null>(null);
+  const [recoveryCodeConfirmed, setRecoveryCodeConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -76,9 +79,28 @@ export default function LocalBackupScreen() {
     }
   };
 
+  const showRecoveryCode = async () => {
+    setError(null);
+    setMessage(null);
+    setBusy(true);
+    try {
+      const code = await exportFieldEncryptionRecoveryCode();
+      setExportedRecoveryCode(code);
+      setRecoveryCodeConfirmed(false);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const createBackup = async () => {
     setError(null);
     setMessage(null);
+    if (!recoveryCodeConfirmed) {
+      setError('Antes de crear el backup, exportá y guardá el código de recuperación fuera del dispositivo, o confirmá que ya lo tenés guardado.');
+      return;
+    }
     if (!directoryUri) {
       setError('Primero elegí una carpeta de destino.');
       return;
@@ -198,7 +220,31 @@ export default function LocalBackupScreen() {
               Carpeta seleccionada: {directoryUri}
             </Text>
           ) : null}
-          <Button title={busy ? 'Procesando…' : 'Crear backup cifrado'} onPress={() => void createBackup()} disabled={busy || !directoryUri} />
+      <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 8 }}>
+        CÓDIGO DE RECUPERACIÓN
+      </Text>
+      <Text style={{ fontFamily: 'monospace' }}>
+        Este código es la clave AES-256 del dispositivo. Guardalo fuera del teléfono, por separado
+        del archivo .eobak. Quien tenga ambos puede descifrar tus datos. No lo envíes por chats ni
+        lo guardes en una captura.
+      </Text>
+      <Button
+        title={busy ? 'Procesando…' : exportedRecoveryCode ? 'Volver a mostrar el código' : 'Mostrar código de recuperación'}
+        onPress={() => void showRecoveryCode()}
+        disabled={busy}
+      />
+      {exportedRecoveryCode ? (
+        <View style={{ borderWidth: 1, borderColor: '#8B6A32', padding: 10, gap: 8 }}>
+          <Text selectable style={{ fontFamily: 'monospace' }}>{exportedRecoveryCode}</Text>
+          <Button title="Ocultar código" onPress={() => setExportedRecoveryCode(null)} disabled={busy} />
+        </View>
+      ) : null}
+      <Button
+        title={recoveryCodeConfirmed ? 'Código guardado fuera del dispositivo ✓' : 'Ya guardé el código de recuperación'}
+        onPress={() => setRecoveryCodeConfirmed(true)}
+        disabled={busy}
+      />
+          <Button title={busy ? 'Procesando…' : 'Crear backup cifrado'} onPress={() => void createBackup()} disabled={busy || !directoryUri || !recoveryCodeConfirmed} />
           <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 8 }}>BACKUPS EN LA CARPETA</Text>
           {files.length === 0 ? (
             <Text style={{ fontFamily: 'monospace' }}>No se encontraron archivos .eobak en esta carpeta.</Text>
