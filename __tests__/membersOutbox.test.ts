@@ -1,11 +1,17 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { createFieldCipher, resetFieldCrypto, setFieldCipher } from '../src/db/fieldCrypto';
 import {
   MEMBERS_OUTBOX_DEAD_MAX,
   MEMBERS_OUTBOX_MAX,
+  MEMBERS_OUTBOX_KEY,
+  MEMBERS_OUTBOX_DEAD_KEY,
+  MemberOutboxUnavailableError,
+  assertMemberOutboxReadable,
   clearMemberOps,
   enqueueMemberOp,
   enqueueMemberOpPersistent,
   flushMemberOps,
+  getMemberOutboxStatus,
   loadDeadMemberOps,
   loadMemberOps,
   memberOpKey,
@@ -60,6 +66,11 @@ function makeClient(overrides: Partial<MemberWriteClient> = {}) {
 
 beforeEach(async () => {
   await AsyncStorage.clear();
+  resetFieldCrypto();
+});
+
+afterEach(() => {
+  resetFieldCrypto();
 });
 
 describe('normalizeMemberOp', () => {
@@ -299,5 +310,114 @@ describe('persistencia (AsyncStorage)', () => {
     await enqueueMemberOpPersistent(role(EV_A, U1));
     await clearMemberOps();
     expect(await pendingMemberOpsCount()).toBe(0);
+  });
+});
+
+
+describe('cifrado y recuperación del outbox de colaboradores (HITO 56)', () => {
+  const KEY_A = new Uint8Array(32).fill(0x31);
+  const KEY_B = new Uint8Array(32).fill(0x72);
+  let randomCounter = 1;
+
+  function installKey(key: Uint8Array) {
+    setFieldCipher(
+      createFieldCipher(key, (length) => {
+        const iv = new Uint8Array(length);
+        iv.fill(randomCounter++);
+        return iv;
+      }),
+    );
+  }
+
+  it('cifra cola activa y cuarentena sin exponer ids', async () => {
+    installKey(KEY_A);
+    await saveMemberOps([role(EV_A, U1)]);
+    await saveDeadMemberOps([{ ...role(EV_B, U2), reason: 'forbidden' }]);
+
+    const activeRaw = (await AsyncStorage.getItem(MEMBERS_OUTBOX_KEY)) ?? '';
+    const deadRaw = (await AsyncStorage.getItem(MEMBERS_OUTBOX_DEAD_KEY)) ?? '';
+    expect(activeRaw).toContain('enc1.');
+    expect(deadRaw).toContain('enc1.');
+    expect(activeRaw).not.toContain(EV_A);
+    expect(activeRaw).not.toContain(U1);
+    expect(deadRaw).not.toContain(EV_B);
+    expect(deadRaw).not.toContain(U2);
+    expect(await loadMemberOps()).toEqual([role(EV_A, U1)]);
+    expect(await loadDeadMemberOps()).toEqual([{ ...role(EV_B, U2), reason: 'forbidden' }]);
+    expect(await getMemberOutboxStatus(EV_A)).toMatchObject({
+      active: { state: 'encrypted', count: 1 },
+      dead: { state: 'encrypted', count: 0 },
+      encryptionEnabled: true,
+    });
+  });
+
+  it('clave ausente bloquea lectura y escritura sin modificar el blob', async () => {
+    installKey(KEY_A);
+    await saveMemberOps([role(EV_A, U1)]);
+    const before = await AsyncStorage.getItem(MEMBERS_OUTBOX_KEY);
+
+    resetFieldCrypto();
+    expect(await getMemberOutboxStatus(EV_A)).toMatchObject({
+      active: { state: 'locked', count: null, errorCode: 'NO_KEY' },
+    });
+    await expect(loadMemberOps()).rejects.toBeInstanceOf(MemberOutboxUnavailableError);
+    await expect(saveMemberOps([])).rejects.toMatchObject({ code: 'NO_KEY' });
+    expect(await AsyncStorage.getItem(MEMBERS_OUTBOX_KEY)).toBe(before);
+
+    installKey(KEY_A);
+    expect(await loadMemberOps()).toEqual([role(EV_A, U1)]);
+  });
+
+  it('clave distinta bloquea y nunca convierte la cola en vacía', async () => {
+    installKey(KEY_A);
+    await saveMemberOps([role(EV_A, U1)]);
+    const before = await AsyncStorage.getItem(MEMBERS_OUTBOX_KEY);
+
+    installKey(KEY_B);
+    expect(await getMemberOutboxStatus()).toMatchObject({
+      active: { state: 'locked', count: null, errorCode: 'AUTH' },
+    });
+    await expect(assertMemberOutboxReadable()).rejects.toMatchObject({ code: 'AUTH' });
+    await expect(saveMemberOps([])).rejects.toMatchObject({ code: 'AUTH' });
+    expect(await AsyncStorage.getItem(MEMBERS_OUTBOX_KEY)).toBe(before);
+  });
+
+  it('cuarentena bloqueada impide drenar y conserva ambas colas', async () => {
+    installKey(KEY_A);
+    await saveMemberOps([role(EV_A, U1)]);
+    await saveDeadMemberOps([{ ...remove(EV_B, U2), reason: 'forbidden' }]);
+
+    resetFieldCrypto();
+    await expect(assertMemberOutboxReadable()).rejects.toMatchObject({
+      bucket: 'dead',
+      code: 'NO_KEY',
+    });
+    expect(await AsyncStorage.getItem(MEMBERS_OUTBOX_KEY)).toContain('enc1.');
+    expect(await AsyncStorage.getItem(MEMBERS_OUTBOX_DEAD_KEY)).toContain('enc1.');
+  });
+
+  it('lee snapshot heredado en claro y lo vuelve a cifrar en la próxima escritura', async () => {
+    await saveMemberOps([role(EV_A, U1)]);
+    expect(await AsyncStorage.getItem(MEMBERS_OUTBOX_KEY)).toContain(U1);
+
+    installKey(KEY_A);
+    const legacy = await loadMemberOps();
+    await saveMemberOps(legacy);
+
+    const stored = (await AsyncStorage.getItem(MEMBERS_OUTBOX_KEY)) ?? '';
+    expect(stored).toContain('enc1.');
+    expect(stored).not.toContain(EV_A);
+    expect(stored).not.toContain(U1);
+    expect(await loadMemberOps()).toEqual([role(EV_A, U1)]);
+  });
+
+  it('un blob corrupto no parece una cola vacía ni puede sobrescribirse', async () => {
+    await AsyncStorage.setItem(MEMBERS_OUTBOX_KEY, '{broken');
+    expect(await getMemberOutboxStatus()).toMatchObject({
+      active: { state: 'corrupt', count: null, errorCode: 'CORRUPT' },
+    });
+    await expect(loadMemberOps()).rejects.toBeInstanceOf(MemberOutboxUnavailableError);
+    await expect(saveMemberOps([])).rejects.toMatchObject({ code: 'CORRUPT' });
+    expect(await AsyncStorage.getItem(MEMBERS_OUTBOX_KEY)).toBe('{broken');
   });
 });

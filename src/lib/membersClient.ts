@@ -13,7 +13,9 @@ import {
 } from './members';
 import { resolveMembersWithCache, type MembersFetchResult } from './membersCache';
 import {
+  assertMemberOutboxReadable,
   enqueueMemberOpPersistent,
+  getMemberOutboxStatus,
   flushMemberOps,
   loadDeadMemberOps,
   loadMemberOps,
@@ -21,6 +23,7 @@ import {
   saveDeadMemberOps,
   saveMemberOps,
   type MemberFlushSummary,
+  type MemberOutboxStatus,
 } from './membersOutbox';
 import { mergeDeadMemberOps } from './membersDeadLetter';
 import { classifySyncError } from '../sync/syncErrors';
@@ -28,8 +31,8 @@ import { supabase } from './supabase';
 import type { MemberRole } from './team';
 
 export type { MembersFetchResult } from './membersCache';
-export type { MemberFlushSummary, MemberOp } from './membersOutbox';
-export { memberOpKey, pendingMemberOpsCount } from './membersOutbox';
+export type { MemberFlushSummary, MemberOp, MemberOutboxStatus } from './membersOutbox';
+export { getMemberOutboxStatus, memberOpKey, pendingMemberOpsCount } from './membersOutbox';
 // HITO 36: la cuarentena se revisa desde el panel de colaboradores.
 export {
   deadMemberOpsCount,
@@ -181,22 +184,27 @@ export async function removeEventMember(
  * cuarentena. Se llama al abrir el panel y al reconectar.
  */
 export async function flushMembersOutbox(): Promise<MemberFlushSummary> {
+  // Un blob bloqueado o corrupto en cualquiera de las dos colas no puede
+  // confundirse con una cola vacía ni permitir escrituras remotas.
+  await assertMemberOutboxReadable();
   const ops = await loadMemberOps();
   if (ops.length === 0) {
     return { applied: 0, remaining: [], dead: [], failures: [], stopped: false };
   }
+
   const summary = await flushMemberOps(ops, {
     upsert: (eventId, userId, role) => addEventMemberRemote(eventId, userId, role),
     setRole: (eventId, userId, role) => setEventMemberRoleRemote(eventId, userId, role),
     remove: (eventId, userId) => removeEventMemberRemote(eventId, userId),
   });
-  await saveMemberOps(summary.remaining);
+
+  // Persistir primero los fallos permanentes evita perder su única copia si
+  // falla después la escritura de la cola activa.
   if (summary.dead.length > 0) {
     const dead = await loadDeadMemberOps();
-    // HITO 36: fusionar por fila. Antes se concatenaba, así que reintentar y
-    // volver a fallar dejaba una entrada duplicada por intento en cuarentena.
     await saveDeadMemberOps(mergeDeadMemberOps(dead, summary.dead));
   }
+  await saveMemberOps(summary.remaining);
   return summary;
 }
 

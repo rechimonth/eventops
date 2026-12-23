@@ -24,6 +24,8 @@
 //   poder testearla en CI sin red ni Supabase.
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { fieldEncryptionEnabled } from '../db/fieldCrypto';
+import { isSealedPayload, openPayload, sealPayload } from '../sync/queueCrypto';
 import { classifySyncError, type SyncErrorKind, type SyncFailure } from '../sync/syncErrors';
 import { isMemberRole, type MemberRole } from './team';
 
@@ -252,14 +254,113 @@ export async function flushMemberOps(
   return { applied, remaining: [...remaining], dead, failures, stopped };
 }
 
-// --- Persistencia (AsyncStorage) -------------------------------------------
+// --- Persistencia cifrada (AsyncStorage) -----------------------------------
 
-async function readRaw(key: string): Promise<string | null> {
-  try {
-    return await AsyncStorage.getItem(key);
-  } catch {
-    return null;
+const MEMBERS_OUTBOX_TABLE = 'event_members';
+
+export type MemberOutboxBucket = 'active' | 'dead';
+export type MemberOutboxStorageState = 'empty' | 'plain' | 'encrypted' | 'locked' | 'corrupt';
+export type MemberOutboxUnavailableCode =
+  | 'NO_KEY'
+  | 'MALFORMED'
+  | 'AUTH'
+  | 'BAD_KEY'
+  | 'CORRUPT'
+  | 'STORAGE_READ'
+  | 'STORAGE_WRITE';
+
+export interface MemberOutboxBucketStatus {
+  state: MemberOutboxStorageState;
+  count: number | null;
+  errorCode?: MemberOutboxUnavailableCode;
+}
+
+export interface MemberOutboxStatus {
+  active: MemberOutboxBucketStatus;
+  dead: MemberOutboxBucketStatus;
+  encryptionEnabled: boolean;
+}
+
+export class MemberOutboxUnavailableError extends Error {
+  readonly bucket: MemberOutboxBucket;
+  readonly code: MemberOutboxUnavailableCode;
+
+  constructor(bucket: MemberOutboxBucket, code: MemberOutboxUnavailableCode) {
+    const label = bucket === 'active' ? 'La cola de cambios' : 'La cuarentena de colaboradores';
+    const detail =
+      code === 'NO_KEY'
+        ? 'falta la clave de cifrado original del dispositivo'
+        : code === 'AUTH' || code === 'BAD_KEY'
+          ? 'la clave disponible no puede abrir el contenido guardado'
+          : code === 'STORAGE_READ'
+            ? 'no se pudo leer el almacenamiento local'
+            : code === 'STORAGE_WRITE'
+              ? 'no se pudo guardar el almacenamiento local'
+              : 'el contenido local está dañado o no tiene un formato válido';
+    super(label + ' está bloqueada: ' + detail + '. No se modificó ni se eliminó el contenido guardado.');
+    this.name = 'MemberOutboxUnavailableError';
+    this.bucket = bucket;
+    this.code = code;
   }
+}
+
+interface MemberOutboxBucketRead {
+  ops: MemberOp[] | null;
+  status: Omit<MemberOutboxBucketStatus, 'count'>;
+}
+
+function isMemberOpsSnapshot(value: unknown): value is { v: number; ops: unknown[] } {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const snapshot = value as Record<string, unknown>;
+  if (snapshot.v !== SNAPSHOT_VERSION || !Array.isArray(snapshot.ops)) return false;
+  // No se debe filtrar una fila inválida y después reescribir el resto: eso
+  // convertiría un dato dañado en una pérdida silenciosa de intención.
+  return snapshot.ops.every((row) => normalizeMemberOp(row) !== null);
+}
+
+async function readBucket(key: string, now: number = Date.now()): Promise<MemberOutboxBucketRead> {
+  let raw: string | null;
+  try {
+    raw = await AsyncStorage.getItem(key);
+  } catch {
+    return { ops: null, status: { state: 'corrupt', errorCode: 'STORAGE_READ' } };
+  }
+
+  if (raw === null || raw === '') {
+    return { ops: [], status: { state: 'empty' } };
+  }
+
+  let stored: unknown;
+  try {
+    stored = JSON.parse(raw);
+  } catch {
+    return { ops: null, status: { state: 'corrupt', errorCode: 'CORRUPT' } };
+  }
+
+  const encrypted = isSealedPayload(stored);
+  const opened = openPayload(MEMBERS_OUTBOX_TABLE, stored);
+  if (opened.locked) {
+    return {
+      ops: null,
+      status: { state: 'locked', errorCode: opened.error?.code ?? 'NO_KEY' },
+    };
+  }
+
+  if (!isMemberOpsSnapshot(opened.payload)) {
+    return { ops: null, status: { state: 'corrupt', errorCode: 'CORRUPT' } };
+  }
+
+  const ops = parseMemberOps(JSON.stringify(opened.payload), now);
+  return { ops, status: { state: encrypted ? 'encrypted' : 'plain' } };
+}
+
+function unavailable(bucket: MemberOutboxBucket, read: MemberOutboxBucketRead): MemberOutboxUnavailableError {
+  return new MemberOutboxUnavailableError(bucket, read.status.errorCode ?? 'CORRUPT');
+}
+
+function readableOps(bucket: MemberOutboxBucket, read: MemberOutboxBucketRead): MemberOp[] {
+  if (read.ops === null) throw unavailable(bucket, read);
+  return read.ops;
 }
 
 async function writeRaw(key: string, value: string): Promise<boolean> {
@@ -271,24 +372,72 @@ async function writeRaw(key: string, value: string): Promise<boolean> {
   }
 }
 
+async function saveBucket(
+  key: string,
+  bucket: MemberOutboxBucket,
+  ops: readonly MemberOp[],
+  now: number,
+): Promise<boolean> {
+  // La escritura nunca reemplaza una cola que no pueda abrirse primero.
+  const current = await readBucket(key, now);
+  readableOps(bucket, current);
+
+  const snapshot = JSON.parse(serializeMemberOps(ops, now)) as { v: number; ops: MemberOp[] };
+  const stored = sealPayload(MEMBERS_OUTBOX_TABLE, snapshot);
+  const ok = await writeRaw(key, JSON.stringify(stored));
+  if (!ok) throw new MemberOutboxUnavailableError(bucket, 'STORAGE_WRITE');
+  return true;
+}
+
+/** Estado seguro de ambas colas; null significa que el conteo es desconocido. */
+export async function getMemberOutboxStatus(eventId?: string): Promise<MemberOutboxStatus> {
+  const [active, dead] = await Promise.all([
+    readBucket(MEMBERS_OUTBOX_KEY),
+    readBucket(MEMBERS_OUTBOX_DEAD_KEY),
+  ]);
+
+  const count = (read: MemberOutboxBucketRead): number | null => {
+    if (read.ops === null) return null;
+    if (eventId === undefined) return read.ops.length;
+    const id = eventId.trim();
+    return read.ops.filter((op) => op.eventId === id).length;
+  };
+
+  return {
+    active: { ...active.status, count: count(active) },
+    dead: { ...dead.status, count: count(dead) },
+    encryptionEnabled: fieldEncryptionEnabled(),
+  };
+}
+
+/** No inicia escrituras remotas si cualquiera de las colas no puede leerse. */
+export async function assertMemberOutboxReadable(): Promise<void> {
+  const [active, dead] = await Promise.all([
+    readBucket(MEMBERS_OUTBOX_KEY),
+    readBucket(MEMBERS_OUTBOX_DEAD_KEY),
+  ]);
+  readableOps('active', active);
+  readableOps('dead', dead);
+}
+
 export async function loadMemberOps(now: number = Date.now()): Promise<MemberOp[]> {
-  return parseMemberOps(await readRaw(MEMBERS_OUTBOX_KEY), now);
+  return readableOps('active', await readBucket(MEMBERS_OUTBOX_KEY, now));
 }
 
 export async function saveMemberOps(ops: readonly MemberOp[], now: number = Date.now()): Promise<boolean> {
-  return writeRaw(MEMBERS_OUTBOX_KEY, serializeMemberOps(ops, now));
+  return saveBucket(MEMBERS_OUTBOX_KEY, 'active', ops, now);
 }
 
 export async function loadDeadMemberOps(now: number = Date.now()): Promise<MemberOp[]> {
-  return parseMemberOps(await readRaw(MEMBERS_OUTBOX_DEAD_KEY), now);
+  return readableOps('dead', await readBucket(MEMBERS_OUTBOX_DEAD_KEY, now));
 }
 
 export async function saveDeadMemberOps(ops: readonly MemberOp[], now: number = Date.now()): Promise<boolean> {
   const trimmed = ops.length > MEMBERS_OUTBOX_DEAD_MAX ? ops.slice(ops.length - MEMBERS_OUTBOX_DEAD_MAX) : ops;
-  return writeRaw(MEMBERS_OUTBOX_DEAD_KEY, serializeMemberOps(trimmed, now));
+  return saveBucket(MEMBERS_OUTBOX_DEAD_KEY, 'dead', trimmed, now);
 }
 
-/** Encola en disco y devuelve cuántas operaciones quedan pendientes en total. */
+/** Encola y verifica que el cambio quede persistido antes de informar éxito. */
 export async function enqueueMemberOpPersistent(
   op: MemberOp,
   now: number = Date.now(),
@@ -299,7 +448,6 @@ export async function enqueueMemberOpPersistent(
   return next.length;
 }
 
-/** Operaciones pendientes, opcionalmente filtradas por evento (orden de cola). */
 export async function pendingMemberOps(eventId?: string): Promise<MemberOp[]> {
   const ops = await loadMemberOps();
   if (eventId === undefined) return ops;
@@ -311,8 +459,9 @@ export async function pendingMemberOpsCount(eventId?: string): Promise<number> {
   return (await pendingMemberOps(eventId)).length;
 }
 
-/** Descarta toda la cola pendiente (útil para tests y "reset" explícito). */
+/** Solo elimina una cola activa que primero pudo leerse íntegramente. */
 export async function clearMemberOps(): Promise<void> {
+  await loadMemberOps();
   try {
     await AsyncStorage.removeItem(MEMBERS_OUTBOX_KEY);
   } catch {

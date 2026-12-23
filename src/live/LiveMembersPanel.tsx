@@ -8,14 +8,15 @@ import {
   discardDeadMemberOpsPersistent,
   fetchEventMembersWithCache,
   flushMembersOutbox,
+  getMemberOutboxStatus,
   inviteEventMemberByEmail,
   listDeadMemberOps,
   memberOpKey,
-  pendingMemberOpsCount,
   removeEventMember,
   requeueDeadMemberOpsPersistent,
   setEventMemberRole,
   type MemberOp,
+  type MemberOutboxStatus,
 } from '../lib/membersClient';
 import {
   createEventInvitation,
@@ -71,7 +72,8 @@ export function LiveMembersPanel() {
   const [fromCache, setFromCache] = useState(false);
   const [cachedAt, setCachedAt] = useState<number | null>(null);
   // HITO 35: cambios de rol/baja guardados sin conexión, pendientes de envío.
-  const [pendingOps, setPendingOps] = useState(0);
+  const [pendingOps, setPendingOps] = useState<number | null>(0);
+  const [outboxStatus, setOutboxStatus] = useState<MemberOutboxStatus | null>(null);
   // HITO 36: cambios que el servidor rechazó de forma permanente (cuarentena).
   const [deadOps, setDeadOps] = useState<MemberOp[]>([]);
   const [quarantineOpen, setQuarantineOpen] = useState(false);
@@ -87,6 +89,7 @@ export function LiveMembersPanel() {
       setCachedAt(null);
       setPendingOps(0);
       setDeadOps([]);
+      setOutboxStatus(null);
       return;
     }
     setLoading(true);
@@ -112,14 +115,16 @@ export function LiveMembersPanel() {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       try {
-        setPendingOps(await pendingMemberOpsCount(eventId));
+        const status = await getMemberOutboxStatus(eventId);
+        setOutboxStatus(status);
+        setPendingOps(status.active.count);
+        if (status.dead.state === 'locked' || status.dead.state === 'corrupt') {
+          setDeadOps([]);
+        } else {
+          setDeadOps(await listDeadMemberOps(eventId));
+        }
       } catch {
-        setPendingOps(0);
-      }
-      // HITO 36: el drenaje puede haber movido cambios a cuarentena.
-      try {
-        setDeadOps(await listDeadMemberOps(eventId));
-      } catch {
+        setPendingOps(null);
         setDeadOps([]);
       }
       setLoading(false);
@@ -305,6 +310,9 @@ export function LiveMembersPanel() {
     }
   };
 
+  const activeOutboxBlocked = outboxStatus?.active.state === 'locked' || outboxStatus?.active.state === 'corrupt';
+  const deadOutboxBlocked = outboxStatus?.dead.state === 'locked' || outboxStatus?.dead.state === 'corrupt';
+
   return (
     <View style={{ marginTop: 16 }}>
       <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>COLABORADORES</Text>
@@ -320,10 +328,32 @@ export function LiveMembersPanel() {
           {cachedAt ? ` (${new Date(cachedAt).toLocaleString()})` : ''}.
         </Text>
       ) : null}
-      {pendingOps > 0 ? (
+      {outboxStatus && !outboxStatus.encryptionEnabled ? (
+        <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#D29922' }}>
+          ⚠ Cifrado local no disponible en este entorno: las nuevas operaciones offline de
+          colaboradores se guardarán sin cifrar.
+        </Text>
+      ) : null}
+      {outboxStatus?.active.state === 'plain' && outboxStatus.encryptionEnabled ? (
+        <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#D29922' }}>
+          ℹ Se detectó una cola heredada sin cifrar; se protegerá en la próxima escritura.
+        </Text>
+      ) : null}
+      {activeOutboxBlocked ? (
+        <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#FF6B6B' }}>
+          🔒 Cola de cambios bloqueada. No se enviará ni sobrescribirá. Restaurá la clave
+          original de este dispositivo para recuperar las operaciones guardadas.
+        </Text>
+      ) : pendingOps !== null && pendingOps > 0 ? (
         <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#D29922' }}>
           ⏳ {pendingOps} cambio{pendingOps === 1 ? '' : 's'} pendiente
           {pendingOps === 1 ? '' : 's'} de envío
+        </Text>
+      ) : null}
+      {deadOutboxBlocked ? (
+        <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#FF6B6B' }}>
+          🔒 La cuarentena está cifrada o dañada y no puede abrirse. Su contenido se conserva;
+          no se puede reintentar ni descartar hasta recuperar los datos originales.
         </Text>
       ) : null}
 
