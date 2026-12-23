@@ -850,7 +850,7 @@ function LocalEncryptionRecoveryPanel() {
 
 function DashboardLive() {
   const router = useRouter();
-  const openBackup = () => router.push('/backup' as any);
+  const openBackup = () => router.replace('/backup' as any);
   const {
     eventId,
     eventRole,
