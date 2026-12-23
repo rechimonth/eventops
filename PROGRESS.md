@@ -4565,3 +4565,102 @@ se comprobaron contra la librería instalada:
   `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
 - Verificación en dispositivo/dev build (ahora también del plugin SecureStore).
 - Escáner de cámara (`expo-camera`) para el QR.
+
+
+## HITO 51 — Pull en segundo plano real: COMPLETADO
+
+### Estado del entorno (ejecución HITO 51)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `ba84fa5`
+  (HITOS 1–50 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- Se detectó que una ejecución previa de esta sesión había partido de `main`
+  (sin el trabajo remoto). Ese intento se descartó: **no se empujó** y no
+  sobrescribió nada. El trabajo válido es el de esta rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+  Baseline antes de tocar código: `test:logic` 38 suites / 530 tests, 0 fallos.
+- Este hito sí agrega dependencias nativas (ver abajo).
+
+### Problema (verificado, no supuesto)
+
+El pull periódico (HITO 39) y el “al volver a primer plano” viven dentro del
+proceso React (`syncLoop` + `AppState`). Si el usuario **cierra** la app, no hay
+ninguna sincronización hasta que la reabra: los cambios hechos en otro
+dispositivo no llegan, y la cola de reintentos no se drena. El offline-first
+quedaba cojo justo en el caso “dejé el teléfono en el bolsillo”.
+
+### Decisión de diseño
+
+- `src/sync/backgroundPull.ts` (nuevo):
+  - **Núcleo puro** `decideBackgroundPull(ctx)`: orden de decisión
+    concurrencia → sesión → cadencia → red. Devuelve `due` o un motivo explícito
+    (`already-running` / `no-session` / `too-soon` / `offline`).
+  - **Runner** `createBackgroundPullRunner(deps)` con dependencias inyectadas
+    (`now`, `hasSession`, `isOnline`, `loadLastRunMs`, `saveLastRunMs`, `sync`).
+    Garantías: no lanza nunca; dos invocaciones concurrentes no duplican el sync;
+    **solo un `status === 'ok'` marca la última corrida** (un fallo debe poder
+    reintentar en la próxima ventana); un fallo al persistir no invalida el sync;
+    una lectura de sesión rota se trata como “sin sesión”.
+  - **Registro** `registerBackgroundPull({ native? })`: define y registra la
+    tarea con `minimumInterval = 15 min`, `stopOnTerminate: false`,
+    `startOnBoot: true`. Idempotente por proceso; nunca lanza; si no hay módulos
+    nativos (web / Expo Go) devuelve `unavailable` sin romper.
+  - **Cableado real** `createDefaultBackgroundPullRunner`: sesión de Supabase,
+    NetInfo, AsyncStorage (`@eventops/background-pull/last-run`) y `fullSync()`
+    (que ya deduplica llamadas concurrentes con `singleFlight`).
+  - `require` perezoso de `expo-task-manager`/`expo-background-fetch` para no
+    romper Jest/web. El executor de la tarea **nunca rechaza** (una promesa
+    rechazada en background puede tumbar el arranque headless).
+- `app/_layout.tsx`: registra la tarea a nivel de módulo (también en arranque
+  headless), salvo en modo mocks.
+- `app.json`: `ios.infoPlist.UIBackgroundModes = ["fetch"]` y permiso Android
+  `RECEIVE_BOOT_COMPLETED` (necesario para `startOnBoot`).
+- `package.json`: deps `expo-background-fetch ~11.8.0`, `expo-task-manager
+  ~11.7.0`; `backgroundPull.test.ts` en `test:logic`.
+- `package-lock.json` regenerado por la instalación.
+
+### Archivos
+
+- `src/sync/backgroundPull.ts` (nuevo).
+- `app/_layout.tsx`, `app.json`, `package.json`, `package-lock.json`.
+- `__tests__/backgroundPull.test.ts` (nuevo, 26): decisión (7), runner (10),
+  registro nativo (5 incl. idempotencia, error del SO y executor que no rechaza),
+  contrato estático (4: prefijo de clave, layout, deps y app.json).
+
+### Verificación ejecutada
+
+- `npx jest __tests__/backgroundPull.test.ts` → 26/26.
+- `npm run test:logic` → 39 suites, **556** tests (antes 38/530; +26), 0 fallos.
+- `npx tsc --noEmit` → OK.
+- `npx expo config --type public` → parsea OK (incluye el bloque ios nuevo).
+- `npm run test:rls` (PGlite, regresión de que nada de SQL se rompió) →
+  **109/109**.
+
+### Control negativo
+
+- Cambiar `if (status === 'ok')` por `if (status.length > 0)` (marcar corrida
+  también cuando el sync falla): falla exactamente «un sync fallido NO marca la
+  corrida: la próxima ventana reintenta» (25/26). Restaurado; 26/26.
+
+### Límites honestos
+
+- **No se probó en dispositivo.** El SO decide cuándo ejecuta (o si ejecuta) la
+  tarea; `minimumInterval` es un mínimo, no una garantía. Lo testeado es el
+  contrato de registro, la decisión y la resiliencia del runner, con módulos
+  nativos inyectados; el scheduling real (WorkManager/JobScheduler) no corre en
+  este entorno.
+- Los módulos nativos requieren un **dev build/prebuild** (`expo-background-fetch`
+  y `expo-task-manager` no existen en Expo Go); en ese caso el registro devuelve
+  `unavailable` y la app sigue funcionando con el pull en primer plano.
+- `startOnBoot` en Android está sujeto a optimizaciones de batería del OEM.
+- No hay reintento inmediato: si el sync falla, se espera a la próxima ventana
+  del SO (≥15 min), no a un backoff propio.
+
+### Pendientes (actualizados)
+
+- Cifrado en reposo de la base local (SQLCipher o campo a campo).
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (ahora también del background fetch y
+  del plugin SecureStore).
+- Escáner de cámara (`expo-camera`) para el QR.
