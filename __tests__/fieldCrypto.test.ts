@@ -252,7 +252,7 @@ describe('llave del cifrado en reposo', () => {
   test('primer arranque: genera 32 bytes, los guarda en hex y habilita el cifrado', async () => {
     const secure = fakeSecure();
     const random = (n: number) => new Uint8Array(n).fill(0xab);
-    const state = await initFieldEncryption({ secure, random });
+    const state = await initFieldEncryption({ secure, random, hasExistingEncryptedData: async () => false });
     expect(state.status).toBe('enabled');
     expect(fieldEncryptionEnabled()).toBe(true);
     const stored = secure.data.get(secureKeyFor(FIELD_KEY_ID));
@@ -264,9 +264,59 @@ describe('llave del cifrado en reposo', () => {
     expect(openColumnValue('guests', 'phone', sealed)).toBe('+34 600');
   });
 
+
+  test('clave ausente con datos cifrados existentes exige recuperación y no rota', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const secure = fakeSecure();
+    const state = await initFieldEncryption({
+      secure,
+      random: (n) => new Uint8Array(n).fill(0x44),
+      hasExistingEncryptedData: async () => true,
+    });
+    expect(state.status).toBe('recovery_required');
+    expect(state.message).toMatch(/no se generó ni guardó una clave nueva/);
+    expect(fieldEncryptionEnabled()).toBe(false);
+    expect(secure.writes).toBe(0);
+    expect(secure.data.has(secureKeyFor(FIELD_KEY_ID))).toBe(false);
+    warn.mockRestore();
+  });
+
+  test('sin inspección del almacenamiento no crea una clave a ciegas', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const secure = fakeSecure();
+    const state = await initFieldEncryption({
+      secure,
+      random: (n) => new Uint8Array(n).fill(0x45),
+    });
+    expect(state.status).toBe('error');
+    expect(state.message).toMatch(/no se verificó el almacenamiento/);
+    expect(secure.writes).toBe(0);
+    warn.mockRestore();
+  });
+
+  test('si la inspección falla, el sistema no genera ni guarda una clave', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const secure = fakeSecure();
+    const state = await initFieldEncryption({
+      secure,
+      random: (n) => new Uint8Array(n).fill(0x46),
+      hasExistingEncryptedData: async () => {
+        throw new Error('SQLite temporalmente inaccesible');
+      },
+    });
+    expect(state.status).toBe('error');
+    expect(state.message).toMatch(/no se pudo inspeccionar/);
+    expect(secure.writes).toBe(0);
+    warn.mockRestore();
+  });
+
   test('segundo arranque: reusa la llave guardada y abre lo cifrado antes', async () => {
     const secure = fakeSecure();
-    await initFieldEncryption({ secure, random: (n) => new Uint8Array(n).fill(0x01) });
+    await initFieldEncryption({
+      secure,
+      random: (n) => new Uint8Array(n).fill(0x01),
+      hasExistingEncryptedData: async () => false,
+    });
     const sealed = sealColumnValue('guests', 'phone', '+34 600') as string;
 
     resetFieldEncryptionForTests();
@@ -331,8 +381,8 @@ describe('llave del cifrado en reposo', () => {
     const secure = fakeSecure();
     const random = (n: number) => new Uint8Array(n).fill(0x05);
     const [a, b] = await Promise.all([
-      initFieldEncryption({ secure, random }),
-      initFieldEncryption({ secure, random }),
+      initFieldEncryption({ secure, random, hasExistingEncryptedData: async () => false }),
+      initFieldEncryption({ secure, random, hasExistingEncryptedData: async () => false }),
     ]);
     expect(a).toEqual(b);
     expect(secure.writes).toBe(1);
@@ -363,7 +413,11 @@ describe('llave del cifrado en reposo', () => {
     const AsyncStorage = require('@react-native-async-storage/async-storage');
     await AsyncStorage.clear();
     const secure = fakeSecure();
-    await initFieldEncryption({ secure, random: (n) => new Uint8Array(n).fill(0x07) });
+    await initFieldEncryption({
+      secure,
+      random: (n) => new Uint8Array(n).fill(0x07),
+      hasExistingEncryptedData: async () => false,
+    });
     const keys: string[] = await AsyncStorage.getAllKeys();
     expect(keys.filter((k) => /field.?key/i.test(k))).toEqual([]);
   });
