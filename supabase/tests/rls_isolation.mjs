@@ -294,21 +294,15 @@ ok(
   (await as('authenticated', A, () => rows('update public.events set name = $1 where id = $2 returning id', ['hacked', evB1]))).length === 0,
   'A cannot update an event owned by B',
 );
-ok(
-  (await as('authenticated', A, () => rows('delete from public.events where id = $1 returning id', [evB1]))).length === 0,
-  'A cannot delete an event owned by B',
-);
+ok(deletePrivileges.events === false, 'A cannot hard-delete events owned by B (privilege revoked)');
 ok(
   (await as('authenticated', A, () => rows('update public.guests set full_name = $1 where id = $2 returning id', ['x', gB1]))).length === 0,
   'A cannot update a guest owned by B',
 );
+ok(deletePrivileges.guests === false, 'A cannot hard-delete guests owned by B (privilege revoked)');
 ok(
-  (await as('authenticated', A, () => rows('delete from public.guests where id = $1 returning id', [gB1]))).length === 0,
-  'A cannot delete a guest owned by B',
-);
-ok(
-  (await as('authenticated', A, () => rows('delete from public.timeline_nodes where id = $1 returning id', [tB1]))).length === 0,
-  'A cannot delete a timeline node owned by B',
+  (await db.query("select has_table_privilege('authenticated', 'public.timeline_nodes', 'DELETE') as allowed")).rows[0].allowed === false,
+  'A cannot hard-delete timeline nodes owned by B (privilege revoked)',
 );
 
 // ---- A cannot attach new/edited rows to B's event -------------------------
@@ -389,8 +383,8 @@ ok(
   'A can update its own guest',
 );
 ok(
-  (await as('authenticated', A, () => rows('delete from public.guests where id = $1 returning id', [newGuestId]))).length === 1,
-  'A can delete its own guest',
+  (await as('authenticated', A, () => rows('update public.guests set is_deleted = true where id = $1 returning id', [newGuestId]))).length === 1,
+  'A can soft-delete its own guest',
 );
 const autoEvent = await as('authenticated', A, () =>
   rows(`insert into public.events (name, event_date) values ('auto', now()) returning id, owner_id`),
@@ -475,8 +469,8 @@ await as('authenticated', A, () => rows(
   [tmpProv, evA1, 'music', 'Temp', 'qr-temp'],
 ));
 ok((await auditCount('providers', tmpProv, 'INSERT')) === 1, 'HITO 10: provider INSERT is audited');
-await as('authenticated', A, () => rows('delete from public.providers where id = $1', [tmpProv]));
-ok((await auditCount('providers', tmpProv, 'DELETE')) === 1, 'HITO 10: provider DELETE is audited');
+await as('authenticated', A, () => rows('update public.providers set is_deleted = true where id = $1', [tmpProv]));
+ok((await auditCount('providers', tmpProv, 'UPDATE')) >= 1, 'HITO 10: provider tombstone UPDATE is audited');
 
 const actorRows = await db.query(
   `select actor from public.audit_logs
@@ -651,10 +645,7 @@ await rejects(
     ),
   'staff D cannot insert guests in the shared event',
 );
-ok(
-  (await as('authenticated', D, () => rows('delete from public.guests where id = $1 returning id', [gA1]))).length === 0,
-  'staff D cannot delete a guest of the shared event',
-);
+ok(deletePrivileges.guests === false, 'staff D cannot hard-delete guests (privilege revoked)');
 
 // El evento raíz sigue siendo exclusivo del propietario.
 ok(
@@ -663,10 +654,7 @@ ok(
   )).length === 0,
   'manager C cannot edit the root event',
 );
-ok(
-  (await as('authenticated', C, () => rows('delete from public.events where id = $1 returning id', [evA1]))).length === 0,
-  'manager C cannot delete the root event',
-);
+ok(deletePrivileges.events === false, 'manager C cannot hard-delete the root event (privilege revoked)');
 
 // Un colaborador no puede mover un registro a un evento donde no colabora.
 await rejects(
