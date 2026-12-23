@@ -278,7 +278,9 @@ En builds nativos con la inicialización de cifrado disponible:
 - Una clave ausente, incorrecta o un payload corrupto debe bloquear la cola. No debe interpretarse como una cola vacía, sobrescribirse ni enviarse al servidor.
 - Los datos legacy en texto plano pueden leerse y se cifran en la siguiente escritura cuando la clave está disponible.
 
-**Límite importante:** SecureStore no garantiza conservar sus valores después de desinstalar la app o borrar los datos de la aplicación. EventOps todavía no implementa exportación, backup ni recuperación criptográfica de una clave perdida. Reiniciar la app o el teléfono y actualizar el APK sin desinstalar son escenarios distintos de perder la clave.
+**Código de recuperación:** el owner puede exportar desde Mission Control un código de alta entropía que contiene la clave AES-256 local. Si una base/outbox cifrada sigue presente pero la clave de SecureStore falta o está corrupta, la pantalla de bloqueo permite importar el código. La app prueba primero que autentique un sobre AES-GCM local; solo después lo guarda en SecureStore. Un código incorrecto no reemplaza la clave ni modifica los datos. Consultá [Recuperación de clave local](docs/KEY_RECOVERY.md).
+
+**Límites importantes:** el código es un secreto equivalente a la clave maestra local; debe guardarse fuera de la app en un gestor de contraseñas o soporte protegido. Quien lo obtenga junto con el ciphertext correspondiente puede descifrarlo. SecureStore no garantiza conservar sus valores después de desinstalar o borrar los datos de la aplicación. EventOps todavía no implementa una herramienta integrada para exportar/importar el archivo SQLite ni las colas. Por eso, la recuperación entre dispositivos requiere tener una copia intacta de esos datos y el código exportado previamente. Si solo se perdió la clave y no se guardó el código, el ciphertext no puede recuperarse.
 
 Expo Go, web y entornos de pruebas pueden no inicializar el cifrado nativo. El panel advierte cuando el almacenamiento no está cifrado; esos entornos no deben usarse para datos reales.
 
@@ -307,6 +309,7 @@ Las siguientes tareas no deben confundirse con funcionalidades terminadas:
 ## Documentación
 
 - [Validación de Android físico](docs/ANDROID_DEVICE_VALIDATION.md)
+- [Exportación y recuperación de clave local](docs/KEY_RECOVERY.md)
 - [Pull request de integración — release candidate](https://github.com/rechimonth/eventops/pull/1)
 - [Código fuente](https://github.com/rechimonth/eventops)
 - [GitHub Actions](https://github.com/rechimonth/eventops/actions)
