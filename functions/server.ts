@@ -6,6 +6,7 @@ import { createApp } from './app';
 const {
   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_ANON_KEY,
   GROQ_API_KEY, GROQ_MODEL, LANDING_ORIGIN, PORT,
+  MERCADOPAGO_WEBHOOK_SECRET, MERCADOPAGO_ACCESS_TOKEN,
 } = process.env;
 
 for (const [k, v] of Object.entries({ SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_ANON_KEY })) {
@@ -22,6 +23,8 @@ const app = createApp({
   groqApiKey: GROQ_API_KEY,
   groqModel: GROQ_MODEL,
   landingOrigin: LANDING_ORIGIN,
+  mercadoPagoWebhookSecret: MERCADOPAGO_WEBHOOK_SECRET,
+  mercadoPagoAccessToken: MERCADOPAGO_ACCESS_TOKEN,
 });
 
 app.listen(Number(PORT ?? 8787), () => console.log('AI ops listo'));
