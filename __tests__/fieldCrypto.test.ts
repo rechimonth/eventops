@@ -1,0 +1,370 @@
+import { createCipheriv, createDecipheriv, randomBytes } from 'crypto';
+
+jest.mock('@react-native-async-storage/async-storage', () =>
+  require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
+);
+
+import {
+  ENVELOPE_PREFIX,
+  FieldCryptoError,
+  aadFor,
+  createFieldCipher,
+  fieldEncryptionEnabled,
+  fromBase64Url,
+  getFieldCipher,
+  isSealed,
+  openColumnValue,
+  openRow,
+  resetFieldCrypto,
+  sealColumnValue,
+  sealRow,
+  setFieldCipher,
+  toBase64Url,
+  utf8Decode,
+  utf8Encode,
+} from '../src/db/fieldCrypto';
+import {
+  FIELD_KEY_ID,
+  fieldEncryptionState,
+  initFieldEncryption,
+  keyFromHex,
+  resetFieldEncryptionForTests,
+  resolveCryptoRandom,
+} from '../src/db/keyStore';
+import { secureKeyFor, type SecureKVStore } from '../src/lib/secureSessionStorage';
+
+// HITO 54: el cifrado en reposo de la base local.
+//
+// Lo que estos tests fijan:
+//   1. El sobre es AES-256-GCM ESTÁNDAR (se contrasta byte a byte con
+//      node:crypto en ambos sentidos), no una construcción propia.
+//   2. Un dato alterado, una llave distinta o un sobre movido de tabla/columna
+//      NO se abren: falla la autenticación, no se devuelve basura.
+//   3. Sin llave no se cifra (mock/web) pero un dato cifrado NUNCA se devuelve
+//      como si fuera el original: falla cerrado.
+//   4. La llave vive en SecureStore, se genera una sola vez y una llave
+//      corrupta no se rota en silencio.
+
+const KEY = new Uint8Array(32).fill(0x11);
+const IV = new Uint8Array(12).fill(0x22);
+const fixedIv = (length: number) => {
+  expect(length).toBe(12);
+  return new Uint8Array(IV);
+};
+
+function nodeSeal(plaintext: string, aad: string, key = KEY, iv = IV): string {
+  const cipher = createCipheriv('aes-256-gcm', Buffer.from(key), Buffer.from(iv));
+  cipher.setAAD(Buffer.from(aad, 'utf8'));
+  const ct = Buffer.concat([cipher.update(Buffer.from(plaintext, 'utf8')), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${ENVELOPE_PREFIX}${toBase64Url(new Uint8Array(iv))}.${toBase64Url(
+    new Uint8Array(Buffer.concat([ct, tag])),
+  )}`;
+}
+
+describe('codificaciones propias (Hermes no garantiza TextEncoder/atob)', () => {
+  test('base64url va y vuelve byte a byte, incluidos largos no múltiplos de 3', () => {
+    for (const length of [0, 1, 2, 3, 4, 5, 31, 32, 33]) {
+      const bytes = new Uint8Array(randomBytes(length));
+      const round = fromBase64Url(toBase64Url(bytes));
+      expect(Array.from(round)).toEqual(Array.from(bytes));
+    }
+  });
+
+  test('base64url inválido no se interpreta como vacío', () => {
+    expect(() => fromBase64Url('a')).toThrow(FieldCryptoError);
+    expect(() => fromBase64Url('***=')).toThrow(FieldCryptoError);
+  });
+
+  test('utf8 va y vuelve, incluido emoji (surrogate pair) y acentos', () => {
+    const text = 'Boda de Ñandú 🎉 — 4 invitados';
+    expect(utf8Decode(utf8Encode(text))).toBe(text);
+    expect(Array.from(utf8Encode('ñ'))).toEqual([0xc3, 0xb1]);
+    expect(Array.from(utf8Encode('🎉'))).toEqual([0xf0, 0x9f, 0x8e, 0x89]);
+  });
+});
+
+describe('sobre AES-256-GCM', () => {
+  const cipher = createFieldCipher(KEY, fixedIv);
+
+  test('el sellado es byte a byte el de node:crypto (parámetros estándar)', () => {
+    const sealed = cipher.seal('+34 600 111 222', aadFor('guests', 'phone'));
+    expect(sealed).toBe(nodeSeal('+34 600 111 222', 'guests.phone'));
+  });
+
+  test('lo que sella node:crypto lo abre el cifrador (interop inversa)', () => {
+    const sealed = nodeSeal('Mesa 4, sin gluten', 'guests.dietary');
+    expect(cipher.open(sealed, 'guests.dietary')).toBe('Mesa 4, sin gluten');
+  });
+
+  test('ida y vuelta con acentos y emoji', () => {
+    const plain = 'Salón Ñandú 🎊';
+    expect(cipher.open(cipher.seal(plain, 'events.venue'), 'events.venue')).toBe(plain);
+  });
+
+  test('un byte alterado del cifrado falla la autenticación', () => {
+    const sealed = cipher.seal('dato', 'guests.phone');
+    const [head, iv, body] = sealed.split('.');
+    const flipped = body[0] === 'A' ? 'B' : 'A';
+    expect(() => cipher.open(`${head}.${iv}.${flipped}${body.slice(1)}`, 'guests.phone')).toThrow(
+      /autenticar/,
+    );
+  });
+
+  test('un IV alterado falla la autenticación', () => {
+    const sealed = cipher.seal('dato', 'guests.phone');
+    const [head, iv, body] = sealed.split('.');
+    const otherIv = toBase64Url(new Uint8Array(12).fill(0x33));
+    expect(() => cipher.open(`${head}.${otherIv}.${body}`, 'guests.phone')).toThrow(FieldCryptoError);
+    expect(iv).not.toBe(otherIv);
+  });
+
+  test('otra llave no abre: error de autenticación, no texto plano', () => {
+    const sealed = cipher.seal('secreto', 'guests.phone');
+    const other = createFieldCipher(new Uint8Array(32).fill(0x99), fixedIv);
+    expect(() => other.open(sealed, 'guests.phone')).toThrow(FieldCryptoError);
+  });
+
+  test('mover el sobre a otra tabla o columna (AAD) no autentica', () => {
+    const sealed = cipher.seal('+34 600 111 222', aadFor('guests', 'phone'));
+    expect(() => cipher.open(sealed, aadFor('providers', 'phone'))).toThrow(FieldCryptoError);
+    expect(() => cipher.open(sealed, aadFor('guests', 'dietary'))).toThrow(FieldCryptoError);
+    expect(cipher.open(sealed, aadFor('guests', 'phone'))).toBe('+34 600 111 222');
+  });
+
+  test('sobres malformados se rechazan sin devolver nada', () => {
+    for (const bad of ['', 'enc1', 'enc1.', 'enc1.abc', 'enc1.a.b.c', `${ENVELOPE_PREFIX}${toBase64Url(IV)}`]) {
+      expect(() => cipher.open(bad, 'guests.phone')).toThrow(FieldCryptoError);
+    }
+  });
+
+  test('una llave de tamaño incorrecto no construye cifrador', () => {
+    expect(() => createFieldCipher(new Uint8Array(16), fixedIv)).toThrow(FieldCryptoError);
+  });
+
+  test('cada sellado usa un IV distinto cuando la fuente es aleatoria', () => {
+    const real = new Uint8Array(randomBytes(32));
+    const randomCipher = createFieldCipher(real, (n) => new Uint8Array(randomBytes(n)));
+    const a = randomCipher.seal('x', 'guests.phone');
+    const b = randomCipher.seal('x', 'guests.phone');
+    expect(a).not.toBe(b);
+    expect(randomCipher.open(a, 'guests.phone')).toBe('x');
+    expect(randomCipher.open(b, 'guests.phone')).toBe('x');
+  });
+});
+
+describe('transformación por columna y por fila', () => {
+  afterEach(() => resetFieldCrypto());
+
+  test('sin llave no se cifra y un valor sellado falla cerrado', () => {
+    expect(fieldEncryptionEnabled()).toBe(false);
+    expect(sealColumnValue('guests', 'phone', '+34 600')).toBe('+34 600');
+    expect(openColumnValue('guests', 'phone', '+34 600')).toBe('+34 600');
+    const sealed = createFieldCipher(KEY, fixedIv).seal('x', 'guests.phone');
+    expect(() => openColumnValue('guests', 'phone', sealed)).toThrow(/no hay llave/);
+  });
+
+  test('con llave se sella solo lo no vacío y no se sella dos veces', () => {
+    setFieldCipher(createFieldCipher(KEY, fixedIv));
+    expect(sealColumnValue('guests', 'phone', undefined)).toBeUndefined();
+    expect(sealColumnValue('guests', 'phone', null)).toBeNull();
+    expect(sealColumnValue('guests', 'phone', '')).toBe('');
+    const once = sealColumnValue('guests', 'phone', '+34 600') as string;
+    expect(isSealed(once)).toBe(true);
+    expect(sealColumnValue('guests', 'phone', once)).toBe(once);
+    expect(openColumnValue('guests', 'phone', once)).toBe('+34 600');
+  });
+
+  test('sealRow solo toca columnas sensibles y no muta la entrada', () => {
+    setFieldCipher(createFieldCipher(KEY, fixedIv));
+    const row = {
+      id: 'g1',
+      event_id: 'e1',
+      full_name: 'Ana Pérez',
+      phone: '+34 600',
+      dietary: '',
+      invite_slug: 'abc123',
+      rsvp_status: 'pending',
+    };
+    const sealed = sealRow('guests', row);
+    expect(row.full_name).toBe('Ana Pérez');
+    expect(sealed).not.toBe(row);
+    expect(isSealed(sealed.full_name)).toBe(true);
+    expect(isSealed(sealed.phone)).toBe(true);
+    expect(isSealed(sealed.invite_slug)).toBe(true);
+    // Vacío y no sensibles quedan igual.
+    expect(sealed.dietary).toBe('');
+    expect(sealed.rsvp_status).toBe('pending');
+    expect(sealed.id).toBe('g1');
+
+    const opened = openRow('guests', sealed);
+    expect(opened.full_name).toBe('Ana Pérez');
+    expect(opened.phone).toBe('+34 600');
+    expect(opened.invite_slug).toBe('abc123');
+  });
+
+  test('sealRow no cifra columnas sensibles de otra tabla', () => {
+    setFieldCipher(createFieldCipher(KEY, fixedIv));
+    const budget = { id: 'b1', concept: 'Catering', amount: 1000 };
+    expect(sealRow('budget_items', budget)).toBe(budget);
+    const provider = { id: 'p1', name: 'Foto Luz', phone: '+34 600' };
+    const sealedProvider = sealRow('providers', provider);
+    expect(isSealed(sealedProvider.phone)).toBe(true);
+    expect(sealedProvider.name).toBe('Foto Luz');
+    // El sobre de guests.phone no sirve como providers.phone (AAD).
+    expect(() =>
+      openRow('providers', { ...sealedProvider, phone: sealRow('guests', { phone: '+34 600' }).phone }),
+    ).toThrow(FieldCryptoError);
+    expect(getFieldCipher()).not.toBeNull();
+  });
+});
+
+// --- Llave en SecureStore ----------------------------------------------------
+
+interface FakeSecure extends SecureKVStore {
+  data: Map<string, string>;
+  writes: number;
+}
+
+function fakeSecure(entry: string | null = null): FakeSecure {
+  const data = new Map<string, string>();
+  if (entry !== null) data.set(secureKeyFor(FIELD_KEY_ID), entry);
+  return {
+    data,
+    writes: 0,
+    async getItemAsync(key) {
+      return data.has(key) ? (data.get(key) as string) : null;
+    },
+    async setItemAsync(key, value) {
+      this.writes += 1;
+      data.set(key, value);
+    },
+    async deleteItemAsync(key) {
+      data.delete(key);
+    },
+  };
+}
+
+describe('llave del cifrado en reposo', () => {
+  beforeEach(() => resetFieldEncryptionForTests());
+  afterEach(() => resetFieldEncryptionForTests());
+
+  test('primer arranque: genera 32 bytes, los guarda en hex y habilita el cifrado', async () => {
+    const secure = fakeSecure();
+    const random = (n: number) => new Uint8Array(n).fill(0xab);
+    const state = await initFieldEncryption({ secure, random });
+    expect(state.status).toBe('enabled');
+    expect(fieldEncryptionEnabled()).toBe(true);
+    const stored = secure.data.get(secureKeyFor(FIELD_KEY_ID));
+    expect(stored).toBe('ab'.repeat(32));
+    expect(secure.writes).toBe(1);
+
+    const sealed = sealColumnValue('guests', 'phone', '+34 600') as string;
+    expect(isSealed(sealed)).toBe(true);
+    expect(openColumnValue('guests', 'phone', sealed)).toBe('+34 600');
+  });
+
+  test('segundo arranque: reusa la llave guardada y abre lo cifrado antes', async () => {
+    const secure = fakeSecure();
+    await initFieldEncryption({ secure, random: (n) => new Uint8Array(n).fill(0x01) });
+    const sealed = sealColumnValue('guests', 'phone', '+34 600') as string;
+
+    resetFieldEncryptionForTests();
+    const second = await initFieldEncryption({
+      secure,
+      random: (n) => new Uint8Array(n).fill(0x02),
+    });
+    expect(second.status).toBe('enabled');
+    expect(openColumnValue('guests', 'phone', sealed)).toBe('+34 600');
+    // No se generó una llave nueva.
+    expect(secure.writes).toBe(1);
+  });
+
+  test('una llave guardada corrupta NO se rota: estado error y sin cifrador', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const corrupt = 'zz'.repeat(32);
+    const secure = fakeSecure(corrupt);
+    const state = await initFieldEncryption({
+      secure,
+      random: (n) => new Uint8Array(n).fill(0x01),
+    });
+    expect(state.status).toBe('error');
+    expect(state.message).toMatch(/corrupta/);
+    expect(fieldEncryptionEnabled()).toBe(false);
+    expect(secure.data.get(secureKeyFor(FIELD_KEY_ID))).toBe(corrupt);
+    expect(secure.writes).toBe(0);
+    warn.mockRestore();
+  });
+
+  test('sin SecureStore (web/Expo Go) el estado es unavailable y sigue en claro', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const state = await initFieldEncryption({ secure: null, random: null });
+    expect(state).toEqual({ status: 'unavailable', message: 'SecureStore no disponible' });
+    expect(fieldEncryptionEnabled()).toBe(false);
+    expect(sealColumnValue('guests', 'phone', '+34 600')).toBe('+34 600');
+    warn.mockRestore();
+  });
+
+  test('sin fuente aleatoria falla con causa explícita (nunca Math.random)', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const state = await initFieldEncryption({ secure: fakeSecure(), random: null });
+    expect(state.status).toBe('error');
+    expect(state.message).toMatch(/aleatoria/);
+    expect(fieldEncryptionEnabled()).toBe(false);
+    warn.mockRestore();
+  });
+
+  test('si SecureStore falla al leer, no se instala cifrador', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const secure = fakeSecure();
+    secure.getItemAsync = async () => {
+      throw new Error('keystore bloqueado');
+    };
+    const state = await initFieldEncryption({ secure, random: (n) => new Uint8Array(n) });
+    expect(state.status).toBe('error');
+    expect(state.message).toMatch(/keystore bloqueado/);
+    expect(fieldEncryptionEnabled()).toBe(false);
+    warn.mockRestore();
+  });
+
+  test('init es idempotente: dos llamadas comparten estado y no reescriben', async () => {
+    const secure = fakeSecure();
+    const random = (n: number) => new Uint8Array(n).fill(0x05);
+    const [a, b] = await Promise.all([
+      initFieldEncryption({ secure, random }),
+      initFieldEncryption({ secure, random }),
+    ]);
+    expect(a).toEqual(b);
+    expect(secure.writes).toBe(1);
+    expect(fieldEncryptionState().status).toBe('enabled');
+  });
+
+  test('el runtime ofrece una fuente aleatoria síncrona (sin ella no hay cifrado)', () => {
+    const random = resolveCryptoRandom();
+    expect(typeof random).toBe('function');
+    const a = random!(32);
+    const b = random!(32);
+    expect(a).toBeInstanceOf(Uint8Array);
+    expect(a.length).toBe(32);
+    // No es determinista (CSPRNG o pool del sistema, nunca Math.random).
+    expect(Array.from(a)).not.toEqual(Array.from(b));
+    expect(Array.from(a).every((byte) => byte === a![0])).toBe(false);
+  });
+
+  test('keyFromHex acepta solo 64 hex y devuelve bytes', () => {
+    expect(keyFromHex('a'.repeat(64))?.length).toBe(32);
+    expect(keyFromHex('A'.repeat(64))?.length).toBe(32);
+    expect(keyFromHex('a'.repeat(63))).toBeNull();
+    expect(keyFromHex('g'.repeat(64))).toBeNull();
+    expect(keyFromHex(null)).toBeNull();
+  });
+
+  test('la llave nunca se escribió en AsyncStorage (solo SecureStore)', async () => {
+    const AsyncStorage = require('@react-native-async-storage/async-storage');
+    await AsyncStorage.clear();
+    const secure = fakeSecure();
+    await initFieldEncryption({ secure, random: (n) => new Uint8Array(n).fill(0x07) });
+    const keys: string[] = await AsyncStorage.getAllKeys();
+    expect(keys.filter((k) => /field.?key/i.test(k))).toEqual([]);
+  });
+});

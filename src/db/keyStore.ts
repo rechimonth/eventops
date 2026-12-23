@@ -1,0 +1,199 @@
+// Llave del cifrado en reposo de la base local (HITO 54).
+//
+// La llave (32 bytes) se guarda como hex en SecureStore, es decir dentro del
+// Keychain/Keystore del sistema, igual que la sesión del HITO 50. Nunca toca
+// AsyncStorage, el bundle ni el repositorio.
+//
+// Reglas:
+//   * primer arranque sin llave -> se genera con el CSPRNG del sistema.
+//   * llave presente y válida  -> se instala tal cual.
+//   * llave presente inválida  -> NO se rota: rotarla en silencio convertiría
+//     todos los datos cifrados en ilegibles. Se informa `error` y la app sigue
+//     sin poder leer lo cifrado hasta que un humano decida.
+//   * SecureStore no disponible (web, Expo Go) -> `unavailable`: se sigue en
+//     claro, avisando. Es el mismo criterio que la sesión.
+//
+// La fuente aleatoria es SÍNCRONA porque el decorador de modelos cifra dentro
+// de un setter síncrono: `expo-crypto.getRandomBytes` o WebCrypto.
+
+import {
+  createFieldCipher,
+  getFieldCipher,
+  KEY_BYTES,
+  setFieldCipher,
+  type FieldCipher,
+  type RandomBytes,
+} from './fieldCrypto';
+import { resolveSecureStore, secureKeyFor, type SecureKVStore } from '../lib/secureSessionStorage';
+
+export const FIELD_KEY_ID = '@eventops/db-field-key-v1';
+
+export type FieldEncryptionStatus = 'unknown' | 'enabled' | 'unavailable' | 'error';
+
+export interface FieldEncryptionState {
+  status: FieldEncryptionStatus;
+  message?: string;
+}
+
+export interface InitFieldEncryptionDeps {
+  /** Almacén cifrado; por defecto `expo-secure-store` resuelto en runtime. */
+  secure?: SecureKVStore | null;
+  /** Fuente aleatoria; por defecto `expo-crypto`/WebCrypto. */
+  random?: RandomBytes | null;
+}
+
+let state: FieldEncryptionState = { status: 'unknown' };
+let inflight: Promise<FieldEncryptionState> | null = null;
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function toHex(bytes: Uint8Array): string {
+  let out = '';
+  for (const byte of bytes) out += byte.toString(16).padStart(2, '0');
+  return out;
+}
+
+/** Hex de 64 caracteres -> 32 bytes. `null` si el contenido no es válido. */
+export function keyFromHex(hex: string | null): Uint8Array | null {
+  if (typeof hex !== 'string') return null;
+  const trimmed = hex.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(trimmed)) return null;
+  const bytes = new Uint8Array(KEY_BYTES);
+  for (let i = 0; i < KEY_BYTES; i += 1) {
+    bytes[i] = Number.parseInt(trimmed.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+function webcryptoRandom(): RandomBytes | null {
+  const webcrypto = (globalThis as { crypto?: { getRandomValues?: (a: Uint8Array) => Uint8Array } })
+    .crypto;
+  if (typeof webcrypto?.getRandomValues !== 'function') return null;
+  return (length: number) => {
+    const bytes = new Uint8Array(length);
+    webcrypto.getRandomValues!(bytes);
+    return bytes;
+  };
+}
+
+/**
+ * Resuelve una fuente aleatoria síncrona: `expo-crypto.getRandomBytes` primero
+ * y WebCrypto después (web/Jest). `require` perezoso para no romper el bundle
+ * cuando el módulo no existe. Si el módulo nativo revienta al llamarlo (Jest,
+ * web), se cae a WebCrypto en vez de tumbar el arranque.
+ */
+export function resolveCryptoRandom(): RandomBytes | null {
+  const web = webcryptoRandom();
+  let native: ((n: number) => Uint8Array) | null = null;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const mod = require('expo-crypto') as { getRandomBytes?: (n: number) => Uint8Array };
+    if (typeof mod?.getRandomBytes === 'function') native = mod.getRandomBytes.bind(mod);
+  } catch {
+    native = null;
+  }
+  if (!native) return web;
+  return (length: number) => {
+    try {
+      return new Uint8Array(native!(length));
+    } catch {
+      if (web) return web(length);
+      throw new Error('expo-crypto no pudo generar bytes aleatorios');
+    }
+  };
+}
+
+export function fieldEncryptionState(): FieldEncryptionState {
+  return { ...state };
+}
+
+export function fieldEncryptionEnabled(): boolean {
+  return getFieldCipher() !== null;
+}
+
+async function load(deps: InitFieldEncryptionDeps): Promise<FieldEncryptionState> {
+  const secure = deps.secure === undefined ? resolveSecureStore() : deps.secure;
+  if (!secure) {
+    console.warn('[db] SecureStore no disponible: la base local queda SIN cifrar en reposo.');
+    state = { status: 'unavailable', message: 'SecureStore no disponible' };
+    return state;
+  }
+
+  const random = deps.random === undefined ? resolveCryptoRandom() : deps.random;
+  if (!random) {
+    state = { status: 'error', message: 'sin fuente aleatoria síncrona' };
+    console.warn(`[db] ${state.message}`);
+    return state;
+  }
+
+  const storageKey = secureKeyFor(FIELD_KEY_ID);
+  let stored: string | null = null;
+  try {
+    stored = await secure.getItemAsync(storageKey);
+  } catch (error) {
+    state = { status: 'error', message: `no se pudo leer la llave: ${messageOf(error)}` };
+    console.warn(`[db] ${state.message}`);
+    return state;
+  }
+
+  let key = keyFromHex(stored);
+  if (stored !== null && key === null) {
+    // Rotar acá destruiría (lógicamente) todo lo cifrado: se falla cerrado.
+    state = { status: 'error', message: 'la llave guardada está corrupta; no se rota sola' };
+    console.warn(`[db] ${state.message}`);
+    return state;
+  }
+
+  if (key === null) {
+    try {
+      key = random(KEY_BYTES);
+      if (!(key instanceof Uint8Array) || key.length !== KEY_BYTES) {
+        throw new Error('tamaño de llave inválido');
+      }
+      await secure.setItemAsync(storageKey, toHex(key));
+    } catch (error) {
+      state = { status: 'error', message: `no se pudo crear la llave: ${messageOf(error)}` };
+      console.warn(`[db] ${state.message}`);
+      return state;
+    }
+  }
+
+  let cipher: FieldCipher;
+  try {
+    cipher = createFieldCipher(key, random);
+  } catch (error) {
+    state = { status: 'error', message: `no se pudo construir el cifrador: ${messageOf(error)}` };
+    console.warn(`[db] ${state.message}`);
+    return state;
+  }
+
+  setFieldCipher(cipher);
+  state = { status: 'enabled' };
+  return state;
+}
+
+/**
+ * Instala el cifrado de campos. Idempotente: las llamadas siguientes comparten
+ * el mismo resultado (también el fallo), así que se puede invocar desde el
+ * arranque y desde el motor de sync sin duplicar trabajo.
+ */
+export function initFieldEncryption(
+  deps: InitFieldEncryptionDeps = {},
+): Promise<FieldEncryptionState> {
+  if (inflight === null) inflight = load(deps);
+  return inflight;
+}
+
+/** Arranca (si hace falta) y espera a que el cifrado esté decidido. */
+export function fieldEncryptionReady(): Promise<FieldEncryptionState> {
+  return initFieldEncryption();
+}
+
+/** Solo para tests: olvida el estado memoizado y desinstala el cifrador. */
+export function resetFieldEncryptionForTests(): void {
+  inflight = null;
+  state = { status: 'unknown' };
+  setFieldCipher(null);
+}

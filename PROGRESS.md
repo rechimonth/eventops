@@ -4831,3 +4831,145 @@ habría escrito.
 2. Supabase staging: aplicar `0003..0015`, correr `test:rls:pg`, `test:sync:pg`,
    `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
 3. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara).
+
+## HITO 54 — Cifrado en reposo de la base local (campo a campo): COMPLETADO
+
+### Estado del entorno (ejecución HITO 54)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- El clon volvió a arrancar en `main` (`9687a8e`), 54 commits atrás. Se hizo
+  `git fetch origin refs/heads/openhands/eventops-sync-hardening` y se continuó
+  desde `c7bc10a` (HITO 53); `npm run preflight` → `OK: HEAD coincide` con la
+  rama remota. **No se duplicó trabajo ni se reescribió nada** (el preflight del
+  HITO 53 es justamente el que evita esa repetición).
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Línea base antes de tocar código: `tsc --noEmit` OK, `test:logic` 41/582,
+  `test:rls` 109/109, `test:lww` 28/28. Este sandbox **no** trae PostgreSQL, así
+  que `test:rls:pg` y `test:sync:pg` no se ejecutaron (no se afirma nada de PG).
+
+### Problema (verificado, no supuesto)
+
+El pendiente de seguridad de mayor peso desde el HITO 20: WatermelonDB guarda
+la base local (SQLite en nativo, IndexedDB en web) **en claro**. Un backup del
+SO, `adb backup`, un teléfono sin bloqueo o un `root` leen nombres, teléfonos,
+dietas y venues sin fricción; RLS no protege nada de eso porque es el servidor.
+
+`SQLCipher` no es una opción con este stack: el adaptador SQLite de WatermelonDB
+no acepta clave ni expone apertura del archivo, y envolver el archivo tampoco
+sirve porque el adaptador es quien lo abre.
+
+### Decisión
+
+Cifrar en el borde de la capa de datos, no en la UI: **AES-256-GCM por columna**
+con sobre `enc1.<iv_b64url>.<ct_b64url>` (ct incluye el tag de 16 bytes), llave
+de 32 bytes en SecureStore y AAD = `<tabla>.<columna>`.
+
+- `src/db/fieldCrypto.ts` (nuevo, puro: sin RN ni WatermelonDB):
+  `createFieldCipher`, `seal/openColumnValue`, `sealRow/openRow`,
+  `SENSITIVE_COLUMNS`, registro del cifrador activo. Base64url y UTF-8 propios
+  (Hermes no garantiza `TextEncoder`/`atob`).
+- `src/db/encryptedField.ts` (nuevo): decorador que devuelve el descriptor como
+  `@field` (Babel legacy). Lee con `this.asModel._getRaw` y **abre**, escribe con
+  `_setRaw` y **sella**: el repositorio y la UI no cambian una línea. Si un dato
+  no se puede abrir (llave ausente/ajena), devuelve vacío y avisa una vez —
+  nunca muestra el sobre.
+- `src/db/keyStore.ts` (nuevo): llave hex en SecureStore (misma codificación de
+  clave que la sesión del HITO 50). Primer arranque → se genera con CSPRNG
+  (`expo-crypto.getRandomBytes`, fallback WebCrypto). Llave corrupta → `error`,
+  **no se rota** (rotar en silencio vuelve ilegible todo lo cifrado). Sin
+  SecureStore (web/Expo Go) → `unavailable` y se sigue en claro, avisando.
+- `src/db/sealExisting.ts` (nuevo): sellado único por instalación de las filas
+  que quedaron en claro en versiones anteriores (bandera
+  `@eventops/db-sealed-v1`; si alguna falla, no marca y reintenta).
+- `src/sync/mapping.ts`: los dos bordes. `remoteToLocal` **sella** lo que se
+  guarda; `localToRemote` **abre** lo que se sube (Postgres sigue en texto plano
+  y lo protege RLS). Un solo punto por sentido, así el push por lotes
+  (`pushBatch.toRemoteRows`) y `db/sync.ts` quedan cubiertos sin cambios.
+- `src/sync/syncErrors.ts`: causa nueva `crypto` (no reintentable) para "hay
+  datos cifrados y no se pueden abrir"; antes caía en `unknown` reintentable.
+- `app/_layout.tsx`: instala el cifrado al cargar el bundle y dispara el sellado
+  de lo viejo; `syncEngine.runSync` **espera** la decisión antes de sincronizar
+  (si no, el primer pull escribiría en claro).
+
+Columnas cifradas: `guests.full_name`, `guests.phone`, `guests.dietary`,
+`guests.invite_slug` (es una capacidad), `providers.phone`, `events.venue`,
+`audit_logs.diff` (contiene valores viejos). Quedan en claro a propósito:
+`providers.qr_token` (se busca por igualdad en el check-in; cifrarlo con un
+esquema no determinista rompe `findProviderByQrToken`), nombres de evento y de
+proveedor, títulos de timeline y conceptos de presupuesto (baja sensibilidad y
+se muestran/ordenan en listas).
+
+### Archivos
+
+- `src/db/fieldCrypto.ts`, `src/db/encryptedField.ts`, `src/db/keyStore.ts`,
+  `src/db/sealExisting.ts` (nuevos).
+- `src/db/models.ts` (7 columnas pasan a `@encryptedField`), `src/sync/mapping.ts`,
+  `src/sync/syncErrors.ts`, `src/sync/syncEngine.ts`, `src/lib/membersDeadLetter.ts`
+  (etiqueta de la causa nueva), `app/_layout.tsx`.
+- `package.json`/`package-lock.json`: dep `@noble/ciphers` (JS puro, auditada, sin
+  módulo nativo) y `expo-crypto` (CSPRNG del sistema). Tests nuevos en
+  `test:logic` y `test:sync:wm`.
+- `__tests__/fieldCrypto.test.ts` (nuevo, 27) y `__tests__/fieldEncryption.wm.test.ts`
+  (nuevo, 8); `__tests__/syncErrors.test.ts` +1.
+
+### Verificación ejecutada
+
+- `npx jest __tests__/fieldCrypto.test.ts` → **27/27**. Incluye contraste byte a
+  byte con `node:crypto` en ambos sentidos (el sobre es GCM estándar: IV 12 B,
+  tag 16 B, AAD), alteración de un byte, IV ajeno, llave ajena, sobre movido de
+  tabla/columna, sobres malformados y ausencia de llave.
+- `npx jest __tests__/fieldEncryption.wm.test.ts --forceExit` → **8/8** con
+  WatermelonDB real: `_raw` sellado (un `JSON.stringify(_raw)` no contiene el
+  teléfono ni el nombre), lectura por propiedad en claro, pull sellado, push en
+  claro por el camino real (`toRemoteRows`), llave ajena → UI vacía + push
+  `crypto`, sin llave → claro, `qr_token` sigue buscable, sellado de filas viejas
+  con reloj LWW y `created_at` intactos.
+- `npm run test:logic` → **42 suites / 610 tests**, 0 fallos (antes 41/582).
+- `npm run test:sync:wm` → **8 suites / 77 tests**, 0 fallos (antes 7/69).
+- `npm run test:rls` → **109/109**; `npm run test:lww` → **28/28** (sin cambios de
+  SQL, regresión de que el esquema sigue aplicándose).
+- `npx tsc --noEmit` → OK; `npx tsc -p tsconfig.sync-test.json` → OK;
+  `npx expo config --type public` → parsea OK.
+
+### Control negativo
+
+1. Anular el sellado (`sealColumnValue` → `return value`): fallan **7 de 8** tests
+   de `fieldEncryption.wm` (at rest, pull, push, llave ajena, check-in, sellado
+   viejo, `remoteToLocal`). Restaurado; 8/8.
+2. Quitar la apertura en `localToRemote` (`const plain = row`): fallan
+   exactamente los 2 tests del borde de push (texto plano y fallo cerrado).
+   Restaurado; 8/8.
+
+### Límites honestos
+
+- **No se probó en dispositivo.** La llave se guarda en SecureStore y el cifrado
+  usa `expo-crypto`; ambos requieren dev build (Expo Go no incluye el módulo).
+  Lo verificado es el contrato del cifrador, del decorador, del sellado y de los
+  bordes de sync con WatermelonDB real y un SecureStore inyectado; el Keychain
+  físico no corre en este entorno.
+- El AAD ata el sobre a **tabla y columna**, no a la fila: mover el teléfono
+  cifrado de un invitado a otro invitado de la misma tabla no se detecta. Se
+  prefirió esto a atar al `id` porque el `id` no siempre existe en el instante
+  del sellado y una re-clave implícita volvería ilegibles filas válidas.
+- En **web** y **Expo Go** no hay SecureStore: no hay cifrado y se avisa. La
+  llave es **por dispositivo**, no por usuario; el aislamiento entre inquilinos
+  sigue siendo el del HITO 44 (purga al cambiar de usuario).
+- Perder la llave (desinstalar sin backup del Keystore, restaurar en otro equipo)
+  vuelve ilegibles los datos locales: es el precio del cifrado. El servidor
+  conserva la verdad y un pull completo los recupera; se falla cerrado mientras
+  tanto (no se sube basura).
+- La **cola de reintentos** (`@eventops/retry-queue`) y el outbox de miembros
+  siguen guardando payloads en AsyncStorage **en claro**: un push fallido deja
+  PII ahí. Es el siguiente agujero de la misma familia.
+- El sellado inicial recorre las tablas con `update()`, así que esas filas se
+  vuelven a empujar una vez (valores idénticos, `last_write_at` intacto).
+
+### Pendientes (actualizados, en orden)
+
+1. Cifrar también los payloads de la cola de reintentos / outbox (sellado al
+   encolar en `pushAll.ts` y apertura en `retryDrain`), con el mismo esquema y
+   compatibilidad con colas ya existentes en claro.
+2. Supabase staging: aplicar `0003..0015`, correr allí `test:rls:pg`,
+   `test:sync:pg`, `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+3. Verificación en dispositivo/dev build (background fetch, SecureStore,
+   cámara y ahora el cifrado en reposo).

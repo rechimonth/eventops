@@ -3,6 +3,7 @@ import {
   isRetriable,
   statusForFailure,
 } from '../src/sync/syncErrors';
+import { FieldCryptoError } from '../src/db/fieldCrypto';
 
 describe('clasificación de errores de sync (HITO 5)', () => {
   test('red caída (fetch de React Native) => offline y reintentable', () => {
@@ -75,6 +76,20 @@ describe('clasificación de errores de sync (HITO 5)', () => {
     expect(failure.message).toBe('denied');
     expect(failure.code).toBe('42501');
     expect(classifySyncError('permission denied for table guests').kind).toBe('forbidden');
+  });
+
+  test('HITO 54: un dato cifrado ilegible es causa propia y no se reintenta', () => {
+    const noKey = new FieldCryptoError('NO_KEY', 'hay datos cifrados pero no hay llave instalada');
+    expect(classifySyncError(noKey)).toMatchObject({
+      kind: 'crypto',
+      retriable: false,
+      code: 'NO_KEY',
+    });
+    expect(isRetriable(classifySyncError(noKey))).toBe(false);
+    expect(statusForFailure(classifySyncError(noKey))).toBe('error');
+    // El nombre de la clase basta aunque no haya código.
+    const auth = Object.assign(new Error('tag mismatch'), { name: 'FieldCryptoError' });
+    expect(classifySyncError(auth).kind).toBe('crypto');
   });
 
   test('statusForFailure traduce a estados de UI', () => {

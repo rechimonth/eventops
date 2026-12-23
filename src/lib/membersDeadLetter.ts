@@ -175,6 +175,7 @@ const REASON_LABELS: Record<SyncErrorKind, string> = {
   schema: 'Esquema desactualizado',
   conflict: 'Conflicto de datos',
   server: 'Error del servidor',
+  crypto: 'Datos cifrados ilegibles',
   unknown: 'Error desconocido',
 };
 

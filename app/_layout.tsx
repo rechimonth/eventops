@@ -3,6 +3,10 @@ import { ThemeProvider } from '../src/theme/ThemeProvider';
 import { AuthProvider } from '../src/auth/AuthProvider';
 import { SyncSemaphore } from '../src/sync/SyncSemaphore';
 import { registerBackgroundPull } from '../src/sync/backgroundPull';
+import { initFieldEncryption } from '../src/db/keyStore';
+import { sealExistingRows } from '../src/db/sealExisting';
+import { database } from '../src/db/database';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { isMockMode } from '../src/lib/env';
 import * as Sentry from 'sentry-expo';
 
@@ -12,6 +16,16 @@ Sentry.init({ dsn: process.env.EXPO_PUBLIC_SENTRY_DSN, enableInExpoDevelopment: 
 // Al cargar el bundle (también en un arranque headless de background fetch) se
 // registra la tarea; si no hay módulos nativos (web/Expo Go) no hace nada.
 if (!isMockMode()) void registerBackgroundPull();
+
+// HITO 54: la llave del cifrado en reposo se resuelve antes de que la UI lea
+// la base. No bloquea el render: si llega tarde, el motor de sync la espera
+// antes de traer datos (ver syncEngine).
+if (!isMockMode()) {
+  void initFieldEncryption().then((state) => {
+    // Una vez por instalación: lo que quedó en claro de versiones anteriores.
+    if (state.status === 'enabled') void sealExistingRows(database, { store: AsyncStorage });
+  });
+}
 
 export default function Layout() {
   return (

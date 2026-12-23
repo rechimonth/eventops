@@ -13,6 +13,7 @@ export type SyncErrorKind =
   | 'schema' // tabla/columna ausente: falta aplicar una migración
   | 'conflict' // violación de constraint: requiere intervención
   | 'server' // 5xx del backend: transitorio
+  | 'crypto' // cifrado en reposo sin llave / dato ilegible: requiere decisión humana
   | 'unknown';
 
 export interface SyncFailure {
@@ -133,6 +134,17 @@ export function classifySyncError(error: unknown): SyncFailure {
     return { ...base, kind: 'server', retriable: true };
   }
 
+  // HITO 54: empujar datos cifrados que no se pueden abrir no es "unknown":
+  // reintentar no lo arregla (falta la llave o el dato está corrupto).
+  if (
+    name === 'FieldCryptoError' ||
+    code === 'NO_KEY' ||
+    code === 'BAD_KEY' ||
+    code === 'MALFORMED'
+  ) {
+    return { ...base, kind: 'crypto', retriable: false };
+  }
+
   if (matches(NETWORK_PATTERNS, message) || name === 'AbortError' || name === 'TimeoutError') {
     return { ...base, kind: 'offline', retriable: true };
   }
@@ -153,6 +165,8 @@ export function statusForFailure(failure: SyncFailure): SyncFailureStatus {
       return 'forbidden';
     case 'schema':
       return 'schema';
+    case 'crypto':
+      return 'error';
     default:
       return 'error';
   }

@@ -1,6 +1,7 @@
 import { synchronize } from '@nozbe/watermelondb/sync';
 import type { SyncPullResult } from '@nozbe/watermelondb/sync';
 import { database } from '../db/database';
+import { fieldEncryptionReady } from '../db/keyStore';
 import { SYNC_TABLES } from '../db/watermelonSchema';
 import { supabase } from '../lib/supabase';
 import { enqueueFailed, RetryRecord } from '../sync/RetryQueue';
@@ -51,6 +52,12 @@ async function currentUserId(): Promise<string | undefined> {
 
 async function runSync(): Promise<SyncOutcome> {
   try {
+    // HITO 54: sin la llave instalada, un pull escribiría en claro lo que debe
+    // quedar cifrado. Se espera la decisión (idempotente) antes de sincronizar.
+    const crypto = await fieldEncryptionReady();
+    if (crypto.status !== 'enabled') {
+      console.warn(`[sync] cifrado en reposo ${crypto.status}: ${crypto.message ?? ''}`.trim());
+    }
     await synchronize({
       database,
       pullChanges: async ({ lastPulledAt }): Promise<SyncPullResult> => {

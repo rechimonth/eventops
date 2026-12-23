@@ -5,6 +5,12 @@
 // El espejo de columnas está declarado acá y un test lo contrasta contra
 // watermelonSchema para detectar desincronización.
 
+// HITO 54: el borde de la base local. Al traer (`remoteToLocal`) las columnas
+// con PII se sellan para guardarse cifradas; al empujar (`localToRemote`) se
+// abren, porque Postgres guarda texto plano y RLS protege el acceso.
+
+import { openRow, sealRow } from '../db/fieldCrypto';
+
 export const SYNC_TABLES = [
   'events',
   'guests',
@@ -128,7 +134,9 @@ export function remoteToLocal(table: SyncTable, row: RawRow): RawRow {
       out.created_at = out.updated_at;
     }
   }
-  return out;
+  // HITO 54: lo que se guarda en el dispositivo va sellado. Sin llave
+  // instalada (mocks/web) `sealRow` es identidad.
+  return sealRow(table, out);
 }
 
 export interface PushClock {
@@ -138,17 +146,20 @@ export interface PushClock {
 
 /** Registro local crudo -> fila remota para upsert (solo columnas conocidas). */
 export function localToRemote(table: SyncTable, row: RawRow, clock: PushClock = {}): RawRow {
+  // HITO 54: el registro local puede venir sellado; Postgres espera plano.
+  const plain = openRow(table, row);
   const out: RawRow = {};
   for (const column of TABLE_COLUMNS[table]) {
-    if (!(column in row)) continue;
+    if (!(column in plain)) continue;
     if (column === 'id') {
-      out.id = row[column];
+      out.id = plain[column];
     } else if (JSON_COLUMNS.has(column)) {
-      out[column] = typeof row[column] === 'string' ? JSON.parse(row[column] as string) : row[column];
+      out[column] =
+        typeof plain[column] === 'string' ? JSON.parse(plain[column] as string) : plain[column];
     } else if (DATE_COLUMNS.has(column)) {
-      out[column] = msToIso(row[column]);
+      out[column] = msToIso(plain[column]);
     } else {
-      out[column] = coerce(column, row[column]);
+      out[column] = coerce(column, plain[column]);
     }
   }
   if (clock.now) {
