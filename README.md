@@ -187,6 +187,8 @@ La cola offline de cambios de rol/baja y su cuarentena se guardan cifradas en el
 - Las colas antiguas en JSON plano siguen siendo legibles. Cuando existe la clave, la primera escritura posterior las vuelve a guardar cifradas.
 - Si falta la clave original, se restaura otra clave o el contenido está dañado, la cola se marca como bloqueada/no disponible. El contador se muestra como desconocido, no como cero; no se drena, no se interpreta como vacía y no se sobrescribe.
 - Antes de drenar cambios hacia Supabase se comprueba que se puedan abrir ambas colas. Los fallos permanentes se guardan en cuarentena antes de actualizar la cola activa.
+- El outbox se integra al coordinador de conectividad: se vuelve a intentar al arrancar, al reconectar y periódicamente mientras la app está activa. Sin sesión autenticada se conserva pendiente.
+- El panel espera a que LiveProvider termine de inicializar SecureStore antes de leer el outbox, evitando un falso estado bloqueado durante el arranque.
 - El panel de colaboradores indica si el cifrado no está disponible en el entorno, si detecta una cola legacy o si hay contenido bloqueado.
 
 En Expo Go, web o modo de pruebas, si la inicialización local no instala una clave de cifrado, el almacenamiento sigue siendo texto plano y el panel lo advierte. Para datos reales se debe usar un build nativo con SecureStore inicializado y conservar la clave original del dispositivo. La recuperación de una cola cifrada no es posible usando una clave diferente.

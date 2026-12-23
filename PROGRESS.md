@@ -5138,6 +5138,10 @@ Cerrar el hueco usando el mismo cifrador AES-256-GCM y el helper de cola existen
 - La cuarentena bloqueada detiene el guard de drenaje aunque la cola activa sea legible.
 - La verificación de CI de este hito se registra en el PR cuando finalice la ejecución correspondiente.
 
+### Refuerzo de conectividad posterior a la revisión estática
+
+La revisión previa a probar Android encontró que `SyncSemaphore` escuchaba NetInfo, pero el drenaje compartido solo procesaba la cola general de sincronización. El outbox `event_members` se drenaba al abrir o recargar su panel, no al recuperar conectividad. Se integró `flushMembersOutbox()` al `sharedLoop`: ahora se intenta al arrancar, al reconectar y en el ciclo periódico, después de comprobar el cifrado local. Se omite sin sesión autenticada para no convertir un cierre de sesión en un rechazo RLS permanente. El panel espera `storageReady`/`storageError` de `LiveProvider` antes de leer la cola, evitando una falsa advertencia de clave ausente mientras SecureStore inicializa.
+
 ### Límites honestos
 
 - Si el entorno no ha inicializado un FieldCipher (por ejemplo, tests, web o Expo Go), el helper existente funciona en modo identidad: se conserva compatibilidad, pero los datos nuevos permanecen en claro. El panel lo advierte; no se afirma que esos entornos cifren.
