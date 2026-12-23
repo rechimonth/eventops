@@ -76,14 +76,15 @@ begin
   raise notice 'A: no puede actualizar guest de B OK';
 end $$;
 
-do $$
-declare n int;
+do $
 begin
-  delete from public.guests where id = 'b1000000-0000-0000-0000-000000000001';
-  get diagnostics n = row_count;
-  if n <> 0 then raise exception 'A borró un guest de B'; end if;
-  raise notice 'A: no puede borrar guest de B OK';
-end $$;
+  begin
+    delete from public.guests where id = 'b1000000-0000-0000-0000-000000000001';
+    raise exception 'A ejecutó DELETE físico sobre guests';
+  exception when insufficient_privilege then
+    raise notice 'A: DELETE físico denegado por privilegios OK';
+  end;
+end $;
 
 -- Escritura legítima sobre lo propio + trigger de auditoría (HITO 10:
 -- todas las entidades, no solo guests).
@@ -140,10 +141,11 @@ begin
     raise exception 'A: el trigger de auditoría no escribió el UPDATE de events';
   end if;
 
-  delete from public.providers where id = pid;
+  update public.providers set is_deleted = true where id = pid;
   if not exists (select 1 from public.audit_logs
-                 where entity = 'providers' and entity_id = pid::text and action = 'DELETE') then
-    raise exception 'A: el trigger de auditoría no escribió el DELETE de providers';
+                 where entity = 'providers' and entity_id = pid::text and action = 'UPDATE'
+                   and diff -> 'new' ->> 'is_deleted' = 'true') then
+    raise exception 'A: el trigger de auditoría no escribió el tombstone de providers';
   end if;
 
   raise notice 'A: escrituras propias + auditoría uniforme OK';
