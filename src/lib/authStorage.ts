@@ -16,6 +16,7 @@
 // mensaje de error.
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { createSessionStore } from './secureSessionStorage';
 
 export const AUTH_STORAGE_PREFIX = '@eventops/auth';
 
@@ -75,10 +76,15 @@ export function createAuthStorage(store: AsyncKeyValueStore = AsyncStorage): Aut
  * Opciones de autenticación del cliente Supabase. `detectSessionInUrl` se apaga
  * porque en nativo no hay URL de callback; dejarlo activo provoca lecturas
  * inútiles del deep link al arrancar.
+ *
+ * Sin `store` explícito se usa el almacén CIFRADO del dispositivo
+ * (`createSessionStore`, HITO 50) con migración del token en claro de HITO 49.
+ * Un `store` explícito se respeta tal cual (tests y plataformas sin SecureStore).
  */
-export function supabaseAuthOptions(store: AsyncKeyValueStore = AsyncStorage) {
+export function supabaseAuthOptions(store?: AsyncKeyValueStore) {
+  const backend = store ?? createSessionStore();
   return {
-    storage: createAuthStorage(store),
+    storage: createAuthStorage(backend),
     persistSession: true,
     autoRefreshToken: true,
     detectSessionInUrl: false,

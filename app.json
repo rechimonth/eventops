@@ -13,7 +13,8 @@
         { "contactsPermission": "Lee tus contactos para seleccionar invitados." }
       ],
       "@morrowdigital/watermelondb-expo-plugin",
-      "sentry-expo"
+      "sentry-expo",
+      "expo-secure-store"
     ],
     "android": {
       "package": "com.eventops.app",

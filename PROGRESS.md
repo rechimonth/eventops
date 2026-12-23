@@ -4459,3 +4459,109 @@ crearlo **con** el adaptador recupera `user.id` y `access_token` sin red.
   `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
 - Verificación en dispositivo/dev build.
 - Escáner de cámara (`expo-camera`) para el QR.
+
+
+## HITO 50 — La sesión persistida queda CIFRADA en reposo: COMPLETADO
+
+### Estado del entorno (ejecución HITO 50)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `8c56b79`
+  (HITOS 1–49 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (1421
+  paquetes, 19 s). Se repitió tras actualizar el lockfile → OK.
+- Este hito no toca SQL: sin migración nueva. `test:rls`, `test:lww`,
+  `test:rls:pg` y `test:sync:*` no se reejecutaron (no cambió nada de base).
+- PostgreSQL nativo no fue necesario.
+
+### Problema (verificado, no supuesto)
+
+HITO 49 dio persistencia, pero `src/lib/authStorage.ts` guardaba el token en
+AsyncStorage **en claro** (sandbox del SO; accesible vía backups de Android,
+`adb`, root o un dispositivo desbloqueado). La sesión incluye `access_token` y
+`refresh_token`: con eso se suplanta al usuario ante Supabase/PostgREST.
+
+Dos restricciones reales de `expo-secure-store` (12.8.1) obligaron el diseño, y
+se comprobaron contra la librería instalada:
+
+- **Claves**: solo `[A-Za-z0-9._-]`; las claves de GoTrue llevan `@` y `/`.
+- **Valor**: límite de 2048 bytes por entrada; una sesión real lo supera.
+
+### Decisión de diseño
+
+- `src/lib/secureSessionStorage.ts` (nuevo):
+  - `secureKeyFor`: codificación determinista y sin colisiones (4 hex por code
+    unit) a un alfabeto válido para SecureStore.
+  - `chunkString`: trocea por bytes UTF-8 (no por unidades UTF-16) sin partir
+    code points; cada trozo ≤ 1800 bytes (margen bajo el límite).
+  - Protocolo de escritura: trozos primero, **índice al final** (`v1:<n>`). Si
+    el proceso muere a mitad, no hay índice → la lectura **falla cerrada**
+    (pide login) en vez de devolver un JSON truncado que rompería GoTrue.
+  - Lectura: índice inválido, fuera de rango o trozo faltante → `null`.
+  - Borrado: índice **primero**; un borrado a medias deja trozos huérfanos
+    inalcanzables, nunca una sesión parcial reconstruible.
+  - Reescribir una sesión más corta borra los trozos huérfanos.
+  - **Migración HITO 49**: si no hay sesión cifrada, se lee la copia en claro,
+    se cifra y se borra del AsyncStorage. Si cifrar falla, la sesión sigue
+    usable y el original no se borra (best-effort, se reintenta al arrancar).
+- `createSessionStore`: cifrado si el dispositivo lo ofrece; si no (web/Expo Go
+  sin módulo), cae a AsyncStorage **avisando** que queda SIN cifrar (no oculta
+  el downgrade).
+- `resolveSecureStore`: `require` perezoso con `try/catch`; un import estático
+  rompería Jest y el bundle web.
+- `authStorage.ts`: `supabaseAuthOptions()` sin argumento usa el store cifrado;
+  un `store` explícito se respeta (tests y plataformas sin SecureStore).
+- Los avisos **nunca** incluyen el valor (lleva tokens).
+- `app.json`: plugin `expo-secure-store` (reglas de backup de Android).
+
+### Archivos
+
+- `src/lib/secureSessionStorage.ts` (nuevo).
+- `src/lib/authStorage.ts`: cableado al store cifrado.
+- `__tests__/secureSession.test.ts` (nuevo, 24): troceado UTF-8, alfabeto de
+  claves, límite por entrada, commit al final, fail-closed (trozo faltante,
+  índice corrupto/fuera de rango, índice no escrito), limpieza de huérfanos,
+  orden de borrado, migración (éxito y fallo de cifrado), fallback avisado,
+  ausencia de fugas de token en logs, `resolveSecureStore` seguro y **prueba de
+  integración con `createClient` real** recuperando la sesión cifrada.
+- `package.json`: `expo-secure-store ~12.8.1`; `secureSession.test.ts` en
+  `test:logic`. `package-lock.json` regenerado (poda de transitivas RN 0.89
+  obsoletas + entrada nueva).
+- `app.json`: plugin `expo-secure-store`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest __tests__/secureSession.test.ts` → 24/24.
+- `npm run test:logic` → 38 suites, **530** tests (antes 37/506; +24).
+- `npx jest --forceExit` → 45 suites, **599** tests (antes 44/575; +24), 0 fallos.
+- `npx expo config --type public` → parsea OK con el plugin.
+- `npm ci` desde el lockfile nuevo → OK.
+
+### Control negativo
+
+- Sustituir el `return null` de fail-closed por un trozo vacío (`continue`):
+  falla exactamente «falla cerrada si falta un trozo (nunca devuelve una sesión
+  parcial)» (1/24 en rojo; 23 verdes). Restaurado; 24/24.
+
+### Límites honestos
+
+- **No se probó en dispositivo**: SecureStore es cifrado del SO (Keychain /
+  Android Keystore); lo que se prueba acá es el protocolo (claves, troceado,
+  integridad, migración, selección de backend), no la criptografía nativa.
+  En Jest el store cifrado es un doble en memoria.
+- El plugin de `app.json` no se prebuild/compiló en este entorno; solo se validó
+  que la config parsea.
+- El fallback sin SecureStore (web) sigue guardando en claro por necesidad;
+  ahora lo dice explícitamente en el log.
+- La base local de WatermelonDB sigue sin cifrar (SQLCipher es otro trabajo).
+- La verificación de RLS/sync contra Supabase staging sigue pendiente (heredada).
+
+### Pendientes (actualizados)
+
+- Cifrado en reposo de la base local (SQLCipher o campo a campo).
+- Pull en segundo plano real (`expo-background-fetch` + `expo-task-manager`).
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (ahora también del plugin SecureStore).
+- Escáner de cámara (`expo-camera`) para el QR.
