@@ -4973,3 +4973,133 @@ se muestran/ordenan en listas).
    `test:sync:pg`, `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
 3. Verificación en dispositivo/dev build (background fetch, SecureStore,
    cámara y ahora el cifrado en reposo).
+
+## HITO 55 — La cola de salida queda CIFRADA en reposo: COMPLETADO
+
+### Estado del entorno (ejecución HITO 55)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+  No hubo bloqueo de preparación, así que no se informó `ENVIRONMENT_BLOCKED`.
+- El clon arrancó en `main` (`9687a8e`); `git fetch` de
+  `refs/heads/openhands/eventops-sync-hardening` → se continuó sobre `192d4c5`
+  (HITO 54). Rama de trabajo: `openhands/eventops-sync-hardening`. No se creó
+  otra rama ni se reescribió trabajo previo.
+- `node_modules` no existía: una sola instalación acotada,
+  `timeout 300s npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps`
+  → `EXIT=0`.
+- Línea base (según cierre del HITO 54 y re-verificada en las suites tocadas):
+  `test:logic` 42/610, `test:sync:wm` 8/77, `test:rls` 109/109, `test:lww`
+  28/28, `tsc --noEmit` OK. Este sandbox **no** trae PostgreSQL: `test:rls:pg` y
+  `test:sync:pg` no se ejecutaron y no se afirma nada de PG.
+- Alcance de la ejecución: **un solo hito principal** (el pendiente #1 del
+  HITO 54, primera mitad: la cola de reintentos). El outbox de miembros se
+  difiere con motivo (ver «Límites honestos»).
+
+### Problema (verificado contra el código real)
+
+`src/sync/RetryQueue.ts` leía y escribía la cola con
+`JSON.parse/stringify` directo sobre AsyncStorage. Un push que falla por red
+encola la **fila completa** (`RetryRecord.payload`) para reintentarla después:
+nombre, teléfono, dieta y `invite_slug` de los invitados, `providers.phone`,
+`events.venue` y `audit_logs.diff`. El HITO 54 selló esas columnas dentro de
+WatermelonDB, pero al pasar por `localToRemote` van en claro y **quedaban en
+claro en el disco**: el cifrado de la base no cubría la cola. La cuarentena
+(`@eventops/retry-dead-letter`) guardaba el mismo payload con la misma suerte.
+
+### Decisión
+
+Sellar el **payload entero** (no columna a columna) en el borde de
+AsyncStorage, con el mismo esquema del HITO 54 (AES-256-GCM, `enc1.*`, llave por
+dispositivo). La cola no necesita ser consultable: basta con abrirla al drenar.
+
+- `src/sync/queueCrypto.ts` (nuevo, sin RN ni WatermelonDB):
+  `sealPayload(table, payload)` reemplaza el payload por el marcador de una sola
+  clave `{ __eventops_sealed: 'enc1.…' }`; `openPayload(table, payload)` lo
+  devuelve y, si no puede abrirlo, devuelve `{ payload, locked: true, error }`
+  conservando el texto cifrado (nunca devuelve el sobre como si fuera el dato).
+  AAD = `aadFor(table, 'payload')`: un payload de `guests` no se abre como
+  `events`. Idempotente (un payload ya sellado no se vuelve a sellar) y
+  identidad sin llave instalada (mocks/web/Expo Go), igual que el resto.
+- `src/sync/RetryQueue.ts`: **solo** `readList`/`writeList` cambian. Se sella al
+  escribir y se abre al leer, así que dedupe, orden padre→hijo, drenaje,
+  cuarentena y UI siguen viendo el payload en claro, sin modificarse. El flag
+  `payloadLocked` es derivado y no se persiste. El lector ahora también rechaza
+  un JSON que no sea un array (antes se devolvía tal cual).
+- `src/sync/retryDrain.ts`: `RetryRecord.payloadLocked` y contador
+  `result.locked`. Un registro bloqueado **no se intenta**: reintentarlo
+  gastaría los 16 intentos para volver a fallar y, peor, subiría un sobre al
+  servidor. Va a cuarentena con un `FieldCryptoError('NO_KEY')` visible y el
+  texto cifrado intacto.
+- `src/sync/sharedLoop.ts`: `console.warn` específico cuando `locked > 0`
+  («payload cifrado ilegible»), separado del aviso de dead-letter y del estado
+  genérico `offline` (hallazgo #10 del diagnóstico).
+- `src/sync/SyncSemaphore.tsx`: la fila de cuarentena agrega «· cifrado
+  ilegible» cuando corresponde. Ya no mostraba el payload, así que el marcador
+  nunca se renderiza como dato.
+- `package.json`: `test:logic` incluye `__tests__/queueAtRest.test.ts` (CI ya
+  corre `npm run test:logic`).
+
+### Compatibilidad
+
+Una cola escrita antes de este hito es JSON plano: el lector la distingue por
+forma (el sobre es el marcador de una sola clave) y la devuelve intacta. La
+primera escritura posterior la migra; no hay migración explícita ni pérdida.
+
+### Archivos
+
+- `src/sync/queueCrypto.ts` (nuevo).
+- `src/sync/RetryQueue.ts`, `src/sync/retryDrain.ts`, `src/sync/sharedLoop.ts`,
+  `src/sync/SyncSemaphore.tsx` + `__tests__/queueAtRest.test.ts` (nuevo, 16) +
+  `package.json`.
+
+### Verificación ejecutada
+
+- `npx jest __tests__/queueAtRest.test.ts` → **16/16**. Con el valor real de
+  AsyncStorage: la PII no aparece en la cola ni en la cuarentena (`enc1.`
+  presente); ida y vuelta por disco y drenaje sube texto plano; cola heredada
+  legible y re-sellada al escribir; `soft-delete` con `{ id }` sigue drenando el
+  id correcto; llave ajena → no se sube nada, `locked: 1`, cuarentena cifrada y
+  reencolable al volver la llave; sin llave → `payloadLocked`; AAD de tabla.
+- `npm run test:logic` → **43 suites / 626 tests**, 0 fallos (antes 42/610).
+- `npm run test:sync:wm` → **8 suites / 77 tests**, 0 fallos (sin cambios).
+- `npm run test:rls` → **109/109**; `npm run test:lww` → **28/28** (no hay SQL
+  nuevo; regresión de que las migraciones siguen aplicándose).
+- `npx tsc --noEmit` → OK; `npx tsc -p tsconfig.sync-test.json` → OK.
+
+### Controles negativos
+
+1. `sealPayload` → `return payload`: fallan **9 de 16** (sobre, AAD, PII en
+   cola, cuarentena, re-sellado, soft-delete, llave ajena, sin llave,
+   reencolado). Restaurado; 16/16.
+2. Ignorar `payloadLocked` en el drenaje (`if (false && …)`): fallan
+   exactamente los **3** tests de fallo cerrado. Restaurado; 16/16.
+
+### Límites honestos
+
+- **El outbox de miembros (`@eventops/members-outbox`) sigue en claro a
+  propósito.** Sus entradas son `eventId`, `userId` (UUID), rol y momento de
+  encolado: identificadores, no PII directa, y a diferencia de la cola son la
+  ÚNICA copia de la intención del usuario. `parseMemberOps` devuelve `[]` ante
+  datos ilegibles, así que sellarlo haría que un fallo de descifrado pareciera
+  «no hay nada pendiente» y la siguiente escritura borraría las intenciones
+  cifradas. Hacerlo bien exige preservar el blob cifrado en cuarentena y
+  exponerlo en la UI: es un hito propio, no un cambio de borde.
+- Sigue sin probarse en dispositivo: sin SecureStore real no hay llave y la cola
+  va en claro (se avisa). Lo verificado es el contrato con el AsyncStorage real
+  y un cifrador inyectado.
+- El AAD ata el payload a la **tabla**, no a la fila ni al usuario: mover el
+  payload de un invitado a otro invitado de la misma tabla no se detecta.
+- La metadata (`table`, `op`, ids de entrada) queda visible; no es PII. Un
+  atacante con acceso al disco ve cuántos cambios hay y de qué tabla.
+- Si se pierde la llave, los payloads en cuarentena son ilegibles: se conservan
+  (no se descartan) y se pueden reencolar cuando la llave vuelva; el servidor
+  sigue siendo la verdad para lo ya subido.
+
+### Pendientes (actualizados, en orden)
+
+1. Outbox de miembros cifrado **sin** pérdida de intenciones: blob cifrado en
+   cuarentena + estado «bloqueado» visible en el panel (ver arriba).
+2. Supabase staging: aplicar `0003..0015`, correr allí `test:rls:pg`,
+   `test:sync:pg`, `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+3. Verificación en dispositivo/dev build (background fetch, SecureStore,
+   cámara y cifrado en reposo de base + cola).

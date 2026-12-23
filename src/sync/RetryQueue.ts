@@ -6,6 +6,7 @@ import {
   requeueDeadLetters as requeuePure,
 } from './deadLetter';
 import { dedupeRecords } from './queueDedupe';
+import { openPayload, sealPayload } from './queueCrypto';
 
 // HITO 4: cola de reintentos persistente (dead-letter queue) sobre AsyncStorage.
 // Los cambios que fallan NO se pierden: se encolan y el drenaje (retryDrain.ts)
@@ -19,16 +20,38 @@ export const RETRY_DEAD_KEY = '@eventops/retry-dead-letter';
 const KEY = RETRY_QUEUE_KEY;
 const DEAD_KEY = RETRY_DEAD_KEY;
 
+// HITO 55: el payload se guarda sellado y se abre al leer, en el borde de
+// AsyncStorage. El resto de la cola (dedupe, orden, drenaje, UI de cuarentena)
+// sigue viendo el registro con su payload en claro, sin cambios.
 async function readList(key: string): Promise<RetryRecord[]> {
+  let parsed: unknown;
   try {
-    return JSON.parse((await AsyncStorage.getItem(key)) ?? '[]');
+    parsed = JSON.parse((await AsyncStorage.getItem(key)) ?? '[]');
   } catch {
     return [];
   }
+  if (!Array.isArray(parsed)) return [];
+
+  const out: RetryRecord[] = [];
+  for (const raw of parsed) {
+    if (!raw || typeof raw !== 'object') continue;
+    const rec = raw as RetryRecord;
+    const opened = openPayload(String(rec.table ?? ''), rec.payload);
+    out.push(
+      opened.locked
+        ? { ...rec, payload: opened.payload, payloadLocked: true }
+        : { ...rec, payload: opened.payload },
+    );
+  }
+  return out;
 }
 
 async function writeList(key: string, q: RetryRecord[]) {
-  await AsyncStorage.setItem(key, JSON.stringify(q));
+  const stored = q.map((rec) => {
+    const { payloadLocked: _locked, ...rest } = rec;
+    return { ...rest, payload: sealPayload(String(rest.table ?? ''), rest.payload) };
+  });
+  await AsyncStorage.setItem(key, JSON.stringify(stored));
 }
 
 const load = () => readList(KEY);

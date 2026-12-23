@@ -101,6 +101,7 @@ export function SyncSemaphore() {
             >
               <Text numberOfLines={1} style={[monospace, { flexShrink: 1 }]}>
                 {rec.table} · {rec.op} · {rec.attempts} intentos
+                {rec.payloadLocked ? ' · cifrado ilegible' : ''}
               </Text>
               <View style={{ flexDirection: 'row' }}>
                 <Pressable

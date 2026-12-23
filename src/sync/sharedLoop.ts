@@ -32,6 +32,13 @@ export function getSharedLoop(): SyncLoop {
       // (una por cada fallo) en una sola, con el payload más nuevo.
       await compactQueue();
       const result = await drainRetryQueue(asyncStorageRetryStore, client);
+      if (result.locked > 0) {
+        // HITO 55: esto NO es "sin conexión"; es un dato que no se puede abrir
+        // (llave perdida o de otro dispositivo). Se dice explícito.
+        console.warn(
+          `[sync] ${result.locked} cambio(s) con payload cifrado ilegible pasaron a cuarentena.`,
+        );
+      }
       if (result.deadLettered > 0) {
         console.warn(
           `[sync] ${result.deadLettered} cambio(s) agotaron los reintentos (dead-letter).`,

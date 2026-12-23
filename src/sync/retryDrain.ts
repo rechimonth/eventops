@@ -13,6 +13,7 @@
 
 import { MAX_ATTEMPTS, scheduleNextPure } from './backoff';
 import { orderRecordsForDrain } from './pushOrder';
+import { FieldCryptoError } from '../db/fieldCrypto';
 
 export type RetryOp = 'upsert' | 'soft-delete';
 
@@ -25,6 +26,14 @@ export interface RetryRecord {
   nextRetryAt: number;
   /** HITO 28: momento de encolado; desempata dedupe por fila. */
   queuedAt?: number;
+  /**
+   * HITO 55: el payload está cifrado y no se pudo abrir (llave ausente/ajena).
+   * Lo marca el lector de la cola; no se persiste. Con este flag el drenaje NO
+   * intenta el push (subiría un sobre al servidor ni siquiera podría leerlo) y
+   * manda el registro a cuarentena con la causa `crypto`, conservando el texto
+   * cifrado para reintentarlo cuando la llave vuelva.
+   */
+  payloadLocked?: boolean;
 }
 
 // Almacén de la cola. Lo implementa RetryQueue.ts sobre AsyncStorage.
@@ -57,6 +66,8 @@ export interface DrainResult {
   succeeded: number;
   rescheduled: number;
   deadLettered: number;
+  /** HITO 55: registros con payload cifrado ilegible, enviados a cuarentena. */
+  locked: number;
   errors: DrainError[];
 }
 
@@ -91,6 +102,7 @@ export async function drainRetryQueue(
     succeeded: 0,
     rescheduled: 0,
     deadLettered: 0,
+    locked: 0,
     errors: [],
   };
 
@@ -100,6 +112,26 @@ export async function drainRetryQueue(
   // antes de que el padre suba).
   for (const rec of orderRecordsForDrain(await store.due(now))) {
     result.attempted += 1;
+
+    // HITO 55: sin llave (o con la llave equivocada) el payload no se puede
+    // abrir. Reintentarlo gastaría los 16 intentos para volver a fallar igual,
+    // y subirlo tal cual mandaría un sobre al servidor. Va a cuarentena con la
+    // causa visible; el texto cifrado se conserva y se puede reencolar.
+    if (rec.payloadLocked) {
+      result.errors.push({
+        id: rec.id,
+        table: rec.table,
+        op: rec.op,
+        error: new FieldCryptoError(
+          'NO_KEY',
+          `payload cifrado ilegible en ${rec.table}; no se reintenta`,
+        ),
+      });
+      await store.deadLetter(rec);
+      result.locked += 1;
+      result.deadLettered += 1;
+      continue;
+    }
 
     let error: unknown = null;
     try {
