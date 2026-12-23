@@ -5,6 +5,7 @@ import { SyncSemaphore } from '../src/sync/SyncSemaphore';
 import { registerBackgroundPull } from '../src/sync/backgroundPull';
 import { initFieldEncryption } from '../src/db/keyStore';
 import { sealExistingRows } from '../src/db/sealExisting';
+import { hasExistingEncryptedData } from '../src/db/keyRecoveryGuard';
 import { database } from '../src/db/database';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { isMockMode } from '../src/lib/env';
@@ -21,7 +22,11 @@ if (!isMockMode()) void registerBackgroundPull();
 // la base. No bloquea el render: si llega tarde, el motor de sync la espera
 // antes de traer datos (ver syncEngine).
 if (!isMockMode()) {
-  void initFieldEncryption().then((state) => {
+  void initFieldEncryption({
+    // Nunca generar una clave nueva hasta comprobar SQLite y las colas cifradas.
+    // Si la inspección falla, el arranque queda bloqueado en vez de arriesgar datos.
+    hasExistingEncryptedData: () => hasExistingEncryptedData(database, AsyncStorage),
+  }).then((state) => {
     // Una vez por instalación: lo que quedó en claro de versiones anteriores.
     if (state.status === 'enabled') void sealExistingRows(database, { store: AsyncStorage });
   });
