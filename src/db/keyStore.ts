@@ -17,6 +17,7 @@
 // de un setter síncrono: `expo-crypto.getRandomBytes` o WebCrypto.
 
 import {
+  aadFor,
   createFieldCipher,
   getFieldCipher,
   KEY_BYTES,
@@ -27,6 +28,13 @@ import {
 import { resolveSecureStore, secureKeyFor, type SecureKVStore } from '../lib/secureSessionStorage';
 
 export const FIELD_KEY_ID = '@eventops/db-field-key-v1';
+export const FIELD_RECOVERY_PREFIX = 'eventops-recovery-v1:';
+
+export interface EncryptedDataProbe {
+  table: string;
+  column: string;
+  envelope: string;
+}
 
 export type FieldEncryptionStatus = 'unknown' | 'enabled' | 'unavailable' | 'recovery_required' | 'error';
 
@@ -41,10 +49,10 @@ export interface InitFieldEncryptionDeps {
   /** Fuente aleatoria; por defecto `expo-crypto`/WebCrypto. */
   random?: RandomBytes | null;
   /**
-   * Inspecciona SQLite y las colas persistidas antes de crear una clave nueva.
-   * Es obligatorio cuando SecureStore no contiene todavía la clave.
+   * Devuelve una muestra cifrada de SQLite/outbox antes de crear o restaurar
+   * una clave. Es obligatorio cuando SecureStore no contiene la clave.
    */
-  hasExistingEncryptedData?: () => Promise<boolean>;
+  probeExistingEncryptedData?: () => Promise<EncryptedDataProbe | null>;
 }
 
 let state: FieldEncryptionState = { status: 'unknown' };
@@ -152,7 +160,7 @@ async function load(deps: InitFieldEncryptionDeps): Promise<FieldEncryptionState
   }
 
   if (key === null) {
-    if (!deps.hasExistingEncryptedData) {
+    if (!deps.probeExistingEncryptedData) {
       state = {
         status: 'error',
         message: 'no se verificó el almacenamiento local antes de crear una clave nueva',
@@ -161,9 +169,9 @@ async function load(deps: InitFieldEncryptionDeps): Promise<FieldEncryptionState
       return state;
     }
 
-    let hasEncryptedData: boolean;
+    let encryptedProbe: EncryptedDataProbe | null;
     try {
-      hasEncryptedData = await deps.hasExistingEncryptedData();
+      encryptedProbe = await deps.probeExistingEncryptedData();
     } catch (error) {
       state = {
         status: 'error',
@@ -173,7 +181,7 @@ async function load(deps: InitFieldEncryptionDeps): Promise<FieldEncryptionState
       return state;
     }
 
-    if (hasEncryptedData) {
+    if (encryptedProbe) {
       state = {
         status: 'recovery_required',
         message: 'hay datos cifrados pero falta la clave original; no se generó ni guardó una clave nueva',
@@ -224,6 +232,82 @@ export function initFieldEncryption(
 /** Arranca (si hace falta) y espera a que el cifrado esté decidido. */
 export function fieldEncryptionReady(): Promise<FieldEncryptionState> {
   return initFieldEncryption();
+}
+
+/**
+ * Exporta un código de recuperación de alta entropía. El código contiene la
+ * clave AES-256 local sin envolver: quien lo obtenga puede descifrar un backup
+ * local de esta instalación. La UI debe advertirlo y nunca registrarlo.
+ */
+export async function exportFieldEncryptionRecoveryCode(
+  deps: Pick<InitFieldEncryptionDeps, 'secure'> = {},
+): Promise<string> {
+  const secure = deps.secure === undefined ? resolveSecureStore() : deps.secure;
+  if (!secure) throw new Error('SecureStore no está disponible en este dispositivo');
+  const stored = await secure.getItemAsync(secureKeyFor(FIELD_KEY_ID));
+  if (!keyFromHex(stored)) throw new Error('No hay una clave local válida para exportar');
+  if (state.status !== 'enabled' || !fieldEncryptionEnabled()) {
+    throw new Error('El cifrado local no está inicializado; no se puede exportar la clave');
+  }
+  return FIELD_RECOVERY_PREFIX + stored.toLowerCase();
+}
+
+/**
+ * Restaura la clave solo si autentica al menos un sobre local existente.
+ * Una clave incorrecta nunca se escribe en SecureStore ni reemplaza otra.
+ */
+export async function restoreFieldEncryptionRecoveryCode(
+  recoveryCode: string,
+  deps: InitFieldEncryptionDeps = {},
+): Promise<FieldEncryptionState> {
+  const match = new RegExp('^' + FIELD_RECOVERY_PREFIX + '([0-9a-f]{64})
+export function resetFieldEncryptionForTests(): void {
+  inflight = null;
+  state = { status: 'unknown' };
+  setFieldCipher(null);
+}
+, 'i').exec(
+    typeof recoveryCode === 'string' ? recoveryCode.trim() : '',
+  );
+  if (!match) throw new Error('Código de recuperación inválido o con formato desconocido');
+
+  const secure = deps.secure === undefined ? resolveSecureStore() : deps.secure;
+  if (!secure) throw new Error('SecureStore no está disponible en este dispositivo');
+  const random = deps.random === undefined ? resolveCryptoRandom() : deps.random;
+  if (!random) throw new Error('No hay una fuente aleatoria segura disponible');
+
+  const key = keyFromHex(match[1]);
+  if (!key) throw new Error('Código de recuperación inválido');
+
+  const storageKey = secureKeyFor(FIELD_KEY_ID);
+  const stored = await secure.getItemAsync(storageKey);
+  if (stored !== null) {
+    const existing = keyFromHex(stored);
+    if (!existing || toHex(existing) !== toHex(key)) {
+      throw new Error('Ya existe una clave local diferente; no se reemplazó');
+    }
+  }
+
+  if (!deps.probeExistingEncryptedData) {
+    throw new Error('No se configuró la inspección del almacenamiento cifrado');
+  }
+  const probe = await deps.probeExistingEncryptedData();
+  if (!probe || !probe.table || !probe.column || !probe.envelope) {
+    throw new Error('No se encontró un dato cifrado válido para verificar el código');
+  }
+
+  // La autenticación GCM valida la clave sin revelar ni modificar el payload.
+  const cipher = createFieldCipher(key, random);
+  cipher.open(probe.envelope, aadFor(probe.table, probe.column));
+
+  if (stored === null) {
+    await secure.setItemAsync(storageKey, toHex(key));
+  }
+
+  setFieldCipher(cipher);
+  state = { status: 'enabled' };
+  inflight = Promise.resolve(state);
+  return { ...state };
 }
 
 /** Solo para tests: olvida el estado memoizado y desinstala el cifrador. */
