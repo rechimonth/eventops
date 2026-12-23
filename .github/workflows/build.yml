@@ -1,6 +1,7 @@
-# FASE 10: CI en la nube — esquiva el bloqueo de red local.
-# Solo se necesita red para `git push`; GitHub compila y testea por nosotros.
+# CI de validación. El APK y el acceso al Supabase remoto se ejecutan
+# únicamente desde el workflow manual "EventOps staging".
 name: eventops-build
+
 on:
   push:
     branches: [main]
@@ -22,6 +23,7 @@ jobs:
       - run: npm run test:sync:pg
       - run: npm run test:sync:wm
       - run: npm run typecheck
+
   rls-pg:
     runs-on: ubuntu-latest
     services:
@@ -46,29 +48,17 @@ jobs:
           PGUSER: postgres
           PGPASSWORD: postgres
         run: bash scripts/test-rls.sh
-  eas-preview:
+
+  staging-config:
     needs: verify
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    env:
-      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - if: env.EXPO_TOKEN != ''
-        uses: expo/expo-github-action@v8
-        with:
-          eas-version: latest
-          token: ${{ secrets.EXPO_TOKEN }}
-      - if: env.EXPO_TOKEN != ''
-        run: npm ci --no-audit --no-fund --legacy-peer-deps
-      - if: env.EXPO_TOKEN != ''
-        run: |
-          node -e "const id=require('./app.json').expo.extra?.eas?.projectId; if (!id || id === '00000000-0000-0000-0000-000000000000') { console.error('Configure a real EAS projectId before staging builds'); process.exit(1); }"
-      - if: env.EXPO_TOKEN != ''
-        run: eas build -p android --profile staging --non-interactive
-      - if: env.EXPO_TOKEN == ''
-        run: echo 'EXPO_TOKEN no configurado - build EAS omitido (verify ya paso).'
+      - name: Validate static staging configuration
+        run: npm run preflight:staging
+      - name: Test fail-closed staging guard
+        run: npm run test:staging-preflight
