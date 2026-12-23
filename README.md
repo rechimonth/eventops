@@ -63,9 +63,9 @@ La implementación móvil está en `app/` y `src/`. No existe aún un cliente Ta
 | Cotizador Inverso | Briefing estandarizado (texto + PDF + link) que obliga al proveedor a responder si entra en presupuesto |
 | Info Diet | Roles: presupuesto y timeline interno ocultos a familia/invitados |
 | Auditoría | Bitácora de cambios escrita por triggers Postgres; diffs redactados para no exponer nombres, teléfonos, dietas, slugs RSVP ni tokens QR; viaja al espejo local por pull (pull-only) |
-| Seating Plan | MVP de asignación por toque y control básico de capacidad; drag-and-drop y editor visual siguen pendientes |
+| Seating Plan | Plano de mesas M1/M2/M3 con ocupación visible, capacidad validada y asignación/movimiento persistente por invitado; sigue siendo selección táctil, no drag-and-drop libre |
 | Boundary Manager | 3 respuestas diplomáticas ante familiares/proveedores difíciles |
-| RSVP / WhatsApp | El endpoint registra confirmaciones por slug y el panel cuenta pendientes. El envío automático por WhatsApp y la recepción de mensajes no están implementados |
+| RSVP público | Ruta `app/rsvp/[slug]` sin inicio de sesión, POST al backend con capability individual, estados 429/503 y confirmación solo tras respuesta exitosa. El organizador puede compartir el enlace desde la ficha del invitado |\n| WhatsApp | El envío automático y la recepción de mensajes siguen sin estar implementados |
 
 ## Próximos objetivos de arquitectura
 
@@ -143,6 +143,31 @@ El `Dockerfile` usa Node 22, una build multi-stage, dependencias de producción 
 **Mercado Pago.** La consulta de pago tiene timeout de 8 segundos y los eventos siguen persistidos de forma idempotente. La verificación y el almacenamiento no conceden entitlements: se mantienen como `verified_unmapped` hasta que se implemente y pruebe el vínculo producto/tenant/suscripción.
 
 Variables adicionales de backend: `TRUST_PROXY_HOPS` y `RATE_LIMIT_HASH_SECRET`. Mantener `SUPABASE_SERVICE_ROLE_KEY`, `MERCADOPAGO_ACCESS_TOKEN`, `MERCADOPAGO_WEBHOOK_SECRET` y `GROQ_API_KEY` exclusivamente en el entorno del servidor; nunca usar prefijo `EXPO_PUBLIC_` ni incluirlos en la app móvil.
+
+## Experiencia frontend (etapa 3)
+
+### Confirmación RSVP sin cuenta
+La ruta pública `/rsvp/:slug` permite a un invitado confirmar o declinar asistencia sin crear una cuenta. El slug individual es una capability URL-safe; la pantalla no lista ni consulta invitados, no expone teléfonos y no lee datos de otros eventos. El backend valida la capability, aplica el rate limit compartido y registra el estado mediante `rsvp_by_slug()`.
+
+La pantalla muestra una confirmación únicamente cuando el backend responde correctamente. Los errores 404, 429 y 502/503 se traducen a mensajes seguros; un timeout o una desconexión nunca se presenta como una confirmación exitosa.
+
+Desde la gestión de invitados, owner/manager puede compartir el enlace individual con el diálogo nativo del dispositivo. Configurar en EAS el entorno `preview` (o el entorno de build correspondiente):
+
+- `EXPO_PUBLIC_BACKEND_URL`: base HTTPS del servidor Express (ej. `https://api.eventops.app`). Si no se define, se mantiene compatibilidad con `EXPO_PUBLIC_AI_API`.
+- `EXPO_PUBLIC_RSVP_BASE_URL`: base HTTPS de la ruta web pública (ej. `https://app.eventops.app/rsvp`). El enlace final agrega el slug. Debe apuntar a una app Expo Router web desplegada que sirva la ruta `/rsvp/:slug`.
+
+No se deben poner tokens de Supabase ni service-role keys en estas variables.
+
+### Seating planner con capacidad
+El plano se integra al panel live del organizador. Muestra ocupación y lugares disponibles de las mesas predefinidas, permite seleccionar una mesa y asignar/mover invitados; la operación se persiste en WatermelonDB y luego sincroniza. La capa de dominio impide asignar invitados desconocidos o sobrepasar la capacidad de las mesas conocidas.
+
+La interfaz actual es táctil/accesible (selección de mesa y acción por invitado); no implementa todavía drag-and-drop libre, mesas personalizadas ni posiciones editables. Para esas capacidades hace falta definir y persistir el layout de salón, no solo el `table_id` de cada invitado.
+
+### Límites funcionales que siguen abiertos
+- El kiosk de evento completo aún no recupera un evento público ni un conjunto filtrado de invitados; permanece como demo explícita. El nuevo RSVP individual es el flujo real público.
+- Álbum y subida de fotos siguen siendo un placeholder: no se habilitó Storage ni una política de carga moderada.
+- WhatsApp no envía mensajes; solo existe el conteo de pendientes de RSVP.
+- La vista pública no muestra todavía nombre/fecha/venue ni mesa asignada; para eso hace falta un endpoint de lectura con acceso por capability que devuelva solo los datos permitidos de una invitación.
 
 ## Estado de lanzamiento
 
