@@ -1,6 +1,5 @@
 import type { Database } from '@nozbe/watermelondb';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { supabase } from '../lib/supabase';
 import { TENANT_STORAGE_KEYS, TENANT_STORAGE_PREFIXES } from './localTenant';
 import { database } from './database';
 import { fieldEncryptionEnabled, restoreFieldEncryptionRecoveryCode, sealPortableBackupPayload, openPortableBackupWithRecoveryCode } from './keyStore';
@@ -171,6 +170,7 @@ function validationOptions(userId: string) {
 }
 
 async function currentAuthenticatedUserId(): Promise<string> {
+  const { supabase } = await import('../lib/supabase');
   const { data, error } = await supabase.auth.getSession();
   if (error) throw new Error('No se pudo verificar la sesión antes del backup.');
   const id = data.session?.user?.id;
