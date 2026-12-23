@@ -189,7 +189,10 @@ describe('normalización cifrada de colas durante backup', () => {
   beforeEach(() => setFieldCipher(cipher));
   afterEach(() => resetFieldCrypto());
   test('normaliza colas legacy en claro a AES-GCM y mantiene sobres ya sellados', () => {
-    const existingSealed = sealPayload('guests', { full_name: 'Ya cifrado' });
+    const sealForTable = (table: string, payload: unknown) => ({
+      __eventops_sealed: cipher.seal(JSON.stringify(payload), aadFor(table, 'payload')),
+    });
+    const existingSealed = sealForTable('guests', { full_name: 'Ya cifrado' });
     const queues: Record<string, string> = {
       '@eventops/retry-queue': JSON.stringify([
         { id: 'retry-1', table: 'guests', payload: { full_name: 'Ana Pérez' } },
@@ -200,22 +203,18 @@ describe('normalización cifrada de colas durante backup', () => {
       '@eventops/members-outbox-dead': JSON.stringify({ v: 1, ops: [] }),
     };
 
-    sealOfflineQueueSnapshots(queues, (table, payload) => sealPayload(table, payload));
+    sealOfflineQueueSnapshots(queues, sealForTable);
 
     const retry = JSON.parse(queues['@eventops/retry-queue']);
     expect(isSealedPayload(retry[0].payload)).toBe(true);
-    expect(openPayload('guests', retry[0].payload)).toEqual({
-      payload: { full_name: 'Ana Pérez' },
-      locked: false,
-    });
+    expect(cipher.open(retry[0].payload.__eventops_sealed, aadFor('guests', 'payload')))
+      .toBe(JSON.stringify({ full_name: 'Ana Pérez' }));
     expect(retry[1].payload).toEqual(existingSealed);
 
     const outbox = JSON.parse(queues['@eventops/members-outbox']);
     expect(isSealedPayload(outbox)).toBe(true);
-    expect(openPayload('event_members', outbox)).toEqual({
-      payload: { v: 1, ops: [{ eventId: 'event-1', role: 'staff' }] },
-      locked: false,
-    });
+    expect(cipher.open(outbox.__eventops_sealed, aadFor('event_members', 'payload')))
+      .toBe(JSON.stringify({ v: 1, ops: [{ eventId: 'event-1', role: 'staff' }] }));
     expect(JSON.parse(queues['@eventops/retry-dead-letter'])).toEqual([]);
   });
 
@@ -223,8 +222,9 @@ describe('normalización cifrada de colas durante backup', () => {
     const queues = {
       '@eventops/retry-queue': '{"truncated":',
     };
-    expect(() => sealOfflineQueueSnapshots(queues, (table, payload) => sealPayload(table, payload)))
-      .toThrow(/JSON dañado/);
+    expect(() => sealOfflineQueueSnapshots(queues, (table, payload) => ({
+      __eventops_sealed: cipher.seal(JSON.stringify(payload), aadFor(table, 'payload')),
+    }))).toThrow(/JSON dañado/);
   });
 
 });
