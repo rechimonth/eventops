@@ -37,6 +37,7 @@ export default function Layout() {
         <Stack.Screen name="(organizer)/dashboard" />
         <Stack.Screen name="(guest)/kiosk" />
         <Stack.Screen name="invite/[token]" />
+        <Stack.Screen name="rsvp/[slug]" />
       </Stack>
     </ThemeProvider>
     </AuthProvider>
