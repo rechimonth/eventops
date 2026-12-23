@@ -196,13 +196,13 @@ export function validateLocalBackupPayload(
   }
 
   for (const table of ['guests', 'providers', 'budget_items', 'timeline_nodes'] as const) {
-    for (const row of payload.tables[table]) {
+    for (const row of [...payload.tables[table], ...payload.deletedRecords[table]]) {
       if (typeof row.event_id !== 'string' || !eventIds.has(row.event_id)) {
         fail(`registro ${table}#${row.id} referencia un evento ausente`);
       }
     }
   }
-  for (const row of payload.tables.audit_logs) {
+  for (const row of [...payload.tables.audit_logs, ...payload.deletedRecords.audit_logs]) {
     if (row.event_id !== null && row.event_id !== undefined) {
       if (typeof row.event_id !== 'string' || !eventIds.has(row.event_id)) {
         fail(`auditoría ${row.id} referencia un evento ausente`);
