@@ -381,7 +381,7 @@ describe('llave del cifrado en reposo', () => {
           envelope,
         }),
       }),
-    ).rejects.toThrow(/clave local diferente/);
+    ).rejects.toThrow(/clave local válida diferente/);
     expect(secure.data.get(secureKeyFor(FIELD_KEY_ID))).toBe('33'.repeat(32));
     expect(secure.writes).toBe(0);
   });
