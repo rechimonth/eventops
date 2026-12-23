@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="470" viewBox="0 0 1280 470" role="img" aria-labelledby="title desc">
 <title id="title">Ciclo de sincronización offline y online de EventOps</title><desc id="desc">Una edición se guarda localmente, queda en cola durante la desconexión y se sincroniza al volver la red.</desc>
-<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0B1220"/><stop offset="1" stop-color="#152238"/></linearGradient><marker id="arr" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0 L9 3 L0 6" fill="none" stroke="#7ADFF4" stroke-width="1.5/></marker></defs>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0B1220"/><stop offset="1" stop-color="#152238"/></linearGradient><marker id="arr" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0 L9 3 L0 6" fill="none" stroke="#7ADFF4" stroke-width="1.5"/></marker></defs>
 <rect width="1280" height="470" rx="24" fill="url(#bg)"/>
 <g font-family="Inter,Segoe UI,Arial,sans-serif">
 <text x="60" y="66" font-size="29" fill="#F8FAFC" font-weight="700">Un ciclo, incluso con conectividad intermitente</text>
