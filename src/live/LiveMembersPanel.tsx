@@ -334,7 +334,9 @@ export function LiveMembersPanel() {
           colaboradores se guardarán sin cifrar.
         </Text>
       ) : null}
-      {outboxStatus?.active.state === 'plain' && outboxStatus.encryptionEnabled ? (
+      {outboxStatus &&
+      outboxStatus.encryptionEnabled &&
+      (outboxStatus.active.state === 'plain' || outboxStatus.dead.state === 'plain') ? (
         <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#D29922' }}>
           ℹ Se detectó una cola heredada sin cifrar; se protegerá en la próxima escritura.
         </Text>

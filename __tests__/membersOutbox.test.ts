@@ -383,17 +383,23 @@ describe('cifrado y recuperación del outbox de colaboradores (HITO 56)', () => 
   });
 
   it('cuarentena bloqueada impide drenar y conserva ambas colas', async () => {
-    installKey(KEY_A);
+    // La cola activa se escribe en legacy/plain para que el guard encuentre
+    // primero una activa legible y pueda identificar el problema en dead.
     await saveMemberOps([role(EV_A, U1)]);
+    const activeBefore = await AsyncStorage.getItem(MEMBERS_OUTBOX_KEY);
+
+    installKey(KEY_A);
     await saveDeadMemberOps([{ ...remove(EV_B, U2), reason: 'forbidden' }]);
+    const deadBefore = await AsyncStorage.getItem(MEMBERS_OUTBOX_DEAD_KEY);
 
     resetFieldCrypto();
     await expect(assertMemberOutboxReadable()).rejects.toMatchObject({
       bucket: 'dead',
       code: 'NO_KEY',
     });
-    expect(await AsyncStorage.getItem(MEMBERS_OUTBOX_KEY)).toContain('enc1.');
-    expect(await AsyncStorage.getItem(MEMBERS_OUTBOX_DEAD_KEY)).toContain('enc1.');
+    expect(await AsyncStorage.getItem(MEMBERS_OUTBOX_KEY)).toBe(activeBefore);
+    expect(await AsyncStorage.getItem(MEMBERS_OUTBOX_DEAD_KEY)).toBe(deadBefore);
+    expect(deadBefore).toContain('enc1.');
   });
 
   it('lee snapshot heredado en claro y lo vuelve a cifrar en la próxima escritura', async () => {
