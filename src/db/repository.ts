@@ -670,9 +670,9 @@ export async function updateBudgetItem(
   if (!Number.isFinite(amount) || amount < 0) {
     throw new Error('El monto debe ser un número mayor o igual a cero');
   }
-  const taxRate = input.taxRate ?? item.taxRate;
-  if (!Number.isFinite(taxRate) || taxRate < 0) {
-    throw new Error('La alícuota debe ser un número mayor o igual a cero');
+  const taxRate = input.taxRate === undefined ? normalizeTaxRate(item.taxRate) : input.taxRate;
+  if (!Number.isFinite(taxRate) || taxRate < 0 || taxRate > 1) {
+    throw new Error('La alícuota debe ser una fracción entre cero y uno');
   }
 
   return db.write(async () =>
