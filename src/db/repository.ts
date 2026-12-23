@@ -2,6 +2,7 @@ import { Database, Model, Q } from '@nozbe/watermelondb';
 import type { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
 import { newUuid } from '../lib/uuid';
+import { normalizeTaxRate } from '../logistics/budget';
 import { generateInviteSlug, isValidInviteSlug } from '../lib/inviteSlug';
 import { checkInKind, nextProviderStatus, PROVIDER_FLOW, type ProviderStatus } from '../logistics/dispatch';
 import {
@@ -629,10 +630,7 @@ export async function createBudgetItem(
   if (!Number.isFinite(input.amount) || input.amount < 0) {
     throw new Error('El monto debe ser un número mayor o igual a cero');
   }
-  const taxRate = input.taxRate ?? 0.21;
-  if (!Number.isFinite(taxRate) || taxRate < 0 || taxRate > 1) {
-    throw new Error('La alícuota debe ser una fracción entre cero y uno');
-  }
+  const taxRate = normalizeTaxRate(input.taxRate ?? 0.21);
 
   const items = db.get<BudgetItemModel>('budget_items');
   return db.write(async () =>
