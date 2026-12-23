@@ -8,6 +8,7 @@ import {
 } from './RetryQueue';
 import type { RetryRecord } from './retryDrain';
 import { getSharedLoop } from './sharedLoop';
+import { isMockMode } from '../lib/env';
 
 // FASE 9/HITO 4: semáforo + NetInfo + drenaje EFECTIVO de la cola de reintentos.
 // HITO 26: el bucle vive en un coordinador único por proceso (sharedLoop). El
@@ -26,7 +27,10 @@ export function SyncSemaphore() {
   const [items, setItems] = useState<RetryRecord[]>([]);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => getSharedLoop().acquire(), []);
+  useEffect(() => {
+    if (isMockMode()) return;
+    return getSharedLoop().acquire();
+  }, []);
 
   const refresh = useCallback(async () => {
     const list = await loadDeadLetters();
