@@ -21,7 +21,10 @@ import { supabase } from '../lib/supabase';
 import { isEventRole, type EventRole } from '../lib/team';
 import { loadMembersSnapshot } from '../lib/membersCache';
 import { classifySyncError } from '../sync/syncErrors';
-import { fieldEncryptionReady } from '../db/keyStore';
+import { fieldEncryptionReady, restoreFieldEncryptionRecoveryCode } from '../db/keyStore';
+import { findExistingEncryptedData } from '../db/keyRecoveryGuard';
+import { sealExistingRows } from '../db/sealExisting';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 // HITO 11: proveedor de datos LIVE. Misma forma que MockProvider pero respaldado
 // por WatermelonDB: la UI lee/escribe local (offline-first) y el syncEngine
@@ -83,6 +86,7 @@ interface LiveDB {
   createBudgetItem: (input: Omit<NewBudgetItemInput, 'eventId'>) => Promise<void>;
   setBudgetItemAmount: (itemId: string, amount: number) => Promise<void>;
   deleteRecord: (table: DeletableTable, id: string) => Promise<void>;
+  restoreEncryptionKey: (recoveryCode: string) => Promise<void>;
 }
 
 const Ctx = createContext<LiveDB | null>(null);
@@ -384,6 +388,27 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     await repo.softDeleteRecord(database, table, id);
   }, []);
 
+  const restoreEncryptionKey = useCallback(async (recoveryCode: string) => {
+    const restored = await restoreFieldEncryptionRecoveryCode(recoveryCode, {
+      probeExistingEncryptedData: () => findExistingEncryptedData(database, AsyncStorage),
+    });
+    if (restored.status !== 'enabled') {
+      throw new Error(restored.message ?? 'No se pudo restaurar la clave local');
+    }
+
+    const sealed = await sealExistingRows(database, { store: AsyncStorage });
+    if (sealed.failed > 0) {
+      throw new Error(
+        `La clave se restauró, pero no se pudieron cifrar ${sealed.failed} registros legacy. No cierres la app y conservá el código de recuperación.`,
+      );
+    }
+
+    setError(null);
+    setLoading(true);
+    setStorageReady(true);
+    setStorageError(null);
+  }, []);
+
   const value = useMemo<LiveDB>(
     () => ({
       eventId,
@@ -414,8 +439,9 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       createBudgetItem,
       setBudgetItemAmount,
       deleteRecord,
+      restoreEncryptionKey,
     }),
-    [eventId, eventRole, roleLoading, storageReady, storageError, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, updateEvent, createGuest, createProvider, createTimelineNode, updateGuest, updateProvider, updateBudgetItem, updateTimelineNode, moveTimelineNode, createBudgetItem, setBudgetItemAmount, deleteRecord],
+    [eventId, eventRole, roleLoading, storageReady, storageError, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, updateEvent, createGuest, createProvider, createTimelineNode, updateGuest, updateProvider, updateBudgetItem, updateTimelineNode, moveTimelineNode, createBudgetItem, setBudgetItemAmount, deleteRecord, restoreEncryptionKey],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
