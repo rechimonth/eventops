@@ -293,6 +293,7 @@ describe('regresiones del refactor a createApp', () => {
       expect(h.serviceCreations()).toBe(0);
     });
   });
+});
 
 describe('Mercado Pago webhook: HMAC + persistencia idempotente', () => {
   it('rechaza una firma inválida antes de tocar la base', async () => {
