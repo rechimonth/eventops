@@ -153,8 +153,12 @@ async function load(deps: InitFieldEncryptionDeps): Promise<FieldEncryptionState
 
   let key = keyFromHex(stored);
   if (stored !== null && key === null) {
-    // Rotar acá destruiría (lógicamente) todo lo cifrado: se falla cerrado.
-    state = { status: 'error', message: 'la llave guardada está corrupta; no se rota sola' };
+    // No se reemplaza una entrada corrupta durante el arranque. El usuario debe
+    // presentar un código que autentique datos locales antes de restaurarla.
+    state = {
+      status: 'recovery_required',
+      message: 'la clave guardada está corrupta; se requiere un código de recuperación verificado',
+    };
     console.warn(`[db] ${state.message}`);
     return state;
   }
@@ -273,11 +277,15 @@ export async function restoreFieldEncryptionRecoveryCode(
 
   const storageKey = secureKeyFor(FIELD_KEY_ID);
   const stored = await secure.getItemAsync(storageKey);
+  let replaceCorruptStoredKey = false;
   if (stored !== null) {
     const existing = keyFromHex(stored);
-    if (!existing || toHex(existing) !== toHex(key)) {
-      throw new Error('Ya existe una clave local diferente; no se reemplazó');
+    if (existing && toHex(existing) !== toHex(key)) {
+      throw new Error('Ya existe una clave local válida diferente; no se reemplazó');
     }
+    // Una entrada inválida solo puede reemplazarse después de que el código
+    // autentique un sobre real perteneciente a la base/outbox local.
+    replaceCorruptStoredKey = existing === null;
   }
 
   if (!deps.probeExistingEncryptedData) {
@@ -292,7 +300,7 @@ export async function restoreFieldEncryptionRecoveryCode(
   const cipher = createFieldCipher(key, random);
   cipher.open(probe.envelope, aadFor(probe.table, probe.column));
 
-  if (stored === null) {
+  if (stored === null || replaceCorruptStoredKey) {
     await secure.setItemAsync(storageKey, toHex(key));
   }
 
