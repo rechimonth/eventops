@@ -1,25 +1,16 @@
 import express, { Request, Response, NextFunction } from 'express';
 import { createClient } from '@supabase/supabase-js';
-import { createHmac, timingSafeEqual } from 'node:crypto';
-
-// EventOps AI/ops backend (Node ligero), extraído a una factory para poder
-// probarlo sin efectos de import (server.ts solo valida env y hace listen).
-//
-// Endurecimiento (sin dependencias extra):
-// - body 10kb, timeout 15s, rate-limit en memoria, CORS allowlist para la landing
-// - /ai/* exige JWT de Supabase (el móvil lo manda como Bearer)
-// - /rsvp es público por diseño (capability = slug), con rate-limit propio
-// - errores 500 genéricos: nunca stack ni mensajes internos
-//
-// Autorización de datos por evento (HITO 47):
-// - NUNCA se usa service_role para una lectura disparada por el cliente: eso
-//   salta RLS y permitía a cualquier usuario autenticado consultar el conteo de
-//   RSVP de un evento ajeno. El cliente del usuario (anon + su JWT) deja que RLS
-//   decida: dueño y colaboradores (manager/staff) ven el evento; el resto no.
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 
 export interface SupabaseLike {
   from(table: string): any;
   rpc(functionName: string, args?: Record<string, unknown>): any;
+}
+
+export interface RateLimitDecision {
+  allowed: boolean;
+  remaining: number;
+  resetAt: string;
 }
 
 export interface AppDeps {
@@ -31,18 +22,26 @@ export interface AppDeps {
   landingOrigin?: string;
   mercadoPagoWebhookSecret?: string;
   mercadoPagoAccessToken?: string;
+  rateLimitSecret?: string;
+  trustProxyHops?: number;
   /** Verifica el JWT y devuelve el usuario, o null si es inválido/expirado. */
   getUser?(token: string): Promise<{ id: string } | null>;
   /** Cliente anon atado al JWT del usuario: aplica RLS como ese usuario. */
   createUserClient?(token: string): SupabaseLike;
-  /** Cliente service_role: solo para flujos públicos por capability (POST /rsvp). */
+  /** Cliente service_role: solo para RPC/flows de backend. */
   createServiceClient?(): SupabaseLike;
-  /** LLM inyectable (Groq por defecto). */
+  /** Rate limiter compartido, inyectable para pruebas deterministas. */
+  consumeRateLimit?(keyHash: string, limit: number, windowSeconds: number): Promise<RateLimitDecision>;
+  /** Logger estructurado; no recibe cabeceras, tokens, cuerpos ni direcciones IP. */
+  logger?(entry: Record<string, unknown>): void;
   llm?(prompt: string, input: string): Promise<string>;
   fetchImpl?: typeof fetch;
 }
 
 const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const REQUEST_TIMEOUT_MS = 15000;
+const UPSTREAM_TIMEOUT_MS = 8000;
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,80}$/;
 
 function verifyMercadoPagoSignature(
   header: string,
@@ -61,7 +60,7 @@ function verifyMercadoPagoSignature(
   if (!timestamp || !/^\d+$/.test(timestamp) || !suppliedHash || !/^[a-f0-9]{64}$/i.test(suppliedHash)) {
     return false;
   }
-  const manifest = `id:${resourceId};request-id:${requestId};ts:${timestamp};`;
+  const manifest = \`id:\${resourceId};request-id:\${requestId};ts:\${timestamp};\`;
   const expected = createHmac('sha256', secret).update(manifest).digest();
   const supplied = Buffer.from(suppliedHash, 'hex');
   return supplied.length === expected.length && timingSafeEqual(supplied, expected);
@@ -82,7 +81,7 @@ function defaultCreateUserClient(deps: AppDeps) {
   return (token: string): SupabaseLike =>
     createClient(deps.supabaseUrl, deps.supabaseAnonKey, {
       auth: { persistSession: false, autoRefreshToken: false },
-      global: { headers: { Authorization: `Bearer ${token}` } },
+      global: { headers: { Authorization: \`Bearer \${token}\` } },
     });
 }
 
@@ -98,11 +97,11 @@ function defaultLlm(deps: AppDeps) {
   return async (prompt: string, input: string): Promise<string> => {
     if (!deps.groqApiKey || !deps.groqModel) throw new Error('AI_NO_CONFIG');
     const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 12000);
+    const timer = setTimeout(() => ctrl.abort(), 12000);
     try {
-      const r = await doFetch(GROQ_URL, {
+      const response = await doFetch(GROQ_URL, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${deps.groqApiKey}` },
+        headers: { 'Content-Type': 'application/json', Authorization: \`Bearer \${deps.groqApiKey}\` },
         body: JSON.stringify({
           model: deps.groqModel,
           messages: [
@@ -113,15 +112,40 @@ function defaultLlm(deps: AppDeps) {
         }),
         signal: ctrl.signal,
       });
-      if (!r.ok) throw new Error(`AI_UPSTREAM_${r.status}`);
-      const j: any = await r.json();
-      const text = j.choices?.[0]?.message?.content;
-      if (!text) throw new Error('AI_EMPTY');
-      return text;
+      if (!response.ok) throw new Error(\`AI_UPSTREAM_\${response.status}\`);
+      const json: any = await response.json();
+      const output = json.choices?.[0]?.message?.content;
+      if (!output) throw new Error('AI_EMPTY');
+      return output;
     } finally {
-      clearTimeout(t);
+      clearTimeout(timer);
     }
   };
+}
+
+function logSafely(logger: (entry: Record<string, unknown>) => void, entry: Record<string, unknown>) {
+  try {
+    logger({ timestamp: new Date().toISOString(), ...entry });
+  } catch {
+    // A logging sink must never take the API process down.
+  }
+}
+
+function rateLimitRow(value: unknown): RateLimitDecision | null {
+  const row = Array.isArray(value) ? value[0] : value;
+  if (!row || typeof row !== 'object') return null;
+  const candidate = row as Record<string, unknown>;
+  if (typeof candidate.allowed !== 'boolean') return null;
+  const remaining = Number(candidate.remaining);
+  const resetAt = typeof candidate.reset_at === 'string'
+    ? candidate.reset_at
+    : typeof candidate.resetAt === 'string'
+      ? candidate.resetAt
+      : '';
+  if (!Number.isInteger(remaining) || remaining < 0 || !resetAt || !Number.isFinite(Date.parse(resetAt))) {
+    return null;
+  }
+  return { allowed: candidate.allowed, remaining, resetAt };
 }
 
 export function createApp(deps: AppDeps): express.Express {
@@ -130,23 +154,73 @@ export function createApp(deps: AppDeps): express.Express {
   const createServiceClient = deps.createServiceClient ?? defaultCreateServiceClient(deps);
   const llm = deps.llm ?? defaultLlm(deps);
   const doFetch = deps.fetchImpl ?? fetch;
+  const logger = deps.logger ?? ((entry) => console.log(JSON.stringify(entry)));
+  const limitSecret = deps.rateLimitSecret || deps.supabaseServiceKey;
+  let cachedServiceClient: SupabaseLike | undefined;
+
+  const serviceClient = (): SupabaseLike => {
+    if (!cachedServiceClient) cachedServiceClient = createServiceClient();
+    return cachedServiceClient;
+  };
+
+  const consumeRateLimit = deps.consumeRateLimit ?? (async (
+    keyHash: string,
+    limit: number,
+    windowSeconds: number,
+  ): Promise<RateLimitDecision> => {
+    const { data, error } = await serviceClient().rpc('consume_api_rate_limit', {
+      p_key_hash: keyHash,
+      p_limit: limit,
+      p_window_seconds: windowSeconds,
+    });
+    if (error) throw new Error('RATE_LIMIT_STORAGE_FAILED');
+    const decision = rateLimitRow(data);
+    if (!decision) throw new Error('RATE_LIMIT_RESPONSE_INVALID');
+    return decision;
+  });
 
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '10kb' }));
 
-  // Timeout por request: un Groq caído no cuelga el proceso.
-  app.use((_req: Request, res: Response, next: NextFunction) => {
-    const t = setTimeout(() => {
-      if (!res.headersSent) res.status(503).json({ error: 'timeout' });
-    }, 15000);
-    res.on('finish', () => clearTimeout(t));
+  const proxyHops = deps.trustProxyHops ?? 0;
+  app.set('trust proxy', Number.isInteger(proxyHops) && proxyHops > 0 ? proxyHops : false);
+
+  // Request IDs and privacy-safe access logs. Query strings, payloads, IPs and
+  // authorization headers are deliberately excluded from logs.
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const supplied = req.header('x-request-id');
+    const requestId = supplied && REQUEST_ID_PATTERN.test(supplied) ? supplied : randomUUID();
+    const startedAt = Date.now();
+    res.locals.requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
+    res.on('finish', () => {
+      logSafely(logger, {
+        level: 'info',
+        event: 'http.request',
+        requestId,
+        method: req.method,
+        path: req.path,
+        status: res.statusCode,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      });
+    });
     next();
   });
 
-  // CORS solo para orígenes explícitos de la landing. Las llamadas JSON
-  // cross-origin necesitan una respuesta de preflight completa (métodos y
-  // headers); no se devuelve 204 abierto a cualquier Origin.
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const timer = setTimeout(() => {
+      if (!res.headersSent) {
+        res.status(503).json({ error: 'timeout', requestId: res.locals.requestId });
+      }
+    }, REQUEST_TIMEOUT_MS);
+    res.on('finish', () => clearTimeout(timer));
+    res.on('close', () => clearTimeout(timer));
+    next();
+  });
+
+  app.use(express.json({ limit: '10kb', strict: true }));
+
+  // Explicit CORS allowlist for public event landing pages.
   app.use((req: Request, res: Response, next: NextFunction) => {
     const origin = req.headers.origin;
     const allowed = (deps.landingOrigin ?? '')
@@ -163,6 +237,10 @@ export function createApp(deps: AppDeps): express.Express {
         'Access-Control-Allow-Headers',
         'Authorization, Content-Type, X-Request-Id, X-Signature',
       );
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'X-Request-Id, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Retry-After',
+      );
       res.setHeader('Access-Control-Max-Age', '600');
     }
 
@@ -173,37 +251,92 @@ export function createApp(deps: AppDeps): express.Express {
     next();
   });
 
-  // Rate-limit en memoria: 10 req/min por IP en /ai/*, 20 en /rsvp.
-  const buckets = new Map<string, number[]>();
-  function limiter(maxPerMin: number) {
-    return (req: Request, res: Response, next: NextFunction) => {
-      const now = Date.now();
-      const key = `${req.ip}:${req.path}`;
-      const hits = (buckets.get(key) ?? []).filter((t) => now - t < 60000);
-      if (hits.length >= maxPerMin) return void res.status(429).json({ error: 'rate_limited' });
-      hits.push(now);
-      buckets.set(key, hits);
-      next();
+  app.get('/health/live', (_req: Request, res: Response) => {
+    res.status(200).json({ status: 'ok' });
+  });
+
+  app.get('/health/ready', async (_req: Request, res: Response) => {
+    try {
+      const { data, error } = await serviceClient().rpc('backend_healthcheck');
+      if (error || data !== true) {
+        logSafely(logger, {
+          level: 'error',
+          event: 'health.readiness_failed',
+          requestId: res.locals.requestId,
+          dependency: 'supabase',
+        });
+        return void res.status(503).json({ status: 'not_ready', requestId: res.locals.requestId });
+      }
+      return void res.status(200).json({ status: 'ready' });
+    } catch {
+      logSafely(logger, {
+        level: 'error',
+        event: 'health.readiness_failed',
+        requestId: res.locals.requestId,
+        dependency: 'supabase',
+      });
+      return void res.status(503).json({ status: 'not_ready', requestId: res.locals.requestId });
+    }
+  });
+
+  // Shared atomic limiter. A database outage fails closed (503), never silently
+  // downgrades to per-process limits that are bypassable across replicas.
+  function limiter(bucket: string, maxPerWindow: number, windowSeconds = 60) {
+    return async (req: Request, res: Response, next: NextFunction) => {
+      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+      const keyHash = createHmac('sha256', limitSecret)
+        .update(\`v1:\${bucket}:\${clientIp}\`)
+        .digest('hex');
+      try {
+        const decision = await consumeRateLimit(keyHash, maxPerWindow, windowSeconds);
+        const resetEpoch = Math.ceil(Date.parse(decision.resetAt) / 1000);
+        const resetInSeconds = Math.max(0, resetEpoch - Math.floor(Date.now() / 1000));
+        res.setHeader('RateLimit-Limit', String(maxPerWindow));
+        res.setHeader('RateLimit-Remaining', String(decision.remaining));
+        res.setHeader('RateLimit-Reset', String(resetInSeconds));
+        if (!decision.allowed) {
+          res.setHeader('Retry-After', String(Math.max(1, resetInSeconds)));
+          return void res.status(429).json({
+            error: 'rate_limited',
+            requestId: res.locals.requestId,
+          });
+        }
+        next();
+      } catch {
+        logSafely(logger, {
+          level: 'error',
+          event: 'rate_limit.unavailable',
+          requestId: res.locals.requestId,
+          bucket,
+        });
+        return void res.status(503).json({
+          error: 'rate_limit_unavailable',
+          requestId: res.locals.requestId,
+        });
+      }
     };
   }
 
-  // Auth: JWT de Supabase como Bearer. 401 sin PII ni detalles.
   async function requireUser(req: Request, res: Response, next: NextFunction) {
     const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
-    if (!token) return void res.status(401).json({ error: 'unauthorized' });
+    if (!token) return void res.status(401).json({ error: 'unauthorized', requestId: res.locals.requestId });
     try {
       const user = await getUser(token);
-      if (!user) return void res.status(401).json({ error: 'unauthorized' });
+      if (!user) return void res.status(401).json({ error: 'unauthorized', requestId: res.locals.requestId });
       res.locals.userId = user.id;
       res.locals.token = token;
       next();
     } catch {
-      return void res.status(401).json({ error: 'unauthorized' });
+      logSafely(logger, {
+        level: 'error',
+        event: 'auth.provider_unavailable',
+        requestId: res.locals.requestId,
+      });
+      return void res.status(503).json({ error: 'auth_unavailable', requestId: res.locals.requestId });
     }
   }
 
-  // Boundary Manager: 3 respuestas diplomáticas pero firmes.
-  app.post('/ai/boundary', limiter(10), requireUser, async (req: Request, res: Response) => {
+  app.post('/ai/boundary', limiter('ai', 10), requireUser, async (req: Request, res: Response) => {
     try {
       const out = await llm(
         'Eres un mediador diplomático de bodas. Devuelve 3 opciones cortas (firme, cálida, neutra) para poner límites sin conflicto.',
@@ -211,48 +344,62 @@ export function createApp(deps: AppDeps): express.Express {
       );
       res.json({ options: out });
     } catch {
-      res.status(502).json({ error: 'IA no disponible' });
+      logSafely(logger, {
+        level: 'error',
+        event: 'ai.upstream_failed',
+        requestId: res.locals.requestId,
+        provider: 'groq',
+      });
+      res.status(502).json({ error: 'ai_unavailable', requestId: res.locals.requestId });
     }
   });
 
-  // Scraper: PROVISORIO y honesto (sin rangos inventados). Devuelve pista
-  // real cuando puede; el front lo muestra como "provisional".
-  app.post('/ai/scraper', limiter(10), requireUser, async (req: Request, res: Response) => {
+  app.post('/ai/scraper', limiter('ai', 10), requireUser, async (req: Request, res: Response) => {
     const uas = ['Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Mozilla/5.0 (Linux; Android 14)'];
     const ua = uas[Math.floor(Math.random() * uas.length)];
     const q = String(req.body.query ?? '').slice(0, 200);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
     try {
-      const r = await doFetch(
-        `https://api.duckduckgo.com/?q=${encodeURIComponent(q + ' precio casamiento')}&format=json`,
-        { headers: { 'User-Agent': ua } },
+      const upstream = await doFetch(
+        \`https://api.duckduckgo.com/?q=\${encodeURIComponent(q + ' precio casamiento')}&format=json\`,
+        { headers: { 'User-Agent': ua }, signal: controller.signal },
       );
-      const j: any = await r.json();
+      if (!upstream.ok) throw new Error('SCRAPER_UPSTREAM_FAILED');
+      const json: any = await upstream.json();
       res.json({
         query: q,
-        hint: String(j.AbstractText ?? '').slice(0, 200) || 'usar Casamientos.com.ar/Zankyou para detalle',
+        hint: String(json.AbstractText ?? '').slice(0, 200) || 'usar Casamientos.com.ar/Zankyou para detalle',
         provisional: true,
       });
     } catch {
       res.json({ query: q, hint: '', provisional: true });
+    } finally {
+      clearTimeout(timer);
     }
   });
 
-  // WhatsApp Ops: SOLO cuenta pendientes (sin PII en la respuesta).
-  // HITO 47: se cuenta con el JWT del usuario, no con service_role. Si el evento
-  // no es visible para él (RLS no devuelve la fila), 403. Así el dueño y sus
-  // colaboradores (manager/staff) consultan; un tercero no ve ni el conteo.
-  app.post('/ai/rsvp-chase', limiter(10), requireUser, async (req: Request, res: Response) => {
+  app.post('/ai/rsvp-chase', limiter('ai', 10), requireUser, async (req: Request, res: Response) => {
     const eventId = String(req.body.eventId ?? '');
-    if (!/^[0-9a-f-]{36}$/i.test(eventId)) return void res.status(400).json({ error: 'eventId inválido' });
+    if (!/^[0-9a-f-]{36}$/i.test(eventId)) {
+      return void res.status(400).json({ error: 'eventId inválido', requestId: res.locals.requestId });
+    }
     try {
       const userClient = createUserClient(res.locals.token);
-      const { data: event, error: evError } = await userClient
+      const { data: event, error: eventError } = await userClient
         .from('events')
         .select('id')
         .eq('id', eventId)
         .maybeSingle();
-      if (evError) return void res.status(500).json({ error: 'internal' });
-      if (!event) return void res.status(403).json({ error: 'forbidden' });
+      if (eventError) {
+        logSafely(logger, {
+          level: 'error',
+          event: 'rsvp_chase.event_lookup_failed',
+          requestId: res.locals.requestId,
+        });
+        return void res.status(503).json({ error: 'temporarily_unavailable', requestId: res.locals.requestId });
+      }
+      if (!event) return void res.status(403).json({ error: 'forbidden', requestId: res.locals.requestId });
 
       const { count, error } = await userClient
         .from('guests')
@@ -260,85 +407,115 @@ export function createApp(deps: AppDeps): express.Express {
         .eq('event_id', eventId)
         .eq('rsvp_status', 'pending')
         .eq('is_deleted', false);
-      if (error) return void res.status(500).json({ error: 'internal' });
+      if (error) {
+        logSafely(logger, {
+          level: 'error',
+          event: 'rsvp_chase.guest_count_failed',
+          requestId: res.locals.requestId,
+        });
+        return void res.status(503).json({ error: 'temporarily_unavailable', requestId: res.locals.requestId });
+      }
       res.json({ eventId, pending: count ?? 0, sent: 0 });
     } catch {
-      res.status(500).json({ error: 'internal' });
+      res.status(503).json({ error: 'temporarily_unavailable', requestId: res.locals.requestId });
     }
   });
 
-  // RSVP inbound: el slug es una capability aleatoria. La RPC aplica el
-  // reloj LWW monotónico, respeta tombstones y solo actualiza esa invitación.
-  app.post('/rsvp', limiter(20), async (req: Request, res: Response) => {
-    const { slug, status, dietary } = req.body as { slug?: string; status?: string; dietary?: string };
+  app.post('/rsvp', limiter('rsvp', 20), async (req: Request, res: Response) => {
+    const { slug, status, dietary } = req.body as {
+      slug?: string;
+      status?: string;
+      dietary?: string;
+    };
     if (!slug || typeof slug !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(slug)) {
-      return res.status(400).json({ ok: false, error: 'slug inválido' });
+      return void res.status(400).json({ ok: false, error: 'slug inválido', requestId: res.locals.requestId });
     }
     if (status !== undefined && status !== 'confirmed' && status !== 'declined') {
-      return res.status(400).json({ ok: false, error: 'status inválido' });
+      return void res.status(400).json({ ok: false, error: 'status inválido', requestId: res.locals.requestId });
     }
-    if (dietary !== undefined && typeof dietary !== 'string') {
-      return res.status(400).json({ ok: false, error: 'dietary inválido' });
+    if (dietary !== undefined && (typeof dietary !== 'string' || dietary.length > 200)) {
+      return void res.status(400).json({ ok: false, error: 'dietary inválido', requestId: res.locals.requestId });
     }
     try {
-      const sb = createServiceClient();
-      const { data, error } = await sb.rpc('rsvp_by_slug', {
+      const { data, error } = await serviceClient().rpc('rsvp_by_slug', {
         p_slug: slug,
         p_status: status ?? 'confirmed',
-        p_dietary: dietary === undefined ? null : dietary.slice(0, 200),
+        p_dietary: dietary === undefined ? null : dietary,
       });
-      if (error) throw error;
-      if (Number(data ?? 0) < 1) return res.status(404).json({ ok: false });
-      return res.json({ ok: true });
+      if (error) throw new Error('RSVP_RPC_FAILED');
+      if (Number(data ?? 0) < 1) return void res.status(404).json({ ok: false });
+      return void res.json({ ok: true });
     } catch {
-      return res.status(503).json({ ok: false, error: 'rsvp_unavailable' });
+      logSafely(logger, {
+        level: 'error',
+        event: 'rsvp.write_failed',
+        requestId: res.locals.requestId,
+      });
+      return void res.status(503).json({ ok: false, error: 'rsvp_unavailable', requestId: res.locals.requestId });
     }
   });
 
-  // Webhook Mercado Pago: manifiesto oficial HMAC-SHA256 y deduplicación
-  // durable en PostgreSQL. La notificación nunca concede acceso por sí sola:
-  // se recupera el pago desde MP y se guarda como verified_unmapped hasta que
-  // exista una regla explícita de producto/tenant/entitlement.
+  // Mercado Pago webhooks are signature-verified and durably deduplicated.
+  // Verified payment events remain unmapped: this handler never grants access.
   app.post('/webhooks/mercadopago', async (req: Request, res: Response) => {
     const signature = req.headers['x-signature'];
     const requestId = req.headers['x-request-id'];
-    // Mercado Pago signs data.id from the query string. Do not substitute
-    // req.body.data.id: the verification manifest must use the signed URL value.
     const queryId = req.query['data.id'];
     const resourceId = typeof queryId === 'string' ? queryId : '';
     const resourceType = String((req.body as any)?.type ?? req.query.type ?? req.query.topic ?? '');
 
     if (typeof requestId !== 'string' || requestId.length < 1 || requestId.length > 200) {
-      return res.status(400).json({ ok: false, error: 'missing_request_id' });
+      return void res.status(400).json({ ok: false, error: 'missing_request_id', requestId: res.locals.requestId });
     }
     if (!resourceId || resourceId.length > 128) {
-      return res.status(400).json({ ok: false, error: 'missing_resource_id' });
+      return void res.status(400).json({ ok: false, error: 'missing_resource_id', requestId: res.locals.requestId });
     }
     if (!deps.mercadoPagoWebhookSecret) {
-      return res.status(503).json({ ok: false, error: 'webhook_not_configured' });
+      return void res.status(503).json({ ok: false, error: 'webhook_not_configured', requestId: res.locals.requestId });
     }
     if (typeof signature !== 'string' ||
         !verifyMercadoPagoSignature(signature, requestId, resourceId, deps.mercadoPagoWebhookSecret)) {
-      return res.status(401).json({ ok: false, error: 'invalid_signature' });
+      return void res.status(401).json({ ok: false, error: 'invalid_signature', requestId: res.locals.requestId });
     }
 
     try {
       let payment: Record<string, unknown> | null = null;
       if (resourceType === 'payment') {
         if (!/^\d+$/.test(resourceId)) {
-          return res.status(400).json({ ok: false, error: 'invalid_payment_id' });
+          return void res.status(400).json({ ok: false, error: 'invalid_payment_id', requestId: res.locals.requestId });
         }
         if (!deps.mercadoPagoAccessToken) {
-          return res.status(503).json({ ok: false, error: 'payment_lookup_not_configured' });
+          return void res.status(503).json({ ok: false, error: 'payment_lookup_not_configured', requestId: res.locals.requestId });
         }
-        const upstream = await doFetch(
-          `https://api.mercadopago.com/v1/payments/${encodeURIComponent(resourceId)}`,
-          { headers: { Authorization: `Bearer ${deps.mercadoPagoAccessToken}` } },
-        );
-        if (!upstream.ok) return res.status(502).json({ ok: false, error: 'payment_lookup_failed' });
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+        let upstream: Response;
+        try {
+          upstream = await doFetch(
+            \`https://api.mercadopago.com/v1/payments/\${encodeURIComponent(resourceId)}\`,
+            {
+              headers: {
+                Authorization: \`Bearer \${deps.mercadoPagoAccessToken}\`,
+                Accept: 'application/json',
+              },
+              signal: controller.signal,
+            },
+          );
+        } finally {
+          clearTimeout(timer);
+        }
+        if (!upstream.ok) {
+          logSafely(logger, {
+            level: 'warn',
+            event: 'mercadopago.lookup_failed',
+            requestId: res.locals.requestId,
+            upstreamStatus: upstream.status,
+          });
+          return void res.status(502).json({ ok: false, error: 'payment_lookup_failed', requestId: res.locals.requestId });
+        }
         const resource = await upstream.json() as Record<string, unknown>;
         if (String(resource.id ?? '') !== resourceId) {
-          return res.status(502).json({ ok: false, error: 'payment_id_mismatch' });
+          return void res.status(502).json({ ok: false, error: 'payment_id_mismatch', requestId: res.locals.requestId });
         }
         payment = {
           id: resource.id,
@@ -352,8 +529,7 @@ export function createApp(deps: AppDeps): express.Express {
         };
       }
 
-      const sb = createServiceClient();
-      const { error } = await sb.from('mercadopago_webhook_events').insert({
+      const { error } = await serviceClient().from('mercadopago_webhook_events').insert({
         request_id: requestId,
         resource_type: resourceType || 'unknown',
         resource_id: resourceId,
@@ -368,23 +544,50 @@ export function createApp(deps: AppDeps): express.Express {
         processing_status: payment ? 'verified_unmapped' : 'verified_unhandled',
       });
       if (error?.code === '23505') {
-        return res.status(200).json({ ok: true, duplicate: true });
+        return void res.status(200).json({ ok: true, duplicate: true });
       }
-      if (error) return res.status(503).json({ ok: false, error: 'webhook_persistence_failed' });
-      return res.status(200).json({
+      if (error) throw new Error('WEBHOOK_PERSISTENCE_FAILED');
+      return void res.status(200).json({
         ok: true,
         stored: true,
         processing: payment ? 'verified_unmapped' : 'verified_unhandled',
       });
     } catch {
-      return res.status(503).json({ ok: false, error: 'webhook_temporarily_unavailable' });
+      logSafely(logger, {
+        level: 'error',
+        event: 'mercadopago.webhook_processing_failed',
+        requestId: res.locals.requestId,
+      });
+      return void res.status(503).json({ ok: false, error: 'webhook_temporarily_unavailable', requestId: res.locals.requestId });
     }
   });
 
-  // Handler final: nunca stack ni mensajes internos.
+  app.use((_req: Request, res: Response) => {
+    res.status(404).json({ error: 'not_found', requestId: res.locals.requestId });
+  });
+
+  // Parser errors preserve client semantics (400/413). Internal errors are
+  // logged by class only; messages and stack traces may carry credentials/PII.
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    console.error('[api]', err instanceof Error ? err.message : err);
-    if (!res.headersSent) res.status(500).json({ error: 'internal' });
+    const candidate = err as { status?: unknown; type?: unknown; name?: unknown };
+    const status = typeof candidate?.status === 'number' ? candidate.status : 500;
+    const safeStatus = status === 400 || status === 413 ? status : 500;
+    const errorCode = safeStatus === 400
+      ? 'invalid_json'
+      : safeStatus === 413
+        ? 'payload_too_large'
+        : 'internal';
+    if (safeStatus === 500) {
+      logSafely(logger, {
+        level: 'error',
+        event: 'http.unhandled_error',
+        requestId: res.locals.requestId,
+        errorType: typeof candidate?.name === 'string' ? candidate.name.slice(0, 80) : 'unknown',
+      });
+    }
+    if (!res.headersSent) {
+      res.status(safeStatus).json({ error: errorCode, requestId: res.locals.requestId });
+    }
   });
 
   return app;
