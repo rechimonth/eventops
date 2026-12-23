@@ -112,6 +112,38 @@ El APK queda publicado como artefacto de build en Expo EAS. Esta automatización
 
 El preflight local se ejecuta con `npm run preflight:staging`; sus casos de seguridad se prueban con `npm run test:staging-preflight`. El modo `--require-live` se ejecuta dentro de `eas env:exec preview`, de modo que valida los valores realmente configurados en EAS sin imprimirlos.
 
+## Backend API — operación y confiabilidad (etapa 2)
+
+El proceso Express se compila y ejecuta de forma independiente de Expo:
+
+```bash
+npm run build:server
+npm run start:server
+```
+
+También se puede desplegar como contenedor:
+
+```bash
+docker build -t eventops-backend .
+docker run --rm -p 8787:8787 --env-file .env eventops-backend
+```
+
+El `Dockerfile` usa Node 22, una build multi-stage, dependencias de producción solamente en la imagen final y usuario no root. El contenedor escucha en `0.0.0.0:$PORT` (por defecto 8787).
+
+**Health probes**
+- `GET /health/live`: comprueba que el proceso responde; no depende de Supabase.
+- `GET /health/ready`: comprueba conectividad y la función `backend_healthcheck()` de Supabase. Requiere aplicar `0020_backend_reliability.sql`.
+
+**Rate limiting compartido.** Las rutas AI limitan 10 solicitudes/minuto por IP y bucket; RSVP limita 20/minuto. El contador es atómico en PostgreSQL (`private.api_rate_limits`) mediante `consume_api_rate_limit()`, por lo que se comparte entre réplicas y reinicios. La clave de cliente se guarda como HMAC-SHA256; no se almacena la IP en la tabla. Si Supabase no está disponible, la API responde 503 (`rate_limit_unavailable`) en vez de desactivar el límite. La migración también agrega `prune_api_rate_limits()`; debe invocarse desde un scheduler diario si se habilita el servicio de forma sostenida. La limpieza no se ejecuta en cada request.
+
+**Proxy y seguridad.** `TRUST_PROXY_HOPS` es 0 por defecto. Solo debe ajustarse al número exacto de proxies confiables que sobrescriben `X-Forwarded-For`; configurarlo mal permite falsificar la IP que usa el rate limiter. `RATE_LIMIT_HASH_SECRET` es opcional, pero en despliegues duraderos conviene configurar un secreto aleatorio propio de al menos 32 bytes para mantener las claves estables aunque se rote la service-role key.
+
+**Observabilidad y shutdown.** Cada request recibe o genera `X-Request-Id`; los logs JSON incluyen método, ruta sin query, estado y duración. No registran cuerpo, IP, query string ni credenciales. Los errores internos se registran por clase/categoría, nunca por mensaje o stack. `SIGTERM`/`SIGINT` detienen la aceptación y esperan hasta 10 segundos antes de cerrar conexiones pendientes. Las llamadas a Groq, DuckDuckGo y Mercado Pago tienen timeout propio.
+
+**Mercado Pago.** La consulta de pago tiene timeout de 8 segundos y los eventos siguen persistidos de forma idempotente. La verificación y el almacenamiento no conceden entitlements: se mantienen como `verified_unmapped` hasta que se implemente y pruebe el vínculo producto/tenant/suscripción.
+
+Variables adicionales de backend: `TRUST_PROXY_HOPS` y `RATE_LIMIT_HASH_SECRET`. Mantener `SUPABASE_SERVICE_ROLE_KEY`, `MERCADOPAGO_ACCESS_TOKEN`, `MERCADOPAGO_WEBHOOK_SECRET` y `GROQ_API_KEY` exclusivamente en el entorno del servidor; nunca usar prefijo `EXPO_PUBLIC_` ni incluirlos en la app móvil.
+
 ## Estado de lanzamiento
 
 Esta rama es una candidata de integración, no una versión de producción. Antes de publicar: configurar un EAS projectId real y `EXPO_TOKEN`, compilar Android con `EXPO_PUBLIC_USE_MOCKS=false`, aplicar migraciones en Supabase staging, validar dos tenants y roles reales, y revisar la política de cifrado para web. El webhook de Mercado Pago almacena notificaciones verificadas como `verified_unmapped`; no concede suscripciones ni acceso hasta completar el mapeo de producto/tenant. Las migraciones `0018` y `0019` normalizan alícuotas de IVA a fracciones y eliminan PII/capabilities de la bitácora histórica y futura.
