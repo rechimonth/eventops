@@ -210,7 +210,7 @@ export function validateLocalBackupPayload(
     }
   }
 
-  for (const key of ['lastPulledAt', 'lastPulledSchemaVersion']) {
+  for (const key of ['lastPulledAt', 'lastPulledSchemaVersion'] as const) {
     const value = payload.syncMetadata[key];
     if (value !== null && typeof value !== 'string') fail('metadata de sincronización inválida');
     if (typeof value === 'string' && !/^\d+$/.test(value)) fail('metadata de sincronización inválida');
