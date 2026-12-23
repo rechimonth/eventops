@@ -11,19 +11,31 @@ export function isValidInviteSlug(value: unknown): value is string {
   return typeof value === 'string' && SLUG_RE.test(value);
 }
 
-function fallbackHex(): string {
-  const hex = '0123456789abcdef';
-  let out = '';
-  for (let i = 0; i < 32; i++) out += hex[Math.floor(Math.random() * 16)];
-  return out;
+function secureRandomBytes(length: number): Uint8Array {
+  const cryptoObject = (globalThis as { crypto?: Crypto }).crypto;
+  try {
+    if (typeof cryptoObject?.getRandomValues === 'function') {
+      return cryptoObject.getRandomValues(new Uint8Array(length));
+    }
+  } catch {
+    // Try the Expo native CSPRNG below. Never downgrade to Math.random.
+  }
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const expoCrypto = require('expo-crypto') as { getRandomBytes?: (size: number) => Uint8Array };
+    if (typeof expoCrypto?.getRandomBytes === 'function') {
+      return expoCrypto.getRandomBytes(length);
+    }
+  } catch {
+    // Fail closed below when neither source is available.
+  }
+
+  throw new Error('No hay un generador criptográfico seguro disponible para crear la invitación');
 }
 
 /** 128 bits aleatorios en hex, sin guiones: URL-safe y dentro del formato 0009. */
 export function generateInviteSlug(): string {
-  const c = (globalThis as { crypto?: Crypto }).crypto;
-  if (c?.getRandomValues) {
-    const bytes = c.getRandomValues(new Uint8Array(16));
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  }
-  return fallbackHex();
+  const bytes = secureRandomBytes(16);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
