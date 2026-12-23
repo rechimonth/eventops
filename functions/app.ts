@@ -302,12 +302,11 @@ export function createApp(deps: AppDeps): express.Express {
   app.post('/webhooks/mercadopago', async (req: Request, res: Response) => {
     const signature = req.headers['x-signature'];
     const requestId = req.headers['x-request-id'];
+    // Mercado Pago signs data.id from the query string. Do not substitute
+    // req.body.data.id: the verification manifest must use the signed URL value.
     const queryId = req.query['data.id'];
-    const bodyId = (req.body as { data?: { id?: unknown } } | undefined)?.data?.id;
-    const resourceId = typeof queryId === 'string'
-      ? queryId
-      : typeof bodyId === 'string' || typeof bodyId === 'number' ? String(bodyId) : '';
-    const resourceType = String((req.body as any)?.type ?? req.query.topic ?? '');
+    const resourceId = typeof queryId === 'string' ? queryId : '';
+    const resourceType = String((req.body as any)?.type ?? req.query.type ?? req.query.topic ?? '');
 
     if (typeof requestId !== 'string' || requestId.length < 1 || requestId.length > 200) {
       return res.status(400).json({ ok: false, error: 'missing_request_id' });
