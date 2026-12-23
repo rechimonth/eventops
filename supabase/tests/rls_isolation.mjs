@@ -991,7 +991,7 @@ try {
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0002..0018 can be applied twice (idempotent)');
+ok(idempotent, '0002..0019 can be applied twice (idempotent)');
 
 await db.close();
 
