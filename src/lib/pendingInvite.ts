@@ -10,6 +10,7 @@
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { isValidInviteToken } from './invitations';
+import { withLocalStorageMutation } from '../db/localMaintenance';
 
 export const PENDING_INVITE_KEY = '@eventops/pending-invite';
 // Más corto que la vigencia de la invitación (14 días): si alguien no completa
@@ -67,7 +68,7 @@ export async function rememberPendingInvite(
   const raw = serializePendingInvite(token, now);
   if (!raw) return false;
   try {
-    await AsyncStorage.setItem(PENDING_INVITE_KEY, raw);
+    await withLocalStorageMutation(() => AsyncStorage.setItem(PENDING_INVITE_KEY, raw));
     return true;
   } catch {
     return false;
@@ -93,7 +94,7 @@ export async function readPendingInvite(now: number = Date.now()): Promise<strin
 /** Borra el token pendiente; un fallo de storage nunca debe romper el login. */
 export async function clearPendingInvite(): Promise<void> {
   try {
-    await AsyncStorage.removeItem(PENDING_INVITE_KEY);
+    await withLocalStorageMutation(() => AsyncStorage.removeItem(PENDING_INVITE_KEY));
   } catch {
     // best effort
   }
