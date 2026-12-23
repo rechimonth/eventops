@@ -76,7 +76,7 @@ begin
   raise notice 'A: no puede actualizar guest de B OK';
 end $$;
 
-do $
+do $rls$
 begin
   begin
     delete from public.guests where id = 'b1000000-0000-0000-0000-000000000001';
@@ -84,7 +84,7 @@ begin
   exception when insufficient_privilege then
     raise notice 'A: DELETE físico denegado por privilegios OK';
   end;
-end $;
+end $rls$;
 
 -- Escritura legítima sobre lo propio + trigger de auditoría (HITO 10:
 -- todas las entidades, no solo guests).
