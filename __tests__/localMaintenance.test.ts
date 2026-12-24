@@ -50,7 +50,7 @@ describe('local maintenance gate', () => {
   });
 
   test('serializes two backup/restore orchestration calls before they enter the sync pause', async () => {
-    let finishFirst!: () => void;
+    let finishFirst: (() => void) | null = null;
     let active = 0;
     let maxActive = 0;
     const order: string[] = [];
@@ -74,12 +74,15 @@ describe('local maintenance gate', () => {
       active -= 1;
     });
 
-    await Promise.resolve();
-    expect(order).toEqual(['first:start']);
-    expect(maxActive).toBe(1);
+    try {
+      await Promise.resolve();
+      expect(order).toEqual(['first:start']);
+      expect(maxActive).toBe(1);
+    } finally {
+      finishFirst?.();
+      await Promise.all([first, second]);
+    }
 
-    finishFirst();
-    await Promise.all([first, second]);
     expect(order).toEqual(['first:start', 'first:end', 'second:start', 'second:end']);
     expect(maxActive).toBe(1);
   });
