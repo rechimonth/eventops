@@ -5,6 +5,27 @@
  * operación lógica. Las escrituras de colas entran por este gate; un mantenimiento
  * exclusivo espera a que terminen y bloquea nuevas escrituras hasta liberarse.
  */
+let exclusiveWorkTail: Promise<void> = Promise.resolve();
+
+/**
+ * Serializes higher-level backup/restore orchestration before it pauses sync.
+ * The queue is separate from the storage gate: callers wait here first, then
+ * pause the sync loop and acquire the exclusive storage lock without allowing
+ * a rejected second caller to resume another caller's loop.
+ */
+export async function serializeLocalMaintenance<T>(work: () => Promise<T>): Promise<T> {
+  const previous = exclusiveWorkTail;
+  let releaseTicket!: () => void;
+  const ticket = new Promise<void>((resolve) => { releaseTicket = resolve; });
+  exclusiveWorkTail = previous.then(() => ticket, () => ticket);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    releaseTicket();
+  }
+}
+
 let maintenanceActive = false;
 let maintenancePromise: Promise<void> | null = null;
 let releaseMaintenance: (() => void) | null = null;
