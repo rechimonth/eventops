@@ -145,6 +145,15 @@ describe('formato cifrado de backup local', () => {
     expect(() => validateLocalBackupPayload(candidate, options)).toThrow(/no pertenece al usuario/);
   });
 
+  test('rechaza cachés de colaboradores de eventos ausentes del backup', () => {
+    const candidate = payload();
+    candidate.asyncStorage['@eventops/members-cache/foreign-event'] =
+      JSON.stringify({ v: 1, savedAt: Date.now(), members: [] });
+    candidate.counts.asyncStorageKeys += 1;
+    expect(() => validateLocalBackupPayload(candidate, options))
+      .toThrow(/caché de colaboradores referencia un evento ausente/);
+  });
+
   test('rechaza una versión de esquema diferente', () => {
     const candidate = payload();
     candidate.schemaVersion = 6;
