@@ -258,6 +258,21 @@ async function withExclusiveLocalMaintenance<T>(work: () => Promise<T>): Promise
   }
 }
 
+/**
+ * The recovery code is a device-master secret. Only an account that owns
+ * every local event may export it through the backup UI; restore remains
+ * available to the same owner even on a clean device with no local events.
+ */
+export async function exportLocalBackupRecoveryCode(): Promise<string> {
+  const userId = await currentAuthenticatedUserId();
+  const { database } = await import('./database');
+  const events = await database.get('events').query().fetch() as unknown as Array<{ ownerId?: string }>;
+  if (events.length === 0 || events.some((event) => event.ownerId !== userId)) {
+    throw new Error('Solo el propietario de todos los eventos locales puede exportar el código de recuperación.');
+  }
+  return exportFieldEncryptionRecoveryCode();
+}
+
 export async function createLocalBackup(): Promise<LocalBackupResult> {
   const userId = await currentAuthenticatedUserId();
   const { database } = await import('./database');
