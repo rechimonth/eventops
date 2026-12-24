@@ -285,7 +285,7 @@ export async function withExclusiveLocalMaintenance<T>(work: () => Promise<T>): 
  * every local event may export it through the backup UI; restore remains
  * available to the same owner even on a clean device with no local events.
  */
-async function assertLocalEventsOwnedBy(db: Database, userId: string): Promise<void> {
+export async function assertLocalEventsOwnedBy(db: Database, userId: string): Promise<void> {
   const collection = db.get('events');
   const liveEvents = await collection.query().fetch() as unknown as Array<{ ownerId?: string }>;
   const deletedEventIds = await (db.adapter as typeof db.adapter & {
