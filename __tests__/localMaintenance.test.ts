@@ -1,6 +1,7 @@
 import {
   acquireLocalMaintenance,
   resetLocalMaintenanceForTests,
+  serializeLocalMaintenance,
   withLocalStorageMutation,
 } from '../src/db/localMaintenance';
 
@@ -46,6 +47,41 @@ describe('local maintenance gate', () => {
     release();
     release();
     await expect(withLocalStorageMutation(async () => 'ok')).resolves.toBe('ok');
+  });
+
+  test('serializes two backup/restore orchestration calls before they enter the sync pause', async () => {
+    let finishFirst!: () => void;
+    let active = 0;
+    let maxActive = 0;
+    const order: string[] = [];
+
+    const first = serializeLocalMaintenance(async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      order.push('first:start');
+      await new Promise<void>((resolve) => { finishFirst = resolve; });
+      order.push('first:end');
+      active -= 1;
+    });
+
+    await Promise.resolve();
+    const second = serializeLocalMaintenance(async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      order.push('second:start');
+      await Promise.resolve();
+      order.push('second:end');
+      active -= 1;
+    });
+
+    await Promise.resolve();
+    expect(order).toEqual(['first:start']);
+    expect(maxActive).toBe(1);
+
+    finishFirst();
+    await Promise.all([first, second]);
+    expect(order).toEqual(['first:start', 'first:end', 'second:start', 'second:end']);
+    expect(maxActive).toBe(1);
   });
 
   test('rejects a second concurrent exclusive maintenance owner', async () => {
