@@ -173,6 +173,8 @@ El flujo integrado está disponible desde **Backup / restauración local** en el
 - Usuario diferente o evento con otro `owner_id`: debe rechazarse.
 - Versión de schema distinta: debe rechazarse sin adaptación implícita.
 - Referencias huérfanas, tombstones inconsistentes, PII en claro o claves AsyncStorage no permitidas: debe rechazarse.
+- Retry `upsert` para un registro ausente o ya eliminado, `soft-delete` sin tombstone correspondiente, retry para `audit_logs` o caché de miembros de un evento ausente: debe rechazarse antes de reemplazar el almacenamiento.
+- Cambiar la fecha externa del contenedor sin modificar el documento autenticado: debe rechazarse por inconsistencia de metadata.
 - Escritura fallida de SQLite o AsyncStorage: debe intentar revertir ambas capas y comunicar claramente si la reversión también falla.
 
 La copia es lógica y local. No sube datos a Supabase, no incluye tokens de auth ni medios remotos y exige coincidencia exacta de schema. Los límites de tamaño son 20 MiB de contenido JSON y 30 MiB de contenedor.
@@ -207,7 +209,9 @@ Completar con información no sensible:
 | Código correcto restaura clave | Cubierto por CI; hardware pendiente | Sobre GCM autenticado |
 | Código incorrecto no modifica SecureStore | Cubierto por CI; hardware pendiente | Entrada no escrita |
 | Exportar backup lógico cifrado | Cubierto por CI; hardware pendiente | `.eobak` autenticado |
-| Round-trip SQLite/tombstones/cursor | Cubierto por CI con LokiJS; SQLite nativo pendiente | Conteos y filas |
+| Round-trip WatermelonDB/tombstones/cursor | Cubierto por CI con LokiJS; SQLite nativo pendiente | Conteos y filas |
+| Retry upsert/soft-delete corresponde a filas/tombstones | Cubierto por CI; hardware pendiente | IDs y estados |
+| Cachés de miembros limitadas a eventos exportados | Cubierto por CI; hardware pendiente | Event IDs de cache |
 | Restauración real Android entre dispositivos | Pendiente | Dos dispositivos / build / evidencia |
 | Sincronización posterior a la restauración | Pendiente | Estado remoto en staging |
 
