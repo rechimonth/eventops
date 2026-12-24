@@ -178,6 +178,26 @@ const backfilled = (
 ).rows;
 ok(backfilled[0].u === backfilled[0].c, 'HITO 41: 0015 backfills updated_at from created_at');
 
+// HITO 57: fila de auditoría HISTÓRICA (pre-0016) con una capacidad en claro,
+// para probar el scrub. Debe quedar sin `invite_slug` tras aplicar la migración.
+const legacyCapAudit = randomUUID();
+await db.query(
+  `insert into public.audit_logs (id, event_id, actor, action, entity, entity_id, diff)
+   values ($1, $2, 'legacy', 'UPDATE', 'guests', 'g-legacy',
+           jsonb_build_object('old', jsonb_build_object('invite_slug', 'leak-old'),
+                              'new', jsonb_build_object('invite_slug', 'leak-new')))`,
+  [legacyCapAudit, legacyEvent],
+);
+await db.exec(readSql('supabase/migrations/0016_redact_audit_capabilities.sql'));
+
+const scrubbed = (
+  await db.query('select diff from public.audit_logs where id = $1', [legacyCapAudit])
+).rows[0].diff;
+ok(
+  !('invite_slug' in (scrubbed.new ?? {})) && !('invite_slug' in (scrubbed.old ?? {})),
+  'HITO 57: 0016 scrubs historical invite_slug from the audit diff',
+);
+
 async function as(role, userId, fn, email) {
   await db.exec('reset role');
   const claims = userId
@@ -470,6 +490,64 @@ const actorRows = await db.query(
 ok(
   actorRows.rows.length >= 1 && actorRows.rows.every((r) => r.actor === A),
   'HITO 10: audit actor is the JWT sub',
+);
+
+// ---- HITO 57: la auditoría no filtra capacidades ni PII -------------------
+async function lastAuditDiff(entity, entityId, action) {
+  const r = await db.query(
+    `select diff from public.audit_logs
+      where entity = $1 and entity_id = $2 and action = $3
+      order by created_at desc limit 1`,
+    [entity, entityId, action],
+  );
+  return r.rows[0]?.diff ?? null;
+}
+
+await as('authenticated', A, () => rows(
+  'update public.guests set rsvp_status = $1, phone = $2 where id = $3',
+  ['confirmed', '+5491100000000', gA1],
+));
+await as('authenticated', A, () => rows(
+  'update public.providers set status = $1 where id = $2',
+  ['in_transit', pA1],
+));
+await as('authenticated', A, () => rows(
+  'update public.events set venue = $1 where id = $2',
+  ['Salón Secreto', evA1],
+));
+
+const guestDiff = await lastAuditDiff('guests', gA1, 'UPDATE');
+ok(
+  guestDiff
+    && !('invite_slug' in guestDiff.new)
+    && !('full_name' in guestDiff.new)
+    && !('phone' in guestDiff.new)
+    && !('dietary' in guestDiff.new),
+  'HITO 57: guests audit diff omits invite_slug/full_name/phone/dietary',
+);
+ok(guestDiff && 'rsvp_status' in guestDiff.new,
+  'HITO 57: guests audit diff keeps non-sensitive fields (rsvp_status)');
+
+const provDiff = await lastAuditDiff('providers', pA1, 'UPDATE');
+ok(
+  provDiff && !('qr_token' in provDiff.new) && !('phone' in provDiff.new),
+  'HITO 57: providers audit diff omits qr_token/phone',
+);
+ok(provDiff && 'status' in provDiff.new,
+  'HITO 57: providers audit diff keeps non-sensitive fields (status)');
+
+const eventDiff = await lastAuditDiff('events', evA1, 'UPDATE');
+ok(eventDiff && !('venue' in eventDiff.new),
+  'HITO 57: events audit diff omits venue');
+ok(eventDiff && 'name' in eventDiff.new,
+  'HITO 57: events audit diff keeps non-sensitive fields (name)');
+
+// El redactor no es una API del cliente: sólo lo llama el trigger.
+await denied(
+  () => as('authenticated', A, () => rows(
+    `select public.redact_audit_row('guests', '{"invite_slug":"x"}'::jsonb)`,
+  )),
+  'HITO 57: authenticated cannot execute redact_audit_row',
 );
 
 // ---- service_role keeps full access for the backend RSVP path -------------
@@ -924,10 +1002,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0013_event_invitations.sql'));
   await db.exec(readSql('supabase/migrations/0014_provider_dependency_tenant_guard.sql'));
   await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
+  await db.exec(readSql('supabase/migrations/0016_redact_audit_capabilities.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0015 can be applied twice (idempotent)');
+ok(idempotent, '0003..0016 can be applied twice (idempotent)');
 
 await db.close();
 

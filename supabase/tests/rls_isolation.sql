@@ -651,6 +651,67 @@ begin
   raise notice 'A: depends_on no cruza de inquilino OK';
 end $$;
 
+-- ===========================================================================
+-- HITO 57: la auditoría no filtra capacidades ni PII (0016)
+-- ===========================================================================
+-- Dentro de una transacción `now()` es constante, así que no se busca "la
+-- última" fila: se afirma sobre TODAS las filas de auditoría de cada entidad.
+do $$
+declare leaked int; kept int;
+begin
+  -- guests: ningún diff puede contener invite_slug/full_name/phone/dietary.
+  select count(*) into leaked from public.audit_logs
+   where entity = 'guests'
+     and entity_id = 'a1000000-0000-0000-0000-000000000001'
+     and ( (diff -> 'new') ?| array['invite_slug','full_name','phone','dietary']
+        or (diff -> 'old') ?| array['invite_slug','full_name','phone','dietary'] );
+  if leaked <> 0 then
+    raise exception 'HITO 57: % diffs de guests filtraron capacidades/PII', leaked;
+  end if;
+  select count(*) into kept from public.audit_logs
+   where entity = 'guests'
+     and entity_id = 'a1000000-0000-0000-0000-000000000001'
+     and (diff -> 'new') ? 'rsvp_status';
+  if kept = 0 then
+    raise exception 'HITO 57: la redacción borró campos no sensibles de guests';
+  end if;
+
+  -- providers: ningún diff puede contener qr_token/phone.
+  select count(*) into leaked from public.audit_logs
+   where entity = 'providers'
+     and entity_id = 'a2000000-0000-0000-0000-000000000001'
+     and ( (diff -> 'new') ?| array['qr_token','phone']
+        or (diff -> 'old') ?| array['qr_token','phone'] );
+  if leaked <> 0 then
+    raise exception 'HITO 57: % diffs de providers filtraron capacidades', leaked;
+  end if;
+  select count(*) into kept from public.audit_logs
+   where entity = 'providers'
+     and entity_id = 'a2000000-0000-0000-0000-000000000001'
+     and (diff -> 'new') ? 'status';
+  if kept = 0 then
+    raise exception 'HITO 57: la redacción borró campos no sensibles de providers';
+  end if;
+
+  -- events: ningún diff puede contener venue.
+  select count(*) into leaked from public.audit_logs
+   where entity = 'events'
+     and entity_id = 'a0000000-0000-0000-0000-000000000001'
+     and ( (diff -> 'new') ? 'venue' or (diff -> 'old') ? 'venue' );
+  if leaked <> 0 then
+    raise exception 'HITO 57: % diffs de events filtraron venue', leaked;
+  end if;
+  select count(*) into kept from public.audit_logs
+   where entity = 'events'
+     and entity_id = 'a0000000-0000-0000-0000-000000000001'
+     and (diff -> 'new') ? 'name';
+  if kept = 0 then
+    raise exception 'HITO 57: la redacción borró campos no sensibles de events';
+  end if;
+
+  raise notice 'HITO 57: auditoría redactada OK';
+end $$;
+
 rollback;
 
 \echo 'RLS isolation suite: PASS'

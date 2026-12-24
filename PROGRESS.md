@@ -5254,3 +5254,105 @@ cifrador → no se escribe.
    `test:sync:pg`, `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
 4. Verificación en dispositivo/dev build (background fetch, SecureStore,
    cámara, cifrado en reposo de base, cola y token de invitación).
+
+## HITO 57 — la bitácora de auditoría no filtra capacidades ni PII : COMPLETADO
+
+### Problema (verificado contra el código real)
+
+`0008` generalizó `log_row_change()` y volcó la fila **completa** en
+`audit_logs.diff` (`jsonb_build_object('old', to_jsonb(old), 'new',
+to_jsonb(new))`). Pero `audit_logs` es legible por el **propietario y por los
+colaboradores** del evento (`0003`/`0010`). Eso persistía en claro:
+
+- `guests.invite_slug` — **capacidad**: con el slug, cualquiera hace el RSVP
+  público como ese invitado (`0009`/`0012`).
+- `providers.qr_token` — **capacidad**: con el token se hace el check-in QR de
+  ese proveedor.
+- `guests.full_name/phone/dietary`, `providers.phone`, `events.venue` — **PII**
+  que un `staff` no necesita leer.
+
+Escalada real de privilegio: un `staff` (no dueño) leía la auditoría y extraía
+`invite_slug`/`qr_token` para actuar como invitado o proveedor. Los HITOS 54–56
+sellaron el almacenamiento local; este era el último secreto **del lado del
+servidor** que la auditoría reexponía a otros usuarios del mismo evento.
+
+### Decisión
+
+Migración **aditiva** `0016_redact_audit_capabilities.sql` (portada del 0019 de
+`release/eventops-2026-12-23`, adaptada a nuestro esquema):
+
+1. `public.redact_audit_row(entity, row)` — SQL **IMMUTABLE**, `search_path=''`,
+   quita sólo los campos sensibles por entidad y deja intacto el resto:
+   - `guests`: `full_name`, `phone`, `dietary`, `invite_slug`;
+   - `providers`: `phone`, `qr_token`;
+   - `events`: `venue`.
+2. `revoke ... from public` (+ `anon`/`authenticated` con guarda `pg_roles`): el
+   redactor no es API del cliente; sólo lo llama el trigger.
+3. **Scrub histórico**: `update` de los `diff` ya persistidos (idempotente).
+4. `create or replace log_row_change()`: mismo enrutado de evento y misma
+   atribución de actor; sólo se redacta la carga útil antes de insertar.
+
+El trigger sigue `SECURITY DEFINER`; los clientes no escriben `audit_logs`.
+
+### Archivos
+
+- `supabase/migrations/0016_redact_audit_capabilities.sql` (nuevo).
+- `supabase/tests/rls_isolation.mjs` (+8 aserciones, fixture histórico, re-aplicación idempotente).
+- `supabase/tests/rls_isolation.sql` (+1 bloque `DO` sobre TODAS las filas: `now()` es constante en la transacción, "la última" empataría).
+- `supabase/tests/lww_conflict.mjs`, `supabase/tests/sync_two_users.mjs` (aplican 0016).
+- `scripts/test-rls.sh` (aplica 0016 en PostgreSQL real).
+
+### Verificación ejecutada
+
+- `npm run test:rls` (PGlite, roles+claims reales) → **117/117** (antes 109; +8).
+- `npm run test:rls:pg` (PostgreSQL **17 real**, clúster temporal `initdb`) →
+  **PASS**, con el `NOTICE: HITO 57: auditoría redactada OK`.
+- `npm run test:lww` → **28/28**; `npm run test:sync:pg` → **66/66**.
+- `npm run test:sync:wm` → **8 suites / 77**.
+- `npx jest --forceExit` → **52 suites / 717**; `npx tsc --noEmit` → OK.
+
+Aserciones nuevas (8): scrub histórico; guests omite invite_slug/full_name/
+phone/dietary y conserva rsvp_status; providers omite qr_token/phone y conserva
+status; events omite venue y conserva name; `authenticated` no puede ejecutar
+`redact_audit_row` (42501). El bloque real-PG afirma sobre **todas** las filas
+de cada entidad (no "la última").
+
+### Controles negativos
+
+1. Redactor identidad (`when true then p_row`): fallan exactamente **4**
+   aserciones (scrub histórico, guests omite, providers omite, events omite);
+   las de "conserva campos" y "no ejecutable" siguen verdes. Restaurado; 117/117.
+2. Quitar el bloque de scrub histórico: falla **sólo** el scrub histórico;
+   el resto verde. Restaurado; 117/117.
+3. Redactor identidad en **PostgreSQL real**: `test:rls:pg` aborta con
+   `ERROR: HITO 57: 3 diffs de guests filtraron capacidades/PII`. Restaurado; PASS.
+
+### Límites honestos
+
+- La redacción quita los campos del `diff`; **no** impide que el trigger se
+  dispare ni cambia el volumen de filas. Un cambio de `guests` sigue siendo
+  auditable (quién/cuándo/acción), sólo no el valor de la capacidad.
+- `events.venue` se redacta por paridad con la rama `release`; un miembro ya
+  puede leer `venue` de la tabla `events` por RLS, así que esto es defensa en
+  profundidad de la *bitácora*, no un cierre de acceso a `events`.
+- El scrub histórico sólo cubre `guests`/`providers`/`events` (las entidades con
+  capacidades/PII). `budget_items`/`timeline_nodes` no tenían campos sensibles.
+- No se probó contra Supabase productivo (sigue pendiente aplicar `0003..0016`
+  en staging). La evidencia es PGlite + PostgreSQL 17 local, no Supabase.
+- La rama `release/eventops-2026-12-23` **no** se integró: no tiene base común
+  con esta rama y **borra** los HITOS 45–56. Este hito sólo porta su migración
+  `0019` (redacción) de forma aislada y aditiva.
+
+### Pendientes (actualizados, en orden)
+
+1. Portar aisladamente `0017_no_client_hard_deletes` (revocar `DELETE` a
+   clientes; la app ya propaga tombstones). Requiere actualizar las aserciones
+   que hoy esperan que el dueño **pueda** borrar (`rls_isolation.mjs:377,462`,
+   `.sql`) a "el dueño tampoco borra en físico; propaga `is_deleted`".
+2. Integrar/portar selectivamente `release`: `0018` (tax_rate fracción),
+   `0020` (rate-limit atómico), `0021` (RPC RSVP por slug), `functions/*`
+   endurecido, `scripts/staging-preflight.mjs`.
+3. Supabase staging: aplicar `0003..0016`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+4. Verificación en dispositivo/dev build (background fetch, SecureStore,
+   cámara, cifrado en reposo).
