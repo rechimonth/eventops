@@ -226,8 +226,14 @@ describe('normalización cifrada de colas durante backup', () => {
     const existingSealed = sealForTable('guests', { full_name: 'Ya cifrado' });
     const queues: Record<string, string> = {
       '@eventops/retry-queue': JSON.stringify([
-        { id: 'retry-1', table: 'guests', payload: { full_name: 'Ana Pérez' } },
-        { id: 'retry-2', table: 'guests', payload: existingSealed },
+        {
+          id: 'retry-1', table: 'guests', op: 'upsert', attempts: 0,
+          nextRetryAt: 1766500000000, payload: { full_name: 'Ana Pérez' },
+        },
+        {
+          id: 'retry-2', table: 'guests', op: 'upsert', attempts: 1,
+          nextRetryAt: 1766500001000, payload: existingSealed,
+        },
       ]),
       '@eventops/retry-dead-letter': JSON.stringify([]),
       '@eventops/members-outbox': JSON.stringify({ v: 1, ops: [{ eventId: 'event-1', role: 'staff' }] }),
@@ -247,6 +253,17 @@ describe('normalización cifrada de colas durante backup', () => {
     expect(cipher.open(outbox.__eventops_sealed, aadFor('event_members', 'payload')))
       .toBe(JSON.stringify({ v: 1, ops: [{ eventId: 'event-1', role: 'staff' }] }));
     expect(JSON.parse(queues['@eventops/retry-dead-letter'])).toEqual([]);
+  });
+
+  test('rechaza operaciones de retry incompletas antes de escribir un backup', () => {
+    const queues = {
+      '@eventops/retry-queue': JSON.stringify([
+        { id: 'retry-1', table: 'guests', payload: { full_name: 'Ana Pérez' } },
+      ]),
+    };
+    expect(() => sealOfflineQueueSnapshots(queues, (table, payload) => ({
+      __eventops_sealed: cipher.seal(JSON.stringify(payload), aadFor(table, 'payload')),
+    }))).toThrow(/registro incompleto/);
   });
 
   test('rechaza una cola offline dañada antes de escribir un backup o reemplazar el dispositivo', () => {
