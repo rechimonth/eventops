@@ -5773,3 +5773,114 @@ invitados; `0003..0020` re-aplica sin error.
 4. Outbox de miembros cifrado sin pérdida de intenciones; verificación en
    dispositivo/dev build (background fetch, SecureStore, cámara, cifrado).
 
+
+## HITO 62 — Poda programada del limitador (pg_cron) y retención documentada: COMPLETADO
+
+### Problema
+
+`prune_api_rate_limits` (0019) existía pero **nadie la invocaba**: la tabla
+`private.api_rate_limits` crecía sin techo en producción y la retención no
+estaba fijada ni documentada. No había job en ningún entorno.
+
+### Cambios
+
+1. `supabase/migrations/0021_schedule_rate_limit_prune.sql` (nuevo, aditivo; no
+   toca 0002..0020):
+   - `public.ensure_rate_limit_prune_job(p_retention_seconds integer default
+     172800, p_schedule text default '*/15 * * * *')` → `text`, con valores
+     `'scheduled'` / `'pg_cron_unavailable'`.
+   - `security definer`, `set search_path = pg_catalog, public`; valida la
+     retención (1 h … 30 días, `22023`) y la forma del cron (5 o 6 campos, sólo
+     `[0-9*/, -]`), así que `'* * * * *; drop table x'` se rechaza.
+   - Detecta la API antes de usarla (`to_regclass('cron.job')`,
+     `to_regprocedure('cron.schedule(text,text,text)')`): sin pg_cron devuelve
+     `pg_cron_unavailable` en lugar de romper la migración.
+   - Idempotente: consulta `cron.job` por `jobname` y hace `cron.unschedule`
+     **sólo si existe** (en pg_cron, unschedule de un job inexistente lanza
+     error), luego `cron.schedule`. Todo con SQL dinámico y `%L`; el comando se
+     arma con `format` a partir de un entero ya validado.
+   - `revoke all ... from public, anon, authenticated, service_role`: programar
+     jobs es capacidad de operador, no de la app ni del backend.
+   - Bloque `do` final: registra el job al aplicar la migración, captura
+     `insufficient_privilege` → `permission_denied` y avisa por `NOTICE`.
+   - Retención operativa documentada en el encabezado: **48 h**, cada **15 min**.
+2. `supabase/tests/prune_schedule.mjs` (nuevo, `npm run test:prune`): 22
+   aserciones sobre PostgreSQL real (PGlite).
+3. `package.json` (`test:prune`), `.github/workflows/build.yml` (step en
+   `verify`), `scripts/test-rls.sh` y `supabase/tests/rls_isolation.mjs`
+   (aplican `0021`; el replay idempotente pasa a ser `0003..0021`).
+4. `README.md`: sección "Retención del limitador y poda programada" + fila en la
+   tabla de scripts.
+
+### Archivos
+
+- `supabase/migrations/0021_schedule_rate_limit_prune.sql` (nuevo).
+- `supabase/tests/prune_schedule.mjs` (nuevo).
+- `package.json`, `.github/workflows/build.yml`, `scripts/test-rls.sh`,
+  `supabase/tests/rls_isolation.mjs`, `README.md`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest --forceExit` → **54 suites / 746 tests**.
+- `npm run test:logic` → **46 suites / 669 tests**.
+- `npm run test:rls` → **161/161** (antes 161; sin cambios).
+- `npm run test:prune` → **22/22** (suite nueva).
+- `npm run test:lww` → **28/28**; `npm run test:sync:pg` → **66/66**.
+- `npm run test:sync:wm` → **8 suites / 77 tests**.
+- `npm run test:rls:pg` → **no ejecutado**: la imagen no trae `psql` ni `initdb`.
+
+Las 22 aserciones cubren: la migración aplica sin pg_cron y reporta
+`pg_cron_unavailable`; `anon`/`authenticated`/`service_role` no tienen
+`EXECUTE` y el rol que migra sí; retención fuera de rango y cron mal formado
+(incluida una inyección) se rechazan con `22023`; con la API de pg_cron
+presente el job se registra con nombre `eventops-prune-api-rate-limits`,
+`*/15 * * * *` y `select public.prune_api_rate_limits(172800)`; re-programar con
+otra retención reemplaza sin duplicar; **el comando registrado se ejecuta de
+verdad** y borra la fila de 49 h conservando la de 47 h; el rol que programa
+puede ejecutar la poda; y re-aplicar `0021` no duplica el job.
+
+### Controles negativos
+
+1. `grant execute ... ensure_rate_limit_prune_job ... to service_role`: falla
+   `no client/backend role can schedule jobs` (`svc_exec: true`), 19/1.
+   Restaurado; 22/22.
+2. Quitar el guard de existencia antes de `cron.unschedule`: 9 fallos
+   (`could not find valid entry for job eventops-prune-api-rate-limits`) y salida
+   distinta de cero. Restaurado; 22/22.
+3. Default de retención a `86400`: falla `job command uses the 48 h retention
+   (got select public.prune_api_rate_limits(86400))`, 19/1. Restaurado; 22/22.
+4. Quitar el guard de pg_cron: `apply error: relation "cron.job" does not exist`
+   y falla `0021 applies in a database without pg_cron`. Restaurado; 22/22.
+
+### Límites honestos
+
+- **pg_cron real nunca se ejecutó.** No existe en PGlite/WASM ni en la imagen
+  `postgres:17` de CI. La API de la extensión (`cron.job`, `cron.schedule`,
+  `cron.unschedule`) se sustituye por un stub con las firmas documentadas y el
+  comportamiento real (nombres de job **no** únicos; unschedule de un job
+  inexistente lanza). Es andamiaje de una extensión externa, no un mock de
+  lógica propia: la función bajo prueba, el SQL que registra, la retención y los
+  privilegios son reales.
+- No se aplicó en Supabase staging/productivo. El job sólo queda agendado
+  cuando `ensure_rate_limit_prune_job()` corre en una base **con** pg_cron.
+- El job de CI `rls-pg` (postgres:17 real, sin pg_cron) ahora cubre el camino
+  "sin extensión": la migración aplica y no falla. `test:rls:pg` local sigue sin
+  poder correrse acá (no hay `psql`).
+- `prune_api_rate_limits` sigue siendo `service_role`-only; el job corre como el
+  rol que lo programó (owner de la función), que sí puede ejecutarla.
+- No hay métrica de filas podadas por ejecución del job: sólo `cron.job` y el
+  `NOTICE` de la migración. Tampoco alerta si el job desaparece.
+- Si Supabase cambia el rol que ejecuta pg_cron, el `EXECUTE` del owner sigue
+  siendo el que habilita la poda; no se otorgó a `service_role` a propósito.
+
+### Pendientes (actualizados, en orden)
+
+1. Supabase staging: aplicar `0003..0021`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww` y HTTP real de `GET/POST /rsvp`, `/members/invite`, `/ai/*`,
+   `/health/ready`.
+2. Conectar una pantalla pública de RSVP a `GET /rsvp/:slug` (cliente).
+3. Outbox de miembros cifrado sin pérdida de intenciones; verificación en
+   dispositivo/dev build (background fetch, SecureStore, cámara, cifrado).
+4. (opcional) Observabilidad del job: alerta si `cron.job` no tiene
+   `eventops-prune-api-limits` o si `cron.job_run_details` acumula fallos.

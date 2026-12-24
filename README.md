@@ -49,6 +49,25 @@ flowchart LR
 
 **Problema 2 — el Wi-Fi del salón falla el día del evento.** Solución offline-first real: WatermelonDB como fuente local, **prohibido el DELETE** (soft delete `is_deleted`), conflictos **Last-Write-Wins** por `updated_at`, y **dead-letter queue con exponential backoff** (3 min · 2ⁿ, 24 intentos). Semáforo en UI: 🟢 Sincronizado · 🟡 Guardado Local · 🔴 Error de Sync. La sesión de Supabase se persiste en AsyncStorage: reiniciar la app no expulsa al usuario (antes GoTrue caía a memoria en React Native y el arranque sin red pedía login).
 
+## Retención del limitador y poda programada
+
+`private.api_rate_limits` guarda un contador por IP y ventana de 60 s. Sin poda crece para siempre, así que la migración `0021_schedule_rate_limit_prune.sql` registra un job de **pg_cron** (`eventops-prune-api-rate-limits`) que ejecuta `select public.prune_api_rate_limits(172800)` **cada 15 minutos**.
+
+| Parámetro | Valor | Por qué |
+|---|---|---|
+| Retención | 48 h (172800 s) | La ventana es de 60 s: 48 h de buckets inactivos sobran para investigar abuso y mantienen la tabla chica |
+| Frecuencia | `*/15 * * * *` | Borrar es barato y no compite con el camino crítico del limitador |
+| Rango admitido | 1 h … 30 días | La función rechaza fuera de rango con `22023` |
+
+`public.ensure_rate_limit_prune_job(retention, schedule)` es **idempotente** (reemplaza el job si ya existe, no duplica) y **solo la ejecuta el rol que migra**: `anon`, `authenticated` y `service_role` no tienen `EXECUTE`. Programar jobs es una capacidad de operador, no de la app.
+
+Sin pg_cron (PGlite/WASM en tests, imágenes `postgres` sin extensiones) la migración **no falla**: detecta la ausencia de la API, devuelve `pg_cron_unavailable` y lo avisa por `NOTICE`. En Supabase, si el job desaparece o querés cambiar la retención, ejecutá desde el SQL Editor:
+
+```sql
+select public.ensure_rate_limit_prune_job();        -- 48 h, cada 15 min
+select public.ensure_rate_limit_prune_job(86400);   -- 24 h
+```
+
 ## Módulos
 
 | Módulo | Qué hace |
@@ -74,6 +93,7 @@ flowchart LR
 | `npm run test:logic` | Jest: lógica pura (budget, gantt, backoff, mapping, LWW, equipo…) |
 | `npm run test:rls` | Aislamiento RLS (PGlite, roles + claims reales) |
 | `npm run test:lww` | Last-Write-Wins aplicado en la base (PGlite) |
+| `npm run test:prune` | Poda programada del limitador: retención 48 h + job de pg_cron |
 | `npm run test:rls:pg` | RLS sobre PostgreSQL real (clúster temporal o `PGHOST`) |
 | `npm run test:sync:pg` | Sync bidireccional con dos usuarios (PGlite + código real) |
 | `npm run test:sync:wm` | Sync con WatermelonDB real (LokiJS) |

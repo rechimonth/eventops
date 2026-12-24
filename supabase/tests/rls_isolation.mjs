@@ -243,6 +243,9 @@ await db.exec(readSql('supabase/migrations/0019_atomic_rate_limit.sql'));
 // HITO 61: lectura pública de una invitación por slug (RPC service_role-only).
 await db.exec(readSql('supabase/migrations/0020_public_invitation_read.sql'));
 
+// HITO 62: poda programada del limitador (no-op sin pg_cron, que es el caso acá).
+await db.exec(readSql('supabase/migrations/0021_schedule_rate_limit_prune.sql'));
+
 const legacyRates = Object.fromEntries(
   (
     await db.query(
@@ -1193,10 +1196,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
   await db.exec(readSql('supabase/migrations/0019_atomic_rate_limit.sql'));
   await db.exec(readSql('supabase/migrations/0020_public_invitation_read.sql'));
+  await db.exec(readSql('supabase/migrations/0021_schedule_rate_limit_prune.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0020 can be applied twice (idempotent)');
+ok(idempotent, '0003..0021 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (
