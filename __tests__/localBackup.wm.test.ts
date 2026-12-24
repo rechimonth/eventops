@@ -14,6 +14,8 @@ import {
   TimelineNodeModel,
 } from '../src/db/models';
 import { aadFor, createFieldCipher, resetFieldCrypto, setFieldCipher } from '../src/db/fieldCrypto';
+import { createEvent } from '../src/db/repository';
+import { acquireLocalMaintenance } from '../src/db/localMaintenance';
 import {
   captureRawSnapshot,
   replaceDatabaseSnapshot,
@@ -164,6 +166,32 @@ describe('backup lógico SQLite + colas locales', () => {
     expect(storage.values.has('@eventops/members-cache/event-1')).toBe(true);
     expect(storage.values.get('@eventops/last-user-id')).toBe(ownerId);
     expect(storage.values.has('@eventops/auth/token')).toBe(true);
+  });
+
+  test('bloquea escrituras normales de WatermelonDB mientras el backup posee exclusividad', async () => {
+    const db = makeDb();
+    const release = await acquireLocalMaintenance();
+    let finished = false;
+    const write = createEvent(db, {
+      ownerId: 'owner-1',
+      name: 'Evento durante backup',
+      eventDate: new Date('2026-12-23T12:00:00.000Z'),
+    }).then(() => { finished = true; });
+
+    try {
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(finished).toBe(false);
+      expect(await db.get<EventModel>('events').query().fetch()).toHaveLength(0);
+    } finally {
+      release();
+    }
+
+    await write;
+    const events = await db.get<EventModel>('events').query().fetch();
+    expect(finished).toBe(true);
+    expect(events).toHaveLength(1);
+    expect(events[0].name).toBe('Evento durante backup');
   });
 
   test('una sustitución del storage elimina cachés no presentes en el backup y conserva las claves de auth', async () => {
