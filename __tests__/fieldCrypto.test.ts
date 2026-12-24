@@ -420,7 +420,7 @@ describe('llave del cifrado en reposo', () => {
       'event_members.payload',
     );
     const snapshot = {
-      tables: {},
+      tables: { events: [{ id: 'event-1' }] },
       deletedRecords: {},
       asyncStorage: {
         '@eventops/retry-queue': JSON.stringify([{
@@ -444,7 +444,7 @@ describe('llave del cifrado en reposo', () => {
     const foreign = createFieldCipher(new Uint8Array(32).fill(0x33), fixedIv)
       .seal(JSON.stringify({ id: 'guest-1' }), 'providers.payload');
     const snapshot = {
-      tables: {},
+      tables: { events: [{ id: 'event-1' }] },
       deletedRecords: {},
       asyncStorage: {
         '@eventops/retry-queue': JSON.stringify([{
@@ -469,7 +469,7 @@ describe('llave del cifrado en reposo', () => {
       'event_members.payload',
     );
     const snapshot = {
-      tables: {},
+      tables: { events: [{ id: 'event-1' }] },
       deletedRecords: {},
       asyncStorage: {
         '@eventops/members-outbox': JSON.stringify({ __eventops_sealed: invalidOutbox }),
