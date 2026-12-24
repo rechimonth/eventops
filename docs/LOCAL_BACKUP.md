@@ -32,6 +32,8 @@ Se incluyen exclusivamente las claves allowlist de `src/db/localTenant.ts` y las
 
 Al crear el backup, los payloads legacy de las colas se normalizan a sobres AES-GCM. La restauración vuelve a cifrar los payloads legacy usando la clave del archivo antes de escribirlos en AsyncStorage. Antes de cualquier reemplazo, EventOps autentica individualmente cada sobre de retry y cada snapshot del outbox con su AAD correspondiente, y valida la estructura de las operaciones y roles de colaboradores.
 
+Cada retry debe apuntar a una fila de la misma tabla incluida en el snapshot: los `upsert` no pueden apuntar a tombstones, los `soft-delete` deben coincidir con un tombstone completo y las filas hijas deben referenciar un evento del mismo backup. `audit_logs` es pull-only y no se permite en las colas de escritura. Las cachés de miembros solo se incluyen si su ID de evento forma parte de las filas/tombstones exportadas; una caché de otro evento se excluye al crear y se rechaza al restaurar.
+
 ## Datos que se excluyen
 
 - Tokens, refresh tokens y credenciales de autenticación.
@@ -88,6 +90,7 @@ El CI automatiza:
 - rechazo de códigos incorrectos y archivos alterados;
 - rechazo de otros usuarios y versiones de schema incompatibles;
 - detección de datos sensibles sin cifrar, claves AsyncStorage fuera de allowlist, IDs duplicados y referencias huérfanas;
+- consistencia retry `upsert`/`soft-delete` con filas y tombstones, exclusión de `audit_logs` y límites de caché por evento;
 - preservación de estados `created/updated/synced`, tombstones completos, cursores y colas;
 - bloqueo de los escritores mientras backup/restauración tiene exclusividad;
 - prueba WatermelonDB de captura y reemplazo lógico con LokiJS.
