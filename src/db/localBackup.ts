@@ -16,6 +16,7 @@ import {
 } from './backupFormat';
 import type { EncryptedDataStore } from './keyRecoveryGuard';
 import { isSealedPayload, sealPayload } from '../sync/queueCrypto';
+import { acquireLocalMaintenance, serializeLocalMaintenance } from './localMaintenance';
 
 const LAST_PULLED_AT_KEY = '__watermelon_last_pulled_at';
 const LAST_PULLED_SCHEMA_VERSION_KEY = '__watermelon_last_pulled_schema_version';
@@ -254,23 +255,11 @@ async function currentAuthenticatedUserId(): Promise<string> {
  * Pauses the app sync loop, headless sync and queue writers before reading or
  * replacing SQLite + AsyncStorage. The caller must return through finally.
  */
-// Serialize maintenance owners before pausing the shared sync loop. Without
-// this queue, a second backup attempt could fail to acquire the gate and then
-// resume the first operation's sync loop from its own finally block.
-let exclusiveMaintenanceTail: Promise<void> = Promise.resolve();
-
 export async function withExclusiveLocalMaintenance<T>(work: () => Promise<T>): Promise<T> {
-  const previous = exclusiveMaintenanceTail;
-  let releaseTicket!: () => void;
-  const ticket = new Promise<void>((resolve) => { releaseTicket = resolve; });
-  exclusiveMaintenanceTail = previous.then(() => ticket, () => ticket);
-  await previous;
-
-  try {
+  return serializeLocalMaintenance(async () => {
     const { getSharedLoop } = await import('../sync/sharedLoop');
     const { pauseFullSyncForLocalMaintenance, resumeFullSyncAfterLocalMaintenance } =
       await import('../sync/syncEngine');
-    const { acquireLocalMaintenance } = await import('./localMaintenance');
 
     const loop = getSharedLoop();
     let loopPaused = false;
@@ -288,9 +277,7 @@ export async function withExclusiveLocalMaintenance<T>(work: () => Promise<T>): 
       if (pausedFullSync) resumeFullSyncAfterLocalMaintenance();
       if (loopPaused) loop.resume();
     }
-  } finally {
-    releaseTicket();
-  }
+  });
 }
 
 /**
