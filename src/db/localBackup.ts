@@ -236,7 +236,7 @@ async function currentAuthenticatedUserId(): Promise<string> {
  * Pauses the app sync loop, headless sync and queue writers before reading or
  * replacing SQLite + AsyncStorage. The caller must return through finally.
  */
-async function withExclusiveLocalMaintenance<T>(work: () => Promise<T>): Promise<T> {
+export async function withExclusiveLocalMaintenance<T>(work: () => Promise<T>): Promise<T> {
   const { getSharedLoop } = await import('../sync/sharedLoop');
   const { pauseFullSyncForLocalMaintenance, resumeFullSyncAfterLocalMaintenance } =
     await import('../sync/syncEngine');
