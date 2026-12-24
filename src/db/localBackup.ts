@@ -314,10 +314,13 @@ async function assertLocalEventsOwnedBy(db: Database, userId: string): Promise<v
 }
 
 export async function exportLocalBackupRecoveryCode(): Promise<string> {
-  const userId = await currentAuthenticatedUserId();
-  const { database } = await import('./database');
-  await assertLocalEventsOwnedBy(database, userId);
-  return exportFieldEncryptionRecoveryCode();
+  const { withLocalStorageMutation } = await import('./localMaintenance');
+  return withLocalStorageMutation(async () => {
+    const userId = await currentAuthenticatedUserId();
+    const { database } = await import('./database');
+    await assertLocalEventsOwnedBy(database, userId);
+    return exportFieldEncryptionRecoveryCode();
+  });
 }
 
 export async function createLocalBackup(): Promise<LocalBackupResult> {
@@ -355,6 +358,10 @@ export async function createLocalBackup(): Promise<LocalBackupResult> {
     const payload = makePayload(snapshot, userId, createdAt);
     validateLocalBackupPayload(payload, validationOptions(userId, database.schema.version));
 
+    const finalUserId = await currentAuthenticatedUserId();
+    if (finalUserId !== userId) {
+      throw new Error('La sesión cambió durante la creación del backup. No se exportó ningún archivo.');
+    }
     const fileContents = createLocalBackupFile(payload, {
       seal: sealPortableBackupPayload,
     });
