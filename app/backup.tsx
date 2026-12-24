@@ -12,8 +12,7 @@ import {
 import { useRouter } from 'expo-router';
 import * as FileSystem from 'expo-file-system';
 import { isMockMode } from '../src/lib/env';
-import { createLocalBackup, restoreLocalBackup } from '../src/db/localBackup';
-import { exportFieldEncryptionRecoveryCode } from '../src/db/keyStore';
+import { createLocalBackup, exportLocalBackupRecoveryCode, restoreLocalBackup } from '../src/db/localBackup';
 
 interface BackupFileEntry {
   uri: string;
@@ -84,7 +83,7 @@ export default function LocalBackupScreen() {
     setMessage(null);
     setBusy(true);
     try {
-      const code = await exportFieldEncryptionRecoveryCode();
+      const code = await exportLocalBackupRecoveryCode();
       setExportedRecoveryCode(code);
       setRecoveryCodeConfirmed(false);
     } catch (cause) {
