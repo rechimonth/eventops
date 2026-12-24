@@ -48,7 +48,8 @@ export function sealOfflineQueueSnapshots(
     if (!Array.isArray(parsed)) {
       throw new Error('La cola offline ' + key + ' no tiene el formato esperado.');
     }
-    const knownTables = new Set<string>(LOCAL_BACKUP_TABLES);
+    // audit_logs is server-side/pull-only and cannot be queued for writes.
+    const knownTables = new Set<string>(['events', 'guests', 'providers', 'budget_items', 'timeline_nodes']);
     const normalized = parsed.map((item) => {
       if (!isPlainRecord(item)) {
         throw new Error('La cola offline ' + key + ' contiene una operación inválida.');
