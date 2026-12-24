@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { useRouter, useSegments } from 'expo-router';
 import { supabase } from '../lib/supabase';
-import { readPendingInvite, resolvePostLoginRoute } from '../lib/pendingInvite';
+import { readPendingInviteState, resolvePostLoginRoute } from '../lib/pendingInvite';
 import { applyTenantTransition, defaultTenantDeps } from '../db/localTenant';
 
 // Auth Flow protegido: Login -> Dashboard (organizador) vs Guest -> Kiosk.
@@ -46,8 +46,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // mandarlo al panel. `resuming` evita dobles navegaciones por el cambio
       // de segmentos que dispara el propio replace.
       resuming.current = true;
-      void readPendingInvite().then((token) => {
-        router.replace(resolvePostLoginRoute(token) as any);
+      void readPendingInviteState().then((state) => {
+        if (state.locked) {
+          // HITO 56: el token sigue cifrado en disco; se informa en vez de
+          // simular que no había invitación. Reabrir el enlace lo recupera.
+          console.warn(
+            '[auth] el token de invitación guardado no se pudo descifrar; se conserva en disco',
+            state.error?.code ?? 'unknown',
+          );
+        }
+        router.replace(resolvePostLoginRoute(state.token) as any);
       });
     }
   }, [session, segments]);

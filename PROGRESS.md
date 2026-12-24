@@ -5103,3 +5103,154 @@ primera escritura posterior la migra; no hay migración explícita ni pérdida.
    `test:sync:pg`, `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
 3. Verificación en dispositivo/dev build (background fetch, SecureStore,
    cámara y cifrado en reposo de base + cola).
+
+## HITO 56 — El token de invitación pendiente queda CIFRADO en reposo: COMPLETADO
+
+### Estado del entorno (ejecución HITO 56)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada de origin: `openhands/eventops-sync-hardening` @ `df8c7aa`
+  (HITOS 1–55 ya commiteados). Se continuó sobre ella; no se creó otra rama ni
+  se reescribió trabajo previo.
+- `node_modules` no existía: una sola instalación acotada,
+  `timeout 420s npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps`
+  → `EXIT=0` (1428 paquetes, 21 s).
+- Línea base **re-verificada antes de tocar código**: `npm run test:logic`
+  43 suites / 626 tests, 0 fallos; `npx tsc --noEmit` OK.
+- Este hito no toca SQL: `test:rls` y `test:lww` se ejecutaron como regresión
+  (sin cambios en migraciones). `test:rls:pg` / `test:sync:pg` no se ejecutaron:
+  este sandbox no trae PostgreSQL y no hay migración nueva que lo justifique.
+
+### Hallazgo de continuidad (importante, verificado)
+
+`origin` tiene una **tercera** rama: `release/eventops-2026-12-23`
+(tip `30fd435`, 2026-12-23 21:05), **posterior** al tip de esta rama
+(`df8c7aa`, 08:07 del mismo día) pero de otra línea de trabajo. Contiene:
+
+- migraciones `0016..0021`: recepción durable e idempotente de webhooks de
+  pago (`mercadopago_webhook_events`, quedan `verified_unmapped`, no modifica
+  suscripciones), `revoke delete` a clientes (`0017`), `tax_rate` canónico en
+  fracción (`0018`), redacción de capacidades/PII en el `diff` de auditoría
+  (`0019`), rate-limit atómico compartido + readiness `service_role` (`0020`),
+  lectura pública de la invitación por slug vía RPC `SECURITY DEFINER` (`0021`);
+- `functions/server.ts` y `functions/app.ts` mucho más endurecidos (validación
+  de configuración al arrancar, `TRUST_PROXY_HOPS`, `RATE_LIMIT_HASH_SECRET`,
+  webhook verificado), más `scripts/smoke-backend-container.sh`,
+  `scripts/staging-preflight.mjs`, `tsconfig.server.json` y pruebas RLS
+  ampliadas.
+
+Esa rama **no** tiene los HITOS 31–55 de la nuestra. No se tocó en este hito:
+integrarla es una operación grande (solapa `0003..0015`, `functions/*` y las
+pruebas) y merece su propio hito. Queda como pendiente #1.
+
+### Problema (verificado contra el código real)
+
+`src/lib/pendingInvite.ts` (HITO 34) guardaba `{ v: 1, token, savedAt }` en
+AsyncStorage en **texto plano**. Ese token no es metadata: es una **capacidad**
+—con una cuenta cualquiera, quien lo tenga acepta la invitación y queda dentro
+del evento— y AsyncStorage **sí** entra en los respaldos del dispositivo (a
+diferencia de SecureStore). Una copia del respaldo entregaba la capacidad. Los
+HITOS 54 y 55 ya habían sellado WatermelonDB y la cola de salida; este era el
+último secreto de AsyncStorage que quedaba abierto.
+
+Además, el lector anterior trataba «no se puede descifrar» como hoy no hay
+nada (`parsePendingInvite` → `null` → `clearPendingInvite()`), así que una llave
+equivocada habría borrado la invitación pendiente en silencio.
+
+### Decisión
+
+Sellar el **token** en el borde de AsyncStorage con el mismo esquema del HITO 54
+(`enc1.*`, AES-256-GCM, llave por dispositivo) y **no borrar nunca** un
+documento que no se puede abrir.
+
+- `src/lib/pendingInviteCrypto.ts` (nuevo, sin RN ni AsyncStorage):
+  `sealInviteToken(token)` (idempotente; identidad sin llave) y
+  `openInviteToken(value)` → `{ token, locked, error }`. AAD =
+  `event_invitations.token`: un `guests.invite_slug` sellado no se acepta como
+  token de invitación. Nunca devuelve el sobre como si fuera el token.
+- `src/lib/pendingInvite.ts`:
+  - el formato persistido sigue siendo `{ v: 1, token, savedAt }`; el **slot**
+    `token` puede contener un sobre (compatibilidad total con lo escrito antes);
+  - `serializeSealedPendingInvite()` es lo que se escribe; si el cifrador falla
+    devuelve `null` y **no se escribe nada** (nunca se degrada a claro);
+  - `openPendingInvite(raw, now)` (puro) devuelve
+    `{ token, savedAt, locked, error }`; distingue «no hay invitación» de «hay
+    una invitación que este dispositivo no puede abrir»;
+  - `readPendingInviteState()` descarta vencido/corrupto como antes, pero
+    **conserva** el documento bloqueado; `readPendingInvite()` sigue devolviendo
+    `string | null` para los llamadores simples;
+  - `parsePendingInvite()` se conserva para documentos en claro.
+- `src/auth/AuthProvider.tsx`: usa el estado y emite un `console.warn` con el
+  código del error cuando está bloqueado, en vez de simular «no había nada».
+- `package.json`: `test:logic` incluye `__tests__/pendingInviteAtRest.test.ts`
+  (CI ya corre `npm run test:logic`).
+
+### Archivos
+
+- `src/lib/pendingInviteCrypto.ts` (nuevo).
+- `src/lib/pendingInvite.ts`, `src/auth/AuthProvider.tsx`,
+  `__tests__/pendingInviteAtRest.test.ts` (nuevo, 14), `package.json`.
+
+### Verificación ejecutada
+
+- `npx jest __tests__/pendingInviteAtRest.test.ts __tests__/pendingInvite.test.ts`
+  → **30/30** (14 nuevos + 16 heredados).
+- `npm run test:logic` → **44 suites / 640 tests**, 0 fallos (antes 43/626).
+- `npm run test:sync:wm` → **8 suites / 77 tests**, 0 fallos.
+- `npm run test:rls` → **109/109**; `npm run test:lww` → **28/28** (regresión de
+  que las migraciones siguen aplicándose; no hay SQL nuevo).
+- `npx tsc --noEmit` → OK.
+
+Los tests nuevos corren contra el mock oficial de AsyncStorage (el borde real de
+escritura/lectura), no contra una función aislada: con llave el disco no
+contiene el token y sí un sobre; ida y vuelta; documento heredado en claro
+legible y re-sellado al escribir; sin llave identidad; llave ajena → `locked`,
+el documento **no se borra** y se recupera al volver la llave; sobre de otra
+columna rechazado; vencido descartado; contenido inválido descartado; fallo del
+cifrador → no se escribe.
+
+### Controles negativos
+
+1. `sealInviteToken` → `return token;` (sin sellar): fallan **7 de 14** (disco
+   en claro, sobre ausente, re-sellado, bloqueo sin llave, llave ajena, fallo
+   del cifrador). Restaurado; 14/14.
+2. Borrar también el documento bloqueado
+   (`if (state.token === null) clearPendingInvite()`): fallan exactamente los
+   **3** tests de bloqueo (sin llave, llave ajena, sobre de otra columna).
+   Restaurado; 14/14.
+
+### Límites honestos
+
+- **Sin llave instalada (web, Expo Go, mocks) el token sigue en claro.** Es el
+  mismo contrato que los HITOS 54/55 y se advierte; el dispositivo real obtiene
+  la llave de SecureStore, pero **eso no se verificó en un dispositivo**.
+- El AAD ata el sobre a la tabla/columna, no al usuario ni al dispositivo: un
+  token movido a otro `device` con la misma llave se abre. La llave ya es por
+  dispositivo, así que el riesgo real es bajo, pero no está atado.
+- `savedAt` viaja en claro (hace falta para aplicar el TTL sin descifrar) y el
+  documento revela que hay una invitación pendiente, no su token.
+- Si el documento queda bloqueado, el usuario **no** vuelve automáticamente a la
+  invitación: se avisa por `console.warn` y debe reabrir el enlace (el token
+  sigue en el correo). No hay UI de «invitación bloqueada»; hacerlo exigiría un
+  estado en la pantalla de login y es un cambio de producto, no de borde.
+- **Se re-evaluó y se bajó de prioridad el cifrado del outbox de miembros**
+  (pendiente #1 del HITO 55): `MemberOp` y `MEMBERS_CACHE` solo guardan
+  `eventId`/`userId` (UUID), rol y `queuedAt`; **no hay PII**. Sellarlo sin un
+  diseño de «blob en cuarentena» (como el de este hito) perdería la única copia
+  de la intención del usuario. Sigue pendiente, por debajo de la integración de
+  la rama `release`.
+
+### Pendientes (actualizados, en orden)
+
+1. **Integrar (o portar selectivamente) `release/eventops-2026-12-23`**:
+   migraciones `0016..0021`, `functions/server.ts`/`app.ts` endurecidos,
+   rate-limit compartido, `scripts/staging-preflight.mjs`,
+   `smoke-backend-container.sh`, `tsconfig.server.json` y las pruebas RLS
+   ampliadas. Hay que resolver el solapamiento con `0003..0015` de esta rama y
+   re-correr `test:rls`, `test:lww`, `test:rls:pg` y `test:sync:pg`.
+2. Outbox de miembros cifrado **sin** pérdida de intenciones: blob cifrado en
+   cuarentena + estado «bloqueado» visible en el panel (baja prioridad: sin PII).
+3. Supabase staging: aplicar `0003..0015`, correr allí `test:rls:pg`,
+   `test:sync:pg`, `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+4. Verificación en dispositivo/dev build (background fetch, SecureStore,
+   cámara, cifrado en reposo de base, cola y token de invitación).
