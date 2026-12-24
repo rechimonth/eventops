@@ -76,13 +76,37 @@ begin
   raise notice 'A: no puede actualizar guest de B OK';
 end $$;
 
+-- HITO 58: el borrado físico no está concedido a ningún cliente. La negativa
+-- es de privilegio (42501), no "0 filas por RLS", y llega antes que la policy.
 do $$
-declare n int;
 begin
-  delete from public.guests where id = 'b1000000-0000-0000-0000-000000000001';
-  get diagnostics n = row_count;
-  if n <> 0 then raise exception 'A borró un guest de B'; end if;
-  raise notice 'A: no puede borrar guest de B OK';
+  begin
+    delete from public.guests where id = 'b1000000-0000-0000-0000-000000000001';
+    raise exception 'A pudo borrar (físicamente) un guest de B';
+  exception when insufficient_privilege then
+    raise notice 'A: borrado físico de guest denegado OK';
+  end;
+
+  begin
+    delete from public.events where id = 'b0000000-0000-0000-0000-000000000001';
+    raise exception 'A pudo borrar (físicamente) el evento de B';
+  exception when insufficient_privilege then
+    raise notice 'A: borrado físico de events denegado OK';
+  end;
+
+  begin
+    delete from public.timeline_nodes where id = 'b4000000-0000-0000-0000-000000000001';
+    raise exception 'A pudo borrar (físicamente) un timeline_node de B';
+  exception when insufficient_privilege then
+    raise notice 'A: borrado físico de timeline_nodes denegado OK';
+  end;
+
+  begin
+    delete from public.audit_logs where event_id = 'a0000000-0000-0000-0000-000000000001';
+    raise exception 'A pudo borrar la bitácora';
+  exception when insufficient_privilege then
+    raise notice 'A: bitácora append-only para clientes OK';
+  end;
 end $$;
 
 -- Escritura legítima sobre lo propio + trigger de auditoría (HITO 10:
@@ -140,10 +164,20 @@ begin
     raise exception 'A: el trigger de auditoría no escribió el UPDATE de events';
   end if;
 
-  delete from public.providers where id = pid;
+  -- HITO 58: la baja del dueño es un tombstone, no un DELETE físico.
+  begin
+    delete from public.providers where id = pid;
+    raise exception 'A borró (físicamente) su propio provider';
+  exception when insufficient_privilege then
+    raise notice 'A: el dueño tampoco borra en físico OK';
+  end;
+
+  update public.providers set is_deleted = true where id = pid;
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'A no pudo marcar su provider como borrado'; end if;
   if not exists (select 1 from public.audit_logs
-                 where entity = 'providers' and entity_id = pid::text and action = 'DELETE') then
-    raise exception 'A: el trigger de auditoría no escribió el DELETE de providers';
+                 where entity = 'providers' and entity_id = pid::text and action = 'UPDATE') then
+    raise exception 'A: el trigger de auditoría no escribió el tombstone de providers';
   end if;
 
   raise notice 'A: escrituras propias + auditoría uniforme OK';
@@ -710,6 +744,42 @@ begin
   end if;
 
   raise notice 'HITO 57: auditoría redactada OK';
+end $$;
+
+-- ===========================================================================
+-- HITO 58: sin privilegio ni policy de borrado para clientes
+-- ===========================================================================
+do $$
+declare n int;
+begin
+  select count(*) into n
+    from pg_policies
+   where schemaname = 'public'
+     and cmd = 'DELETE'
+     and tablename in ('events', 'guests', 'providers', 'budget_items',
+                       'timeline_nodes', 'audit_logs');
+  if n <> 0 then
+    raise exception 'HITO 58: quedan % policies DELETE sobre datos del evento', n;
+  end if;
+
+  if has_table_privilege(current_user, 'public.events', 'DELETE')
+     or has_table_privilege(current_user, 'public.guests', 'DELETE')
+     or has_table_privilege(current_user, 'public.providers', 'DELETE')
+     or has_table_privilege(current_user, 'public.budget_items', 'DELETE')
+     or has_table_privilege(current_user, 'public.timeline_nodes', 'DELETE')
+     or has_table_privilege(current_user, 'public.audit_logs', 'DELETE') then
+    raise exception 'HITO 58: % conserva DELETE sobre datos del evento', current_user;
+  end if;
+
+  -- La plantilla y las invitaciones sí se borran: revocan accesos.
+  if not has_table_privilege(current_user, 'public.event_members', 'DELETE') then
+    raise exception 'HITO 58: se revocó DELETE de event_members (debía seguir)';
+  end if;
+  if not has_table_privilege(current_user, 'public.event_invitations', 'DELETE') then
+    raise exception 'HITO 58: se revocó DELETE de event_invitations (debía seguir)';
+  end if;
+
+  raise notice 'HITO 58: sin borrado físico de datos de evento OK';
 end $$;
 
 rollback;

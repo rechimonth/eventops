@@ -130,6 +130,8 @@ await db.exec(readSql('supabase/migrations/0014_provider_dependency_tenant_guard
 await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
 // HITO 57: redacción de capacidades/PII en la bitácora.
 await db.exec(readSql('supabase/migrations/0016_redact_audit_capabilities.sql'));
+// HITO 58: sin borrado físico para clientes (el sync solo manda tombstones).
+await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 

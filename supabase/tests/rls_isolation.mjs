@@ -198,6 +198,50 @@ ok(
   'HITO 57: 0016 scrubs historical invite_slug from the audit diff',
 );
 
+// HITO 58: los clientes no borran en físico (la baja viaja como tombstone).
+await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
+
+const dataTables = "'events','guests','providers','budget_items','timeline_nodes','audit_logs'";
+const leftoverDeletePolicies = (
+  await db.query(
+    `select tablename, policyname from pg_policies
+      where schemaname = 'public' and cmd = 'DELETE'
+        and tablename in (${dataTables})`,
+  )
+).rows;
+ok(
+  leftoverDeletePolicies.length === 0,
+  `HITO 58: 0017 drops every client DELETE policy on event data (left: ${
+    leftoverDeletePolicies.map((p) => `${p.tablename}.${p.policyname}`).join(', ') || 'none'
+  })`,
+);
+
+const privs = (
+  await db.query(
+    `select has_table_privilege('authenticated', 'public.events', 'DELETE') as auth_events,
+            has_table_privilege('authenticated', 'public.guests', 'DELETE') as auth_guests,
+            has_table_privilege('authenticated', 'public.audit_logs', 'DELETE') as auth_audit,
+            has_table_privilege('service_role', 'public.guests', 'DELETE') as svc_guests`,
+  )
+).rows[0];
+ok(
+  privs.auth_events === false && privs.auth_guests === false && privs.auth_audit === false,
+  'HITO 58: authenticated has no DELETE privilege on event data',
+);
+ok(privs.svc_guests === true, 'HITO 58: service_role keeps DELETE for backend purges');
+
+const keepDeletePolicies = (
+  await db.query(
+    `select tablename, policyname from pg_policies
+      where schemaname = 'public' and cmd = 'DELETE'
+        and tablename in ('event_members', 'event_invitations')`,
+  )
+).rows;
+ok(
+  keepDeletePolicies.length >= 2,
+  'HITO 58: membership/invitation DELETE policies are untouched (access revocation)',
+);
+
 async function as(role, userId, fn, email) {
   await db.exec('reset role');
   const claims = userId
@@ -298,21 +342,27 @@ ok(
   (await as('authenticated', A, () => rows('update public.events set name = $1 where id = $2 returning id', ['hacked', evB1]))).length === 0,
   'A cannot update an event owned by B',
 );
-ok(
-  (await as('authenticated', A, () => rows('delete from public.events where id = $1 returning id', [evB1]))).length === 0,
-  'A cannot delete an event owned by B',
+// HITO 58: el borrado físico ya no está concedido a ningún cliente, así que la
+// negativa es de privilegio (42501) y no "0 filas por RLS".
+await denied(
+  () => as('authenticated', A, () => rows('delete from public.events where id = $1 returning id', [evB1])),
+  'A cannot delete an event owned by B (no DELETE privilege)',
 );
 ok(
   (await as('authenticated', A, () => rows('update public.guests set full_name = $1 where id = $2 returning id', ['x', gB1]))).length === 0,
   'A cannot update a guest owned by B',
 );
-ok(
-  (await as('authenticated', A, () => rows('delete from public.guests where id = $1 returning id', [gB1]))).length === 0,
-  'A cannot delete a guest owned by B',
+await denied(
+  () => as('authenticated', A, () => rows('delete from public.guests where id = $1 returning id', [gB1])),
+  'A cannot delete a guest owned by B (no DELETE privilege)',
 );
-ok(
-  (await as('authenticated', A, () => rows('delete from public.timeline_nodes where id = $1 returning id', [tB1]))).length === 0,
-  'A cannot delete a timeline node owned by B',
+await denied(
+  () => as('authenticated', A, () => rows('delete from public.timeline_nodes where id = $1 returning id', [tB1])),
+  'A cannot delete a timeline node owned by B (no DELETE privilege)',
+);
+await denied(
+  () => as('anon', null, () => rows('delete from public.guests where id = $1 returning id', [gA1])),
+  'HITO 58: anon cannot delete a guest',
 );
 
 // ---- A cannot attach new/edited rows to B's event -------------------------
@@ -383,8 +433,11 @@ await rejects(
 );
 
 // ---- The legitimate owner can operate -------------------------------------
+// Va a evA2 (el evento que C no colabora) porque el tombstone NO desaparece de
+// la tabla: sigue visible por RLS. Sembrarlo en evA1 rompería los conteos que
+// el bloque de colaboradores hace después.
 const inserted = await as('authenticated', A, () =>
-  rows(`insert into public.guests (event_id, full_name) values ($1, 'new guest') returning id`, [evA1]),
+  rows(`insert into public.guests (event_id, full_name) values ($1, 'new guest') returning id`, [evA2]),
 );
 ok(inserted.length === 1, 'A can insert a guest into its own event');
 const newGuestId = inserted[0]?.id;
@@ -392,9 +445,20 @@ ok(
   (await as('authenticated', A, () => rows('update public.guests set full_name = $1 where id = $2 returning id', ['renamed', newGuestId]))).length === 1,
   'A can update its own guest',
 );
+// HITO 58: la baja del dueño es un tombstone (UPDATE is_deleted), no un DELETE.
+await denied(
+  () => as('authenticated', A, () => rows('delete from public.guests where id = $1 returning id', [newGuestId])),
+  'HITO 58: the owner cannot hard delete its own guest either',
+);
 ok(
-  (await as('authenticated', A, () => rows('delete from public.guests where id = $1 returning id', [newGuestId]))).length === 1,
-  'A can delete its own guest',
+  (await as('authenticated', A, () => rows(
+    'update public.guests set is_deleted = true where id = $1 returning id, is_deleted', [newGuestId]))).length === 1,
+  'HITO 58: the owner can still tombstone its own guest (is_deleted = true)',
+);
+ok(
+  (await as('authenticated', A, () => rows(
+    'select is_deleted from public.guests where id = $1', [newGuestId])))[0]?.is_deleted === true,
+  'HITO 58: the tombstone row survives in the table (no physical delete)',
 );
 const autoEvent = await as('authenticated', A, () =>
   rows(`insert into public.events (name, event_date) values ('auto', now()) returning id, owner_id`),
@@ -479,8 +543,18 @@ await as('authenticated', A, () => rows(
   [tmpProv, evA1, 'music', 'Temp', 'qr-temp'],
 ));
 ok((await auditCount('providers', tmpProv, 'INSERT')) === 1, 'HITO 10: provider INSERT is audited');
-await as('authenticated', A, () => rows('delete from public.providers where id = $1', [tmpProv]));
-ok((await auditCount('providers', tmpProv, 'DELETE')) === 1, 'HITO 10: provider DELETE is audited');
+// HITO 58: el cliente ya no borra en físico. El trigger DELETE sigue vivo para
+// purgas del backend (superusuario/service_role), así que lo probamos así.
+await denied(
+  () => as('authenticated', A, () => rows('delete from public.providers where id = $1', [tmpProv])),
+  'HITO 58: the owner cannot hard delete a provider',
+);
+await db.query('delete from public.providers where id = $1', [tmpProv]);
+ok((await auditCount('providers', tmpProv, 'DELETE')) === 1, 'HITO 10: provider DELETE is audited (admin path)');
+await denied(
+  () => as('authenticated', A, () => rows('delete from public.audit_logs where event_id = $1', [evA1])),
+  'HITO 58: the audit trail is append-only for clients',
+);
 
 const actorRows = await db.query(
   `select actor from public.audit_logs
@@ -713,9 +787,9 @@ await rejects(
     ),
   'staff D cannot insert guests in the shared event',
 );
-ok(
-  (await as('authenticated', D, () => rows('delete from public.guests where id = $1 returning id', [gA1]))).length === 0,
-  'staff D cannot delete a guest of the shared event',
+await denied(
+  () => as('authenticated', D, () => rows('delete from public.guests where id = $1 returning id', [gA1])),
+  'staff D cannot delete a guest of the shared event (no DELETE privilege)',
 );
 
 // El evento raíz sigue siendo exclusivo del propietario.
@@ -725,9 +799,9 @@ ok(
   )).length === 0,
   'manager C cannot edit the root event',
 );
-ok(
-  (await as('authenticated', C, () => rows('delete from public.events where id = $1 returning id', [evA1]))).length === 0,
-  'manager C cannot delete the root event',
+await denied(
+  () => as('authenticated', C, () => rows('delete from public.events where id = $1 returning id', [evA1])),
+  'manager C cannot delete the root event (no DELETE privilege)',
 );
 
 // Un colaborador no puede mover un registro a un evento donde no colabora.
@@ -1003,10 +1077,25 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0014_provider_dependency_tenant_guard.sql'));
   await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
   await db.exec(readSql('supabase/migrations/0016_redact_audit_capabilities.sql'));
+  await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0016 can be applied twice (idempotent)');
+ok(idempotent, '0003..0017 can be applied twice (idempotent)');
+
+// HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
+const privsAfterReplay = (
+  await db.query(
+    `select has_table_privilege('authenticated', 'public.timeline_nodes', 'DELETE') as can_delete,
+            (select count(*)::int from pg_policies
+              where schemaname = 'public' and cmd = 'DELETE'
+                and tablename in (${dataTables})) as delete_policies`,
+  )
+).rows[0];
+ok(
+  privsAfterReplay.can_delete === false && privsAfterReplay.delete_policies === 0,
+  'HITO 58: replaying 0003..0017 keeps DELETE revoked and policies gone',
+);
 
 await db.close();
 

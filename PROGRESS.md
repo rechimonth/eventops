@@ -5356,3 +5356,121 @@ de cada entidad (no "la última").
    `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
 4. Verificación en dispositivo/dev build (background fetch, SecureStore,
    cámara, cifrado en reposo).
+
+## HITO 58 — el cliente no puede borrar en físico : COMPLETADO
+
+### Problema (verificado contra el código real)
+
+El protocolo de sync propaga las bajas como **tombstones** desde el HITO 9
+(`src/db/sync.ts`, `src/sync/pushBatch.ts`, `src/sync/retryDrain.ts`,
+`src/db/repository.ts` → `softDeleteRecord` + `markAsDeleted`). Pero el servidor
+seguía permitiendo lo contrario: `0003` concedía `select, insert, update, delete`
+a `authenticated` y definía `<tabla>_owner_delete`; `0010` agregaba
+`<tabla>_member_delete` para `guests`/`providers`/`budget_items` y
+`timeline_nodes_member_delete`. Un cliente podía, por lo tanto, hacer un DELETE
+físico y romper el protocolo de tres formas:
+
+1. **resurrección**: un dispositivo offline que todavía tiene la fila la vuelve
+   a subir en el próximo push y el registro reaparece;
+2. **pérdida silenciosa**: los pares que aún no habían hecho pull nunca ven la
+   baja, porque no hay tombstone que descargar;
+3. **bitácora no append-only**: si se permite borrar, la auditoría deja de ser
+   una prueba.
+
+Verificado además que la app **nunca** manda DELETE de esas seis tablas: los
+únicos DELETE del cliente son `event_members` (`membersClient.ts`, quitar/quedar
+fuera) y `event_invitations` (`invitationsClient.ts`, revocar): son plano de
+control, no datos del evento.
+
+### Decisión
+
+Migración **aditiva** `0017_no_client_hard_deletes.sql` (portada de la `0017` de
+`release/eventops-2026-12-23` y endurecida):
+
+1. **Elimina las policies `for delete`** de `events`, `guests`, `providers`,
+   `budget_items`, `timeline_nodes`, `audit_logs` iterando `pg_policies`
+   (`cmd = 'DELETE'`). No se listan nombres: cubre también las policies que crea
+   el bucle dinámico de `0010`, y falla cerrado si alguna se recrea.
+2. **Revoca el privilegio** `DELETE` de esas tablas a `public`, `anon` y
+   `authenticated` (guarda `pg_roles` como en `0003`, para poder aplicar la
+   migración en un PostgreSQL limpio).
+3. **`service_role` conserva `DELETE`** (`grant all`) para purgas
+   administrativas; salta RLS por BYPASSRLS y nunca vive en la app.
+
+Se revocan **las dos capas** (policy y GRANT) a propósito: RLS y privilegio son
+controles distintos y un `grant` futuro no debe reabrir el borrado.
+
+`event_members` y `event_invitations` quedan fuera: sus DELETE revocan accesos.
+
+### Archivos
+
+- `supabase/migrations/0017_no_client_hard_deletes.sql` (nuevo).
+- `supabase/tests/rls_isolation.mjs` (+10 aserciones, 5 aserciones de borrado
+  reescritas a "denegado por privilegio", re-aplicación 0017 en el bloque
+  idempotente).
+- `supabase/tests/rls_isolation.sql` (bloques de borrado reescritos a
+  `insufficient_privilege`; bloque global HITO 58 sobre policies y privilegios).
+- `supabase/tests/lww_conflict.mjs`, `supabase/tests/sync_two_users.mjs`,
+  `scripts/test-rls.sh` (aplican 0017).
+- `__tests__/noHardDeletes.test.ts` (nuevo, 10 aserciones estáticas).
+- `package.json` (`test:logic` incluye la suite nueva).
+
+### Verificación ejecutada
+
+- `npm run test:rls` (PGlite, roles+claims reales) → **127/127** (antes 117; +10).
+- `npm run test:rls:pg` (PostgreSQL **17.12 real**, clúster temporal `initdb`) →
+  **PASS**, con `NOTICE: HITO 58: sin borrado físico de datos de evento OK` y los
+  cuatro `borrado físico ... denegado OK`.
+- `npm run test:lww` → **28/28**; `npm run test:sync:pg` → **66/66**.
+- `npm run test:sync:wm` → **8 suites / 77**.
+- `npx jest --forceExit` → **53 suites / 727**; `npx tsc --noEmit` → OK.
+
+Aserciones nuevas (10): no queda ninguna policy `DELETE` sobre las seis tablas;
+`authenticated` no tiene el privilegio (`has_table_privilege`); `service_role`
+sí; las policies de `event_members`/`event_invitations` sobreviven; el dueño no
+puede borrar su propio guest pero **sí** puede marcarlo `is_deleted = true` y la
+fila sigue en la tabla; `anon` no borra; la bitácora es append-only para
+clientes; re-aplicar `0003..0017` no reabre nada.
+
+### Controles negativos
+
+1. Agregar `grant delete on table public.guests to authenticated;` al final de
+   0017: fallan **4** aserciones de `test:rls` (privilegio y tres "no puede
+   borrar") y **1** estática ("no vuelve a conceder DELETE a clientes").
+   Restaurado; 127/127.
+2. Desactivar el bucle de `drop policy`: fallan **2** aserciones de `test:rls`
+   (enumera las 9 policies que quedan) y `test:rls:pg` aborta con
+   `ERROR: HITO 58: quedan 9 policies DELETE sobre datos del evento`. Restaurado;
+   PASS.
+
+El control 1 muestra la defensa en profundidad: con el `grant` de vuelta pero sin
+policy, el DELETE sigue afectando 0 filas (RLS filtra) — no hay fuga
+cross-tenant, pero sí se pierde el tombstone. Por eso se revocan ambas capas.
+
+### Límites honestos
+
+- La acción `DELETE` de la auditoría deja de ser alcanzable **desde clientes**.
+  Una baja de cliente se audita como `UPDATE` con `is_deleted = true` en el
+  `diff`. La rama `DELETE` del trigger sigue viva y se prueba por la vía
+  administrativa (superusuario en PGlite); es la que usaría una purga con
+  `service_role`.
+- `service_role` conserva `DELETE`: la migración no impide una purga desde el
+  backend, sólo el borrado desde el cliente. Es intencional.
+- No se probó contra Supabase productivo: la evidencia es PGlite + PostgreSQL
+  17.12 local. Aplicar `0003..0017` en staging sigue pendiente.
+- `0017` no toca `0002..0016` ni `schema.sql`; el estado de "sin policy DELETE"
+  sólo existe después de aplicar `0017` (una base que se quede en `0016` sigue
+  con las policies, aunque `0003` ya no es el estado final esperado).
+
+### Pendientes (actualizados, en orden)
+
+1. Integrar/portar selectivamente `release/eventops-2026-12-23`: `0018`
+   (tax_rate como fracción), `0020` (rate-limit atómico), `0021` (RPC RSVP por
+   slug), `functions/*` endurecido, `scripts/staging-preflight.mjs`. Resolver el
+   solapamiento de numeración (`0016` es distinto en cada rama).
+2. Supabase staging: aplicar `0003..0017`, correr allí `test:rls:pg`,
+   `test:sync:pg`, `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+3. Outbox de miembros cifrado **sin** pérdida de intenciones (blob cifrado en
+   cuarentena + estado «bloqueado» visible). Baja prioridad: sin PII.
+4. Verificación en dispositivo/dev build (background fetch, SecureStore,
+   cámara, cifrado en reposo de base, cola y token de invitación).
