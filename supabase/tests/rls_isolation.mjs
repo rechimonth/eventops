@@ -237,6 +237,9 @@ await db.query(
 
 await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
 
+// HITO 60: rate-limit atómico compartido (tabla privada + RPC service_role-only).
+await db.exec(readSql('supabase/migrations/0019_atomic_rate_limit.sql'));
+
 const legacyRates = Object.fromEntries(
   (
     await db.query(
@@ -1185,10 +1188,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0016_redact_audit_capabilities.sql'));
   await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
   await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
+  await db.exec(readSql('supabase/migrations/0019_atomic_rate_limit.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0018 can be applied twice (idempotent)');
+ok(idempotent, '0003..0019 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (
@@ -1202,6 +1206,109 @@ const privsAfterReplay = (
 ok(
   privsAfterReplay.can_delete === false && privsAfterReplay.delete_policies === 0,
   'HITO 58: replaying 0003..0017 keeps DELETE revoked and policies gone',
+);
+
+// ==========================================================================
+// HITO 60: rate-limit atómico compartido (0019)
+// ==========================================================================
+// La tabla vive en `private` (fuera de la Data API). Solo service_role puede
+// ejecutar la RPC; anon/authenticated no. Las aserciones corren con SET ROLE.
+const rlPrivs = (
+  await db.query(
+    `select
+       has_function_privilege('anon', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as anon_exec,
+       has_function_privilege('authenticated', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as auth_exec,
+       has_function_privilege('service_role', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as svc_exec,
+       has_function_privilege('anon', 'public.backend_healthcheck()', 'EXECUTE') as anon_health,
+       has_function_privilege('authenticated', 'public.backend_healthcheck()', 'EXECUTE') as auth_health,
+       has_function_privilege('service_role', 'public.backend_healthcheck()', 'EXECUTE') as svc_health`,
+  )
+).rows[0];
+ok(
+  rlPrivs.anon_exec === false && rlPrivs.auth_exec === false && rlPrivs.svc_exec === true,
+  'HITO 60: consume_api_rate_limit is service_role-only',
+);
+ok(
+  rlPrivs.anon_health === false && rlPrivs.auth_health === false && rlPrivs.svc_health === true,
+  'HITO 60: backend_healthcheck is service_role-only',
+);
+
+const rlKey = 'a'.repeat(64);
+await denied(
+  () => as('anon', null, () => rows('select * from public.consume_api_rate_limit($1,$2,$3)', [rlKey, 2, 60])),
+  'HITO 60: anon cannot execute consume_api_rate_limit',
+);
+await denied(
+  () => as('authenticated', A, () => rows('select * from public.consume_api_rate_limit($1,$2,$3)', [rlKey, 2, 60])),
+  'HITO 60: authenticated cannot execute consume_api_rate_limit',
+);
+await denied(
+  () => as('anon', null, () => rows('select * from private.api_rate_limits')),
+  'HITO 60: anon cannot read private.api_rate_limits',
+);
+await denied(
+  () => as('authenticated', A, () => rows('select * from private.api_rate_limits')),
+  'HITO 60: authenticated cannot read private.api_rate_limits',
+);
+
+const decisions = await as('service_role', null, async () => {
+  const out = [];
+  for (let i = 0; i < 3; i += 1) {
+    const r = (await rows('select * from public.consume_api_rate_limit($1,$2,$3)', [rlKey, 2, 60]))[0];
+    out.push({ allowed: r.allowed, remaining: Number(r.remaining) });
+  }
+  return out;
+});
+ok(
+  decisions[0].allowed === true && decisions[0].remaining === 1,
+  `HITO 60: first request allowed with remaining=1 (got ${JSON.stringify(decisions[0])})`,
+);
+ok(
+  decisions[1].allowed === true && decisions[1].remaining === 0,
+  `HITO 60: second request allowed with remaining=0 (got ${JSON.stringify(decisions[1])})`,
+);
+ok(
+  decisions[2].allowed === false && decisions[2].remaining === 0,
+  `HITO 60: third request over limit is denied (got ${JSON.stringify(decisions[2])})`,
+);
+
+// La ventana se reinicia: si el inicio es más viejo que la ventana, vuelve a
+// permitir. Se envejece la fila como superusuario (setup, no aserción de RLS).
+await db.query(
+  "update private.api_rate_limits set window_started_at = clock_timestamp() - interval '2 minutes' where key_hash = $1",
+  [rlKey],
+);
+const afterWindow = await as('service_role', null, async () =>
+  (await rows('select * from public.consume_api_rate_limit($1,$2,$3)', [rlKey, 2, 60]))[0],
+);
+ok(
+  afterWindow.allowed === true && Number(afterWindow.remaining) === 1,
+  'HITO 60: an expired window resets the counter',
+);
+
+await rejects(
+  () => as('service_role', null, () => rows('select * from public.consume_api_rate_limit($1,$2,$3)', ['not-a-hex-key', 2, 60])),
+  'HITO 60: invalid key hash is rejected',
+);
+await rejects(
+  () => as('service_role', null, () => rows('select * from public.consume_api_rate_limit($1,$2,$3)', [rlKey, 0, 60])),
+  'HITO 60: invalid limit is rejected',
+);
+
+// Poda explícita: una fila vieja desaparece; una retención absurda se rechaza.
+const staleKey = 'b'.repeat(64);
+await db.query(
+  `insert into private.api_rate_limits (key_hash, window_started_at, request_count, updated_at)
+   values ($1, clock_timestamp() - interval '3 days', 1, clock_timestamp() - interval '3 days')`,
+  [staleKey],
+);
+const pruned = await as('service_role', null, async () =>
+  Number((await rows('select public.prune_api_rate_limits($1) as n', [3600]))[0].n),
+);
+ok(pruned >= 1, `HITO 60: prune_api_rate_limits deletes stale rows (got ${pruned})`);
+await rejects(
+  () => as('service_role', null, () => rows('select public.prune_api_rate_limits($1)', [60])),
+  'HITO 60: prune rejects an out-of-range retention window',
 );
 
 await db.close();

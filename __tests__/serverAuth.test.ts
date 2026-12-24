@@ -27,6 +27,7 @@ function fakeUserClient(opts: {
   const used: string[] = [];
   return {
     used,
+    rpc: async () => ({ data: null, error: { message: 'not used in these tests' } }),
     from(table: string) {
       used.push(table);
       const q: any = {
@@ -56,6 +57,7 @@ function fakeServiceClient(result: { data: unknown; error: unknown }): FakeServi
   const used: string[] = [];
   return {
     used,
+    rpc: async () => ({ data: null, error: { message: 'not used in these tests' } }),
     from(table: string) {
       used.push(table);
       const q: any = {
@@ -109,6 +111,12 @@ async function withServer(
       serviceCreations += 1;
       return serviceClient;
     },
+    // Rate limit determinista: estos tests prueban autorización, no el cupo.
+    consumeRateLimit: async () => ({
+      allowed: true,
+      remaining: 9,
+      resetAt: new Date(Date.now() + 60_000).toISOString(),
+    }),
     llm: async () => 'tres opciones',
     // El scraper no se prueba aquí; un stub evita red.
     fetchImpl: (async () => ({ ok: true, json: async () => ({ AbstractText: 'x' }) })) as any,

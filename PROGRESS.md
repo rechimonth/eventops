@@ -5,6 +5,17 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 60)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `e797c1f`
+  (HITOS 1–59 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- PostgreSQL nativo **no** está instalado en esta ejecución (`psql` ausente):
+  `test:rls:pg` no se ejecutó. Sí corrieron las suites PGlite/PostgreSQL-WASM
+  (`test:rls`, `test:lww`, `test:sync:pg`), que aplican el SQL real con roles y
+  claims. La cobertura nativa sigue en CI (`postgres:17`).
+
 ## Estado del entorno (ejecución HITO 45)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -5571,5 +5582,99 @@ siendo idempotente. Las de JS: `sumBudget` normaliza legado (21 y 10.5),
    la consuma sin abrir `guests` a `anon`.
 3. Supabase staging: aplicar `0003..0018`, correr `test:rls:pg`, `test:sync:pg`,
    `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+4. Outbox de miembros cifrado sin pérdida de intenciones; verificación en
+   dispositivo/dev build (background fetch, SecureStore, cámara, cifrado).
+
+## HITO 60 — Rate-limit atómico compartido: COMPLETADO
+
+### Problema
+
+`functions/app.ts` limitaba con un `Map` en memoria por proceso. Con N réplicas
+el atacante obtenía N× el cupo, y un reinicio borraba el estado. No había sonda
+de disponibilidad real ni forma de observar el cupo restante.
+
+### Cambios
+
+1. `supabase/migrations/0019_atomic_rate_limit.sql` (nuevo, aditivo; no toca
+   migraciones históricas). Porta `0020_backend_reliability` de
+   `release/eventops-2026-12-23`, renumerado a 0019 para esta rama:
+   - `private.api_rate_limits` (fuera de la Data API) con `key_hash` de 64 hex.
+   - `public.consume_api_rate_limit(key_hash, limit, window)`: `security definer`,
+     un único `insert ... on conflict do update` atómico; satura en `limit + 1`.
+   - `public.backend_healthcheck()` para `/health/ready`.
+   - `public.prune_api_rate_limits(retention)` para poda programada.
+   - Las tres funciones: `revoke ... from public, anon, authenticated` y
+     `grant execute ... to service_role` únicamente.
+2. `functions/app.ts`:
+   - `SupabaseLike` gana `rpc`; nuevo `RateLimitDecision`.
+   - `consumeRateLimit` inyectable; por defecto llama la RPC con el cliente
+     service_role **cacheado** (una sola creación por proceso).
+   - `limiter(bucket, max, window)` reemplaza el `Map`: hashea `v1:<bucket>:<ip>`
+     con HMAC-SHA256 (`RATE_LIMIT_SECRET` o la service key), fija
+     `RateLimit-Limit/Remaining/Reset` y responde `429 + Retry-After` cuando la
+     decisión es `allowed=false`.
+   - Si la RPC falla o devuelve una fila inválida, **falla cerrado**: `503`
+     `rate_limit_unavailable`. Nunca degrada a un cupo por proceso.
+   - `trust proxy` configurable (`TRUST_PROXY_HOPS`); por defecto 0 (no confiar
+     en `X-Forwarded-For`).
+   - Nuevas rutas `GET /health/live` (proceso) y `GET /health/ready` (RPC real).
+3. `functions/server.ts` lee `RATE_LIMIT_SECRET` y `TRUST_PROXY_HOPS`.
+4. `.env.example` documenta ambas variables.
+5. `package.json`: `test:logic` incluye `__tests__/rateLimit.test.ts`.
+6. `scripts/test-rls.sh` y `supabase/tests/rls_isolation.mjs` aplican `0019` y
+   la incluyen en el replay idempotente (`0003..0019`).
+
+### Archivos
+
+- `supabase/migrations/0019_atomic_rate_limit.sql` (nuevo).
+- `functions/app.ts`, `functions/server.ts`, `.env.example`, `package.json`.
+- `__tests__/rateLimit.test.ts` (nuevo, 9 tests), `__tests__/serverAuth.test.ts`
+  (harness: `rpc` en los stubs + `consumeRateLimit` permisivo determinista).
+- `supabase/tests/rls_isolation.mjs` (+14 aserciones), `scripts/test-rls.sh`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest --forceExit` → **54 suites / 740 tests** (antes 53/731; +1 suite +9).
+- `npm run test:logic` → **46 suites / 663 tests** OK.
+- `npm run test:rls` (PGlite, roles+claims reales) → **150/150** (antes 136; +14).
+- `npm run test:lww` → **28/28**; `npm run test:sync:pg` → **66/66**.
+- `npm run test:rls:pg` → **no ejecutado**: `psql` ausente en esta imagen.
+
+Las 14 aserciones SQL nuevas: `consume_api_rate_limit` y `backend_healthcheck`
+son `service_role`-only; anon y authenticated reciben `42501` al ejecutar la RPC
+y al leer `private.api_rate_limits`; con límite 2 las peticiones 1/2/3 devuelven
+`allowed true/true/false` con `remaining 1/0/0`; una ventana vencida reinicia el
+contador; clave y límite inválidos se rechazan; `prune` borra filas viejas y
+rechaza retenciones fuera de rango; `0003..0019` re-aplica sin error.
+
+### Controles negativos
+
+1. Añadir `grant execute ... consume_api_rate_limit ... to anon`: fallan
+   `HITO 60: consume_api_rate_limit is service_role-only`, el `denied` de anon y
+   el conteo (150 → 146/4). Restaurado; 150/150.
+2. Reemplazar el `catch` del limiter por `next()`: fallan los dos tests de fallo
+   cerrado (`si el contador falla...`, `respuesta RPC inválida...`). Restaurado;
+   9/9.
+
+### Límites honestos
+
+- No se aplicó en Supabase staging/productivo: evidencia PGlite (PostgreSQL
+  real en WASM) + CI con `postgres:17`. `test:rls:pg` nativo quedó pendiente
+  porque la imagen no trae `psql`.
+- El cupo es fijo por bucket y ventana de 60 s; no hay ráfagas configurables ni
+  cuotas por usuario (solo por IP). El diseño prioriza abuso anónimo.
+- `RATE_LIMIT_SECRET` debe fijarse en producción; si falta se usa la service key
+  (funciona, pero mezcla secretos y complica la rotación).
+- La RPC exige service_role: si Supabase está caído, `/ai/*` y `/rsvp`
+  responden `503` (falla cerrado deliberado), no `429`.
+
+### Pendientes (actualizados, en orden)
+
+1. Portar `0021` (RPC de lectura de invitación por slug) + endpoint público
+   `GET /rsvp/:slug` que la consuma sin abrir `guests` a `anon` (siguiente hito).
+2. Programar `prune_api_rate_limits` (Supabase Cron) y documentar la retención.
+3. Supabase staging: aplicar `0003..0019`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`, `/health/ready`.
 4. Outbox de miembros cifrado sin pérdida de intenciones; verificación en
    dispositivo/dev build (background fetch, SecureStore, cámara, cifrado).

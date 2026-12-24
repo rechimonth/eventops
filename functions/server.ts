@@ -6,6 +6,7 @@ import { createApp } from './app';
 const {
   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_ANON_KEY,
   GROQ_API_KEY, GROQ_MODEL, LANDING_ORIGIN, PORT,
+  RATE_LIMIT_SECRET, TRUST_PROXY_HOPS,
 } = process.env;
 
 for (const [k, v] of Object.entries({ SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_ANON_KEY })) {
@@ -15,6 +16,8 @@ for (const [k, v] of Object.entries({ SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, S
   }
 }
 
+const parsedProxyHops = Number.parseInt(TRUST_PROXY_HOPS ?? '0', 10);
+
 const app = createApp({
   supabaseUrl: SUPABASE_URL!,
   supabaseAnonKey: SUPABASE_ANON_KEY!,
@@ -22,6 +25,8 @@ const app = createApp({
   groqApiKey: GROQ_API_KEY,
   groqModel: GROQ_MODEL,
   landingOrigin: LANDING_ORIGIN,
+  rateLimitSecret: RATE_LIMIT_SECRET,
+  trustProxyHops: Number.isFinite(parsedProxyHops) && parsedProxyHops > 0 ? parsedProxyHops : 0,
 });
 
 app.listen(Number(PORT ?? 8787), () => console.log('AI ops listo'));

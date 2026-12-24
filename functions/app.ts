@@ -1,11 +1,13 @@
 import express, { Request, Response, NextFunction } from 'express';
 import { createClient } from '@supabase/supabase-js';
+import { createHmac } from 'node:crypto';
 
 // EventOps AI/ops backend (Node ligero), extraído a una factory para poder
 // probarlo sin efectos de import (server.ts solo valida env y hace listen).
 //
 // Endurecimiento (sin dependencias extra):
-// - body 10kb, timeout 15s, rate-limit en memoria, CORS allowlist para la landing
+// - body 10kb, timeout 15s, rate-limit atómico compartido en PostgreSQL, CORS
+//   allowlist para la landing
 // - /ai/* exige JWT de Supabase (el móvil lo manda como Bearer)
 // - /rsvp es público por diseño (capability = slug), con rate-limit propio
 // - errores 500 genéricos: nunca stack ni mensajes internos
@@ -18,6 +20,14 @@ import { createClient } from '@supabase/supabase-js';
 
 export interface SupabaseLike {
   from(table: string): any;
+  rpc(functionName: string, args?: Record<string, unknown>): any;
+}
+
+export interface RateLimitDecision {
+  allowed: boolean;
+  remaining: number;
+  /** ISO timestamp when the current window resets. */
+  resetAt: string;
 }
 
 export interface AppDeps {
@@ -27,12 +37,18 @@ export interface AppDeps {
   groqApiKey?: string;
   groqModel?: string;
   landingOrigin?: string;
+  /** HMAC key for the rate-limit bucket hash; defaults to the service key. */
+  rateLimitSecret?: string;
+  /** Number of trusted proxy hops in front of the app (0 = do not trust XFF). */
+  trustProxyHops?: number;
   /** Verifica el JWT y devuelve el usuario, o null si es inválido/expirado. */
   getUser?(token: string): Promise<{ id: string } | null>;
   /** Cliente anon atado al JWT del usuario: aplica RLS como ese usuario. */
   createUserClient?(token: string): SupabaseLike;
   /** Cliente service_role: solo para flujos públicos por capability (POST /rsvp). */
   createServiceClient?(): SupabaseLike;
+  /** Rate limiter compartido, inyectable para pruebas deterministas. */
+  consumeRateLimit?(keyHash: string, limit: number, windowSeconds: number): Promise<RateLimitDecision>;
   /** LLM inyectable (Groq por defecto). */
   llm?(prompt: string, input: string): Promise<string>;
   fetchImpl?: typeof fetch;
@@ -97,15 +113,59 @@ function defaultLlm(deps: AppDeps) {
   };
 }
 
+function rateLimitRow(value: unknown): RateLimitDecision | null {
+  const row = Array.isArray(value) ? value[0] : value;
+  if (!row || typeof row !== 'object') return null;
+  const candidate = row as Record<string, unknown>;
+  if (typeof candidate.allowed !== 'boolean') return null;
+  const remaining = Number(candidate.remaining);
+  const resetAt =
+    typeof candidate.reset_at === 'string'
+      ? candidate.reset_at
+      : typeof candidate.resetAt === 'string'
+        ? candidate.resetAt
+        : '';
+  if (!Number.isInteger(remaining) || remaining < 0 || !resetAt || !Number.isFinite(Date.parse(resetAt))) {
+    return null;
+  }
+  return { allowed: candidate.allowed, remaining, resetAt };
+}
+
 export function createApp(deps: AppDeps): express.Express {
   const getUser = deps.getUser ?? defaultGetUser(deps);
   const createUserClient = deps.createUserClient ?? defaultCreateUserClient(deps);
   const createServiceClient = deps.createServiceClient ?? defaultCreateServiceClient(deps);
   const llm = deps.llm ?? defaultLlm(deps);
   const doFetch = deps.fetchImpl ?? fetch;
+  const limitSecret = deps.rateLimitSecret || deps.supabaseServiceKey;
+
+  let cachedServiceClient: SupabaseLike | undefined;
+  const serviceClient = (): SupabaseLike => {
+    if (!cachedServiceClient) cachedServiceClient = createServiceClient();
+    return cachedServiceClient;
+  };
+
+  // Contador compartido en PostgreSQL (migración 0019). Si la base no responde,
+  // el límite falla cerrado (503) en vez de degradar a un cupo por proceso que
+  // el atacante puede multiplicar con réplicas.
+  const consumeRateLimit =
+    deps.consumeRateLimit ??
+    (async (keyHash: string, limit: number, windowSeconds: number): Promise<RateLimitDecision> => {
+      const { data, error } = await serviceClient().rpc('consume_api_rate_limit', {
+        p_key_hash: keyHash,
+        p_limit: limit,
+        p_window_seconds: windowSeconds,
+      });
+      if (error) throw new Error('RATE_LIMIT_STORAGE_FAILED');
+      const decision = rateLimitRow(data);
+      if (!decision) throw new Error('RATE_LIMIT_RESPONSE_INVALID');
+      return decision;
+    });
 
   const app = express();
   app.disable('x-powered-by');
+  const proxyHops = deps.trustProxyHops ?? 0;
+  app.set('trust proxy', Number.isInteger(proxyHops) && proxyHops > 0 ? proxyHops : false);
   app.use(express.json({ limit: '10kb' }));
 
   // Timeout por request: un Groq caído no cuelga el proceso.
@@ -129,17 +189,45 @@ export function createApp(deps: AppDeps): express.Express {
     next();
   });
 
-  // Rate-limit en memoria: 10 req/min por IP en /ai/*, 20 en /rsvp.
-  const buckets = new Map<string, number[]>();
-  function limiter(maxPerMin: number) {
-    return (req: Request, res: Response, next: NextFunction) => {
-      const now = Date.now();
-      const key = `${req.ip}:${req.path}`;
-      const hits = (buckets.get(key) ?? []).filter((t) => now - t < 60000);
-      if (hits.length >= maxPerMin) return void res.status(429).json({ error: 'rate_limited' });
-      hits.push(now);
-      buckets.set(key, hits);
-      next();
+  // Sondas: `live` solo prueba el proceso; `ready` prueba la dependencia real
+  // (la RPC exige service_role y no expone detalles).
+  app.get('/health/live', (_req: Request, res: Response) => {
+    res.status(200).json({ status: 'ok' });
+  });
+
+  app.get('/health/ready', async (_req: Request, res: Response) => {
+    try {
+      const { data, error } = await serviceClient().rpc('backend_healthcheck');
+      if (error || data !== true) return void res.status(503).json({ status: 'not_ready' });
+      return void res.status(200).json({ status: 'ready' });
+    } catch {
+      return void res.status(503).json({ status: 'not_ready' });
+    }
+  });
+
+  // Rate-limit atómico compartido: el cupo se cuenta en PostgreSQL por
+  // (bucket, IP hasheada). Una caída de la base devuelve 503 (falla cerrado).
+  function limiter(bucket: string, maxPerWindow: number, windowSeconds = 60) {
+    return async (req: Request, res: Response, next: NextFunction) => {
+      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+      const keyHash = createHmac('sha256', limitSecret)
+        .update(`v1:${bucket}:${clientIp}`)
+        .digest('hex');
+      try {
+        const decision = await consumeRateLimit(keyHash, maxPerWindow, windowSeconds);
+        const resetEpoch = Math.ceil(Date.parse(decision.resetAt) / 1000);
+        const resetInSeconds = Math.max(0, resetEpoch - Math.floor(Date.now() / 1000));
+        res.setHeader('RateLimit-Limit', String(maxPerWindow));
+        res.setHeader('RateLimit-Remaining', String(decision.remaining));
+        res.setHeader('RateLimit-Reset', String(resetInSeconds));
+        if (!decision.allowed) {
+          res.setHeader('Retry-After', String(Math.max(1, resetInSeconds)));
+          return void res.status(429).json({ error: 'rate_limited' });
+        }
+        next();
+      } catch {
+        return void res.status(503).json({ error: 'rate_limit_unavailable' });
+      }
     };
   }
 
@@ -159,7 +247,7 @@ export function createApp(deps: AppDeps): express.Express {
   }
 
   // Boundary Manager: 3 respuestas diplomáticas pero firmes.
-  app.post('/ai/boundary', limiter(10), requireUser, async (req: Request, res: Response) => {
+  app.post('/ai/boundary', limiter('ai', 10), requireUser, async (req: Request, res: Response) => {
     try {
       const out = await llm(
         'Eres un mediador diplomático de bodas. Devuelve 3 opciones cortas (firme, cálida, neutra) para poner límites sin conflicto.',
@@ -173,7 +261,7 @@ export function createApp(deps: AppDeps): express.Express {
 
   // Scraper: PROVISORIO y honesto (sin rangos inventados). Devuelve pista
   // real cuando puede; el front lo muestra como "provisional".
-  app.post('/ai/scraper', limiter(10), requireUser, async (req: Request, res: Response) => {
+  app.post('/ai/scraper', limiter('ai', 10), requireUser, async (req: Request, res: Response) => {
     const uas = ['Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Mozilla/5.0 (Linux; Android 14)'];
     const ua = uas[Math.floor(Math.random() * uas.length)];
     const q = String(req.body.query ?? '').slice(0, 200);
@@ -197,7 +285,7 @@ export function createApp(deps: AppDeps): express.Express {
   // HITO 47: se cuenta con el JWT del usuario, no con service_role. Si el evento
   // no es visible para él (RLS no devuelve la fila), 403. Así el dueño y sus
   // colaboradores (manager/staff) consultan; un tercero no ve ni el conteo.
-  app.post('/ai/rsvp-chase', limiter(10), requireUser, async (req: Request, res: Response) => {
+  app.post('/ai/rsvp-chase', limiter('ai', 10), requireUser, async (req: Request, res: Response) => {
     const eventId = String(req.body.eventId ?? '');
     if (!/^[0-9a-f-]{36}$/i.test(eventId)) return void res.status(400).json({ error: 'eventId inválido' });
     try {
@@ -225,7 +313,7 @@ export function createApp(deps: AppDeps): express.Express {
 
   // RSVP inbound: solo con slug de invitación (nunca por teléfono). Público por
   // capability: aquí sí se usa service_role, pero acotado al slug exacto.
-  app.post('/rsvp', limiter(20), async (req: Request, res: Response) => {
+  app.post('/rsvp', limiter('rsvp', 20), async (req: Request, res: Response) => {
     const { slug, status, dietary } = req.body as { slug?: string; status?: string; dietary?: string };
     if (!slug || typeof slug !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(slug)) {
       return void res.status(400).json({ ok: false, error: 'slug inválido' });
