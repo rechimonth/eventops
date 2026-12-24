@@ -391,6 +391,12 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
   const restoreEncryptionKey = useCallback(async (recoveryCode: string) => {
     const { withExclusiveLocalMaintenance } = await import('../db/localBackup');
     await withExclusiveLocalMaintenance(async () => {
+      const { data } = await supabase.auth.getSession();
+      const userId = data.session?.user?.id;
+      if (!userId) throw new Error('Sesión requerida para recuperar la clave local.');
+      const { assertLocalEventsOwnedBy } = await import('../db/localBackup');
+      await assertLocalEventsOwnedBy(database, userId);
+
       const restored = await restoreFieldEncryptionRecoveryCode(recoveryCode, {
         probeExistingEncryptedData: () => findExistingEncryptedData(database, AsyncStorage),
       });
