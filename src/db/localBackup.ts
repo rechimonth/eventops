@@ -266,9 +266,15 @@ async function withExclusiveLocalMaintenance<T>(work: () => Promise<T>): Promise
 export async function exportLocalBackupRecoveryCode(): Promise<string> {
   const userId = await currentAuthenticatedUserId();
   const { database } = await import('./database');
-  const events = await database.get('events').query().fetch() as unknown as Array<{ ownerId?: string }>;
-  if (events.length === 0 || events.some((event) => event.ownerId !== userId)) {
-    throw new Error('Solo el propietario de todos los eventos locales puede exportar el código de recuperación.');
+  const collection = database.get('events');
+  const liveEvents = await collection.query().fetch() as unknown as Array<{ ownerId?: string }>;
+  const deletedEventIds = await database.adapter.getDeletedRecords('events');
+  const deletedEvents = await Promise.all(
+    deletedEventIds.map((id) => collection.find(id)),
+  ) as unknown as Array<{ ownerId?: string }>;
+  const localEvents = [...liveEvents, ...deletedEvents];
+  if (localEvents.length === 0 || localEvents.some((event) => event.ownerId !== userId)) {
+    throw new Error('Solo el propietario de todos los eventos locales (incluidos los borrados pendientes) puede exportar el código de recuperación.');
   }
   return exportFieldEncryptionRecoveryCode();
 }
