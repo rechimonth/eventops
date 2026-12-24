@@ -387,12 +387,12 @@ describe('llave del cifrado en reposo', () => {
     expect(() => validateFieldEnvelopesWithRecoveryCode(code, {
       tables: { guests: [{ full_name: foreignEnvelope }] },
       deletedRecords: {},
-    })).toThrow(/no se pudo autenticar el campo sensible/);
+    })).toThrow(/no se pudo autenticar el campo sensible/i);
 
     expect(() => validateFieldEnvelopesWithRecoveryCode(code, {
       tables: { guests: [{ full_name: 'enc1.invalid.invalid' }] },
       deletedRecords: {},
-    })).toThrow(/no se pudo autenticar el campo sensible/);
+    })).toThrow(/no se pudo autenticar el campo sensible/i);
   });
 
   test('restaura una clave solo después de autenticar un sobre local', async () => {
