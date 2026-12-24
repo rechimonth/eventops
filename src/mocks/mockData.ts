@@ -47,7 +47,7 @@ export const MOCK_GANTT: TNode[] = [
 ];
 
 export const MOCK_BUDGET = [
-  { concept: 'Salón', amount: 500000, taxRate: 21 },
-  { concept: 'Catering x150', amount: 900000, taxRate: 10.5 },
-  { concept: 'Fotografía', amount: 180000, taxRate: 21 },
+  { concept: 'Salón', amount: 500000, taxRate: 0.21 },
+  { concept: 'Catering x150', amount: 900000, taxRate: 0.105 },
+  { concept: 'Fotografía', amount: 180000, taxRate: 0.21 },
 ];

@@ -120,6 +120,21 @@ await db.exec(`
 
 // Apply the project schema and every migration in order.
 await db.exec(readSql('supabase/schema.sql'));
+
+// HITO 59: una instalación nueva (schema.sql, antes de migrar) ya nace con la
+// alícuota canónica como fracción; 0018 además migra bases existentes.
+const freshTax = (
+  await db.query(
+    `select column_default, is_nullable, numeric_scale
+       from information_schema.columns
+      where table_schema = 'public' and table_name = 'budget_items'
+        and column_name = 'tax_rate'`,
+  )
+).rows[0];
+ok(
+  Number(freshTax.column_default) === 0.21 && freshTax.is_nullable === 'NO' && freshTax.numeric_scale === 4,
+  `HITO 59: fresh install starts at 0.2100 numeric(5,4) (got ${freshTax.column_default}, nullable=${freshTax.is_nullable}, scale=${freshTax.numeric_scale})`,
+);
 await db.exec(readSql('supabase/migrations/0002_soft_delete_lww.sql'));
 await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
 await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
@@ -200,6 +215,97 @@ ok(
 
 // HITO 58: los clientes no borran en físico (la baja viaja como tombstone).
 await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
+
+// HITO 59: filas HISTÓRICAS con IVA en porcentaje (21 y 10.5) antes de 0018,
+// para probar la normalización de datos, no solo el DEFAULT.
+const legacyPct = randomUUID();
+const legacyHalf = randomUUID();
+
+// Reproduce la forma HISTÓRICA de la columna (numeric(5,2) con default 21.00 y
+// sin CHECK): una base real que todavía no aplicó 0018 es la que migra.
+await db.exec(`
+  alter table public.budget_items drop constraint if exists budget_items_tax_rate_check;
+  alter table public.budget_items alter column tax_rate drop not null;
+  alter table public.budget_items alter column tax_rate set default 21.00;
+  alter table public.budget_items alter column tax_rate type numeric(7,4);
+`);
+await db.query(
+  `insert into public.budget_items (id, event_id, concept, amount, tax_rate)
+   values ($1, $3, 'legacy 21%', 100, 21.00), ($2, $3, 'legacy 10.5%', 100, 10.50)`,
+  [legacyPct, legacyHalf, legacyEvent],
+);
+
+await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
+
+const legacyRates = Object.fromEntries(
+  (
+    await db.query(
+      'select id, tax_rate from public.budget_items where id = any($1::uuid[])',
+      [[legacyPct, legacyHalf]],
+    )
+  ).rows.map((r) => [r.id, Number(r.tax_rate)]),
+);
+ok(legacyRates[legacyPct] === 0.21, 'HITO 59: 0018 normaliza 21.00 -> 0.2100');
+ok(
+  Math.abs(legacyRates[legacyHalf] - 0.105) < 1e-9,
+  `HITO 59: 0018 keeps 10.5% as 0.105 (no 0.11 rounding), got ${legacyRates[legacyHalf]}`,
+);
+
+const taxMeta = (
+  await db.query(
+    `select data_type, numeric_precision, numeric_scale, column_default, is_nullable
+       from information_schema.columns
+      where table_schema = 'public' and table_name = 'budget_items'
+        and column_name = 'tax_rate'`,
+  )
+).rows[0];
+ok(
+  taxMeta.data_type === 'numeric' &&
+    taxMeta.numeric_precision === 5 &&
+    taxMeta.numeric_scale === 4,
+  `HITO 59: tax_rate is numeric(5,4) (got ${taxMeta.data_type}(${taxMeta.numeric_precision},${taxMeta.numeric_scale}))`,
+);
+ok(
+  String(taxMeta.column_default).includes('0.21') && taxMeta.is_nullable === 'NO',
+  `HITO 59: default 0.2100 + NOT NULL (got ${taxMeta.column_default}, nullable=${taxMeta.is_nullable})`,
+);
+
+const defaultedId = randomUUID();
+await db.query(
+  `insert into public.budget_items (id, event_id, concept, amount)
+   values ($1, $2, 'sin alícuota', 1)`,
+  [defaultedId, legacyEvent],
+);
+const defaultedRate = Number(
+  (await db.query('select tax_rate from public.budget_items where id = $1', [defaultedId])).rows[0]
+    .tax_rate,
+);
+ok(defaultedRate === 0.21, `HITO 59: default applies 0.21, not 21 (got ${defaultedRate})`);
+
+await rejects(
+  () =>
+    db.query(
+      `insert into public.budget_items (event_id, concept, amount, tax_rate)
+       values ($1, 'porcentaje', 1, 21)`,
+      [legacyEvent],
+    ),
+  'HITO 59: 0018 rejects a percentage value (21)',
+);
+await rejects(
+  () =>
+    db.query(
+      `insert into public.budget_items (event_id, concept, amount, tax_rate)
+       values ($1, 'fuera de rango', 1, 1.5)`,
+      [legacyEvent],
+    ),
+  'HITO 59: 0018 rejects a rate above 1',
+);
+await db.query(
+  `insert into public.budget_items (event_id, concept, amount, tax_rate)
+   values ($1, '10.5%', 1, 0.105)`,
+  [legacyEvent],
+);
+ok(true, 'HITO 59: 0.105 is accepted as a canonical rate');
 
 const dataTables = "'events','guests','providers','budget_items','timeline_nodes','audit_logs'";
 const leftoverDeletePolicies = (
@@ -1078,10 +1184,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
   await db.exec(readSql('supabase/migrations/0016_redact_audit_capabilities.sql'));
   await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
+  await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0017 can be applied twice (idempotent)');
+ok(idempotent, '0003..0018 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (

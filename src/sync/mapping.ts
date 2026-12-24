@@ -10,6 +10,8 @@
 // abren, porque Postgres guarda texto plano y RLS protege el acceso.
 
 import { openRow, sealRow } from '../db/fieldCrypto';
+import { normalizeTaxRate } from '../logistics/budget';
+export { normalizeTaxRate } from '../logistics/budget';
 
 export const SYNC_TABLES = [
   'events',
@@ -122,7 +124,9 @@ export function remoteToLocal(table: SyncTable, row: RawRow): RawRow {
   const out: RawRow = {};
   for (const column of TABLE_COLUMNS[table]) {
     if (!(column in row)) continue;
-    out[column] = column === 'id' ? row[column] : coerce(column, row[column]);
+    if (column === 'id') out[column] = row[column];
+    else if (table === 'budget_items' && column === 'tax_rate') out[column] = normalizeTaxRate(row[column]);
+    else out[column] = coerce(column, row[column]);
   }
   // `audit_logs.created_at` es nullable en Postgres y WatermelonDB exige number
   // en sus columnas de fecha: una fila sin created_at usaría el reloj de pull.
@@ -158,6 +162,8 @@ export function localToRemote(table: SyncTable, row: RawRow, clock: PushClock = 
         typeof plain[column] === 'string' ? JSON.parse(plain[column] as string) : plain[column];
     } else if (DATE_COLUMNS.has(column)) {
       out[column] = msToIso(plain[column]);
+    } else if (table === 'budget_items' && column === 'tax_rate') {
+      out[column] = normalizeTaxRate(plain[column]);
     } else {
       out[column] = coerce(column, plain[column]);
     }

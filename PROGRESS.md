@@ -1,6 +1,6 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-22
+Actualizado: 2026-12-24
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
@@ -5474,3 +5474,102 @@ cross-tenant, pero sí se pierde el tombstone. Por eso se revocan ambas capas.
    cuarentena + estado «bloqueado» visible). Baja prioridad: sin PII.
 4. Verificación en dispositivo/dev build (background fetch, SecureStore,
    cámara, cifrado en reposo de base, cola y token de invitación).
+
+
+## HITO 59 — la alícuota es una fracción en toda la pila : COMPLETADO
+
+### Problema (verificado contra el código real)
+
+La misma columna tenía dos convenciones a la vez:
+
+- `src/db/repository.ts` (default `0.21`), `app/(organizer)/dashboard.tsx`
+  (convierte % de UI a fracción) y los tests `.wm` ya guardaban **fracción**;
+- `src/logistics/budget.ts` calculaba con **porcentaje** (`taxRate = 21`,
+  `amount * taxRate / 100`), y `src/mocks/mockData.ts` sembraba `21` / `10.5`;
+- Postgres declaraba `tax_rate numeric(5,2) default 21.00`, sin `CHECK`.
+
+Consecuencia: la misma fila `0.21` producía un IVA de **0,21 %** al pasar por
+`sumBudget`, mientras el resto de la app la interpretaba como 21 %; y la base
+aceptaba `21` (que la UI habría leído como 2100 %). El error es silencioso y de
+dos órdenes de magnitud, según qué camino lo lea.
+
+Trampa adicional: migrar `10.5` a fracción dentro de `numeric(5,2)` redondea
+`0.105 → 0.11` (10,5 % se factura como 11 %).
+
+### Decisión
+
+Se porta `0018` de `release/eventops-2026-12-23` (misma numeración, no existía
+en esta rama) y se normaliza en **los bordes**:
+
+1. `0018_budget_tax_rate_fraction.sql`: aborta si hay valores fuera de 0..100
+   (reconciliación manual), **amplía a `numeric(7,4)` antes** de dividir
+   (`10.5 → 0.105` exacto), normaliza `> 1 → /100`, reduce a `numeric(5,4)`,
+   fija `default 0.2100`, `NOT NULL` y `CHECK (0..1)`.
+2. `src/logistics/budget.ts`: `normalizeTaxRate()` (fracción canónica; acepta
+   porcentajes heredados en el borde), `quoteWithShadow` exige `0..1` y
+   `sumBudget` normaliza cada ítem.
+3. `src/sync/mapping.ts`: normaliza `tax_rate` en **pull y push**, así una fila
+   legacy no entra sucia a WatermelonDB ni vuelve sucia a Postgres. Reexporta
+   `normalizeTaxRate` para que los consumidores no dupliquen la regla.
+4. `supabase/schema.sql`: instalación nueva nace con `numeric(5,4) NOT NULL
+   default 0.2100 check (0..1)`; `0018` cubre las bases ya existentes.
+5. `supabase/tests/seed.sql` y `src/mocks/mockData.ts`: fixtures en fracción
+   (el `CHECK` nuevo rechaza `21`).
+
+### Archivos
+
+- `supabase/migrations/0018_budget_tax_rate_fraction.sql` (nuevo).
+- `src/logistics/budget.ts`, `src/sync/mapping.ts`, `src/mocks/mockData.ts`.
+- `__tests__/budget.test.ts`, `__tests__/mapping.test.ts`.
+- `supabase/schema.sql`, `supabase/tests/seed.sql`, `scripts/test-rls.sh`.
+- `supabase/tests/rls_isolation.mjs` (+9 aserciones y `0018` en el replay
+  idempotente).
+
+### Verificación ejecutada
+
+- `npm run test:rls` (PGlite, roles+claims reales) → **136/136** (antes 135; +9).
+- `npm run test:rls:pg` (PostgreSQL 17 real, clúster temporal) → **PASS**.
+- `npm run test:lww` → **28/28**; `npm run test:sync:pg` → **66/66**.
+- `npx jest --forceExit` → **53 suites / 731** (antes 727; +4).
+- `npx tsc --noEmit` → OK.
+
+Las 9 aserciones SQL nuevas: instalación nueva arranca en `0.2100
+numeric(5,4) NOT NULL`; `21.00 → 0.2100`; `10.50 → 0.105` (sin redondear a
+0.11); tipo final `numeric(5,4)`; default aplicado al insertar sin alícuota;
+`21` rechazado; `1.5` rechazado; `0.105` aceptado; re-aplicar `0003..0018` sigue
+siendo idempotente. Las de JS: `sumBudget` normaliza legado (21 y 10.5),
+`mapping` normaliza en pull y push, y `normalizeTaxRate` rechaza 101 y -1.
+
+### Controles negativos
+
+1. `default 0.2100` → `0.2101` en `schema.sql`: falla
+   `HITO 59: fresh install starts at 0.2100` (135/1). Restaurado; 136/136.
+2. Quitar `normalizeTaxRate` de `sumBudget`: falla
+   `sumBudget acepta filas legacy...` (1 de 5 en `budget.test.ts`). Restaurado.
+3. Desactivar el `UPDATE` de normalización en `0018`: la suite **aborta** (la
+   columna no puede reducirse a `numeric(5,4)` con un `21` dentro). Es un fallo
+   ruidoso, no una aserción: no se tomó como evidencia principal.
+
+### Límites honestos
+
+- No se aplicó en Supabase staging ni productivo: la evidencia es PGlite +
+  PostgreSQL 17 local.
+- `0018` **aborta** si encuentra `tax_rate` fuera de 0..100; es deliberado
+  (mejor fallar que adivinar), pero exige revisar datos antes de migrar.
+- El cambio de tipo reescribe `budget_items` y toma lock; aceptable por el
+  tamaño actual, a revisar si la tabla crece.
+- `quoteWithShadow` ya no acepta porcentajes (0..1 obligatorio); la tolerancia a
+  porcentajes vive solo en `normalizeTaxRate` (bordes de datos heredados).
+- La fracción se persiste con 4 decimales (0.1050); no se soportan alícuotas con
+  más precisión (irrelevante para IVA).
+
+### Pendientes (actualizados, en orden)
+
+1. Portar `0020` (rate-limit atómico en Postgres) y **cablearlo** en
+   `functions/app.ts`; hoy el límite es en memoria por proceso.
+2. Portar `0021` (RPC de lectura de invitación por slug) + endpoint público que
+   la consuma sin abrir `guests` a `anon`.
+3. Supabase staging: aplicar `0003..0018`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+4. Outbox de miembros cifrado sin pérdida de intenciones; verificación en
+   dispositivo/dev build (background fetch, SecureStore, cámara, cifrado).
