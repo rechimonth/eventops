@@ -47,10 +47,28 @@ export function sealOfflineQueueSnapshots(
     if (!Array.isArray(parsed)) {
       throw new Error('La cola offline ' + key + ' no tiene el formato esperado.');
     }
+    const knownTables = new Set<string>(LOCAL_BACKUP_TABLES);
     const normalized = parsed.map((item) => {
-      if (!isPlainRecord(item) || !Object.prototype.hasOwnProperty.call(item, 'payload')) return item;
-      const table = typeof item.table === 'string' ? item.table : '';
-      return { ...item, payload: seal(table, item.payload) };
+      if (!isPlainRecord(item)) {
+        throw new Error('La cola offline ' + key + ' contiene una operación inválida.');
+      }
+      const table = item.table;
+      if (
+        typeof item.id !== 'string' || !item.id ||
+        typeof table !== 'string' || !knownTables.has(table) ||
+        (item.op !== 'upsert' && item.op !== 'soft-delete') ||
+        !Number.isInteger(item.attempts) || Number(item.attempts) < 0 ||
+        typeof item.nextRetryAt !== 'number' || !Number.isFinite(item.nextRetryAt) ||
+        !Object.prototype.hasOwnProperty.call(item, 'payload') ||
+        !isPlainRecord(item.payload)
+      ) {
+        throw new Error('La cola offline ' + key + ' contiene un registro incompleto o fuera de alcance.');
+      }
+      const payload = isSealedPayload(item.payload) ? item.payload : seal(table, item.payload);
+      if (!isSealedPayload(payload)) {
+        throw new Error('No se pudo cifrar el payload de la cola offline ' + key + '.');
+      }
+      return { ...item, payload };
     });
     entries[key] = JSON.stringify(normalized);
   }
@@ -263,12 +281,10 @@ export async function withExclusiveLocalMaintenance<T>(work: () => Promise<T>): 
  * every local event may export it through the backup UI; restore remains
  * available to the same owner even on a clean device with no local events.
  */
-export async function exportLocalBackupRecoveryCode(): Promise<string> {
-  const userId = await currentAuthenticatedUserId();
-  const { database } = await import('./database');
-  const collection = database.get('events');
+async function assertLocalEventsOwnedBy(db: Database, userId: string): Promise<void> {
+  const collection = db.get('events');
   const liveEvents = await collection.query().fetch() as unknown as Array<{ ownerId?: string }>;
-  const deletedEventIds = await (database.adapter as typeof database.adapter & {
+  const deletedEventIds = await (db.adapter as typeof db.adapter & {
     getDeletedRecords(table: string): Promise<string[]>;
   }).getDeletedRecords('events');
   const deletedEvents = await Promise.all(
@@ -278,26 +294,37 @@ export async function exportLocalBackupRecoveryCode(): Promise<string> {
   if (localEvents.length === 0 || localEvents.some((event) => event.ownerId !== userId)) {
     throw new Error('Solo el propietario de todos los eventos locales (incluidos los borrados pendientes) puede exportar el código de recuperación.');
   }
+}
+
+export async function exportLocalBackupRecoveryCode(): Promise<string> {
+  const userId = await currentAuthenticatedUserId();
+  const { database } = await import('./database');
+  await assertLocalEventsOwnedBy(database, userId);
   return exportFieldEncryptionRecoveryCode();
 }
 
 export async function createLocalBackup(): Promise<LocalBackupResult> {
-  const userId = await currentAuthenticatedUserId();
   const { database } = await import('./database');
   if (!fieldEncryptionEnabled()) {
     throw new Error('El cifrado local no está habilitado. No se puede crear un backup seguro.');
   }
 
   return withExclusiveLocalMaintenance(async () => {
+    // Ownership is checked inside the exclusive window and BEFORE sealing or
+    // migrating any local record. A manager/staff account cannot trigger
+    // ciphertext rewrites as a side effect of a backup attempt.
+    const userId = await currentAuthenticatedUserId();
+    await assertLocalEventsOwnedBy(database, userId);
+    const recoveryCode = await exportFieldEncryptionRecoveryCode();
+
     const sealReport = await sealExistingRows(database, { store: AsyncStorage, force: true });
     if (sealReport.failed > 0) {
       throw new Error('No se pudo cifrar toda la información legacy. No se creó ningún backup.');
     }
 
     const snapshot = await captureRawSnapshot(database as unknown as LocalDatabase, AsyncStorage);
-    const recoveryCode = await exportLocalBackupRecoveryCode();
-    validateFieldEnvelopesWithRecoveryCode(recoveryCode, snapshot);
     sealOfflineQueueSnapshots(snapshot.asyncStorage, (table, value) => sealPayload(table, value));
+    validateFieldEnvelopesWithRecoveryCode(recoveryCode, snapshot);
 
     // Persist the queue migration as part of the same exclusive maintenance
     // window, so the device itself no longer keeps legacy PII queue payloads
