@@ -287,7 +287,7 @@ export async function createLocalBackup(): Promise<LocalBackupResult> {
     }
 
     const snapshot = await captureRawSnapshot(database as unknown as LocalDatabase, AsyncStorage);
-    const recoveryCode = await exportFieldEncryptionRecoveryCode();
+    const recoveryCode = await exportLocalBackupRecoveryCode();
     validateFieldEnvelopesWithRecoveryCode(recoveryCode, snapshot);
     sealOfflineQueueSnapshots(snapshot.asyncStorage, (table, value) => sealPayload(table, value));
 
