@@ -254,25 +254,42 @@ async function currentAuthenticatedUserId(): Promise<string> {
  * Pauses the app sync loop, headless sync and queue writers before reading or
  * replacing SQLite + AsyncStorage. The caller must return through finally.
  */
-export async function withExclusiveLocalMaintenance<T>(work: () => Promise<T>): Promise<T> {
-  const { getSharedLoop } = await import('../sync/sharedLoop');
-  const { pauseFullSyncForLocalMaintenance, resumeFullSyncAfterLocalMaintenance } =
-    await import('../sync/syncEngine');
-  const { acquireLocalMaintenance } = await import('./localMaintenance');
+// Serialize maintenance owners before pausing the shared sync loop. Without
+// this queue, a second backup attempt could fail to acquire the gate and then
+// resume the first operation's sync loop from its own finally block.
+let exclusiveMaintenanceTail: Promise<void> = Promise.resolve();
 
-  const loop = getSharedLoop();
-  await loop.pause();
-  let releaseGate: (() => void) | null = null;
-  let pausedFullSync = false;
+export async function withExclusiveLocalMaintenance<T>(work: () => Promise<T>): Promise<T> {
+  const previous = exclusiveMaintenanceTail;
+  let releaseTicket!: () => void;
+  const ticket = new Promise<void>((resolve) => { releaseTicket = resolve; });
+  exclusiveMaintenanceTail = previous.then(() => ticket, () => ticket);
+  await previous;
+
   try {
-    await pauseFullSyncForLocalMaintenance();
-    pausedFullSync = true;
-    releaseGate = await acquireLocalMaintenance();
-    return await work();
+    const { getSharedLoop } = await import('../sync/sharedLoop');
+    const { pauseFullSyncForLocalMaintenance, resumeFullSyncAfterLocalMaintenance } =
+      await import('../sync/syncEngine');
+    const { acquireLocalMaintenance } = await import('./localMaintenance');
+
+    const loop = getSharedLoop();
+    let loopPaused = false;
+    let releaseGate: (() => void) | null = null;
+    let pausedFullSync = false;
+    try {
+      await loop.pause();
+      loopPaused = true;
+      await pauseFullSyncForLocalMaintenance();
+      pausedFullSync = true;
+      releaseGate = await acquireLocalMaintenance();
+      return await work();
+    } finally {
+      releaseGate?.();
+      if (pausedFullSync) resumeFullSyncAfterLocalMaintenance();
+      if (loopPaused) loop.resume();
+    }
   } finally {
-    releaseGate?.();
-    if (pausedFullSync) resumeFullSyncAfterLocalMaintenance();
-    loop.resume();
+    releaseTicket();
   }
 }
 
