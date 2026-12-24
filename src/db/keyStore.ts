@@ -199,6 +199,9 @@ export function validateFieldEnvelopesWithRecoveryCode(
           if (record.op === 'soft-delete' && storedRow._status !== 'deleted') {
             throw new Error('la cola soft-delete no coincide con un tombstone del backup');
           }
+          if (record.op === 'upsert' && storedRow._status === 'deleted') {
+            throw new Error('la cola upsert apunta a un registro eliminado en el backup');
+          }
           if (table !== 'events') {
             const eventId = record.op === 'upsert' ? row.event_id : storedRow.event_id;
             if (typeof eventId !== 'string' || !eventIds.has(eventId)) {
