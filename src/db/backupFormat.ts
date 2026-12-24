@@ -117,6 +117,9 @@ export function openLocalBackupFile(
   let payload: unknown;
   try { payload = JSON.parse(plaintext); } catch { fail('el contenido autenticado no contiene JSON válido'); }
   if (!isObject(payload)) fail('el contenido no es un objeto');
+  if (payload.createdAt !== file.createdAt) {
+    fail('la fecha externa del contenedor no coincide con la fecha autenticada del backup');
+  }
   return payload as unknown as LocalBackupPayload;
 }
 
