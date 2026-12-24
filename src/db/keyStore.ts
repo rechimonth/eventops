@@ -118,6 +118,16 @@ export function validateFieldEnvelopesWithRecoveryCode(
       .filter((id): id is string => typeof id === 'string' && id.length > 0),
   );
   const createdByUserId = (snapshot as { createdByUserId?: unknown }).createdByUserId;
+  const writableRetryTables = new Set<string>([
+    'events', 'guests', 'providers', 'budget_items', 'timeline_nodes',
+  ]);
+  const recordsByTable = new Map<string, Map<string, Record<string, unknown>>>();
+  for (const table of LOCAL_BACKUP_TABLES) {
+    const rows = [...(liveTables[table] ?? []), ...(deletedTables[table] ?? [])];
+    recordsByTable.set(table, new Map(
+      rows.filter((row) => typeof row.id === 'string').map((row) => [row.id as string, row]),
+    ));
+  }
 
   for (const [table, columns] of Object.entries(SENSITIVE_COLUMNS)) {
     const rows = [
@@ -147,7 +157,7 @@ export function validateFieldEnvelopesWithRecoveryCode(
 
   const asyncStorage = (snapshot as { asyncStorage?: Record<string, string> }).asyncStorage;
   if (asyncStorage) {
-    const knownTables = new Set<string>(LOCAL_BACKUP_TABLES);
+    const knownTables = writableRetryTables;
     for (const queueKey of ['@eventops/retry-queue', '@eventops/retry-dead-letter']) {
       const raw = asyncStorage[queueKey];
       if (raw === undefined) continue;
@@ -181,17 +191,28 @@ export function validateFieldEnvelopesWithRecoveryCode(
             throw new Error('payload inválido');
           }
           const row = payload as Record<string, unknown>;
-          if (record.op === 'upsert' && table !== 'events' && table !== 'audit_logs') {
-            if (typeof row.event_id !== 'string' || !eventIds.has(row.event_id)) {
+          const tableRows = recordsByTable.get(table);
+          const storedRow = tableRows?.get(row.id as string);
+          if (!storedRow) {
+            throw new Error('el payload referencia una fila que no está en el backup');
+          }
+          if (record.op === 'soft-delete' && storedRow._status !== 'deleted') {
+            throw new Error('la cola soft-delete no coincide con un tombstone del backup');
+          }
+          if (table !== 'events') {
+            const eventId = record.op === 'upsert' ? row.event_id : storedRow.event_id;
+            if (typeof eventId !== 'string' || !eventIds.has(eventId)) {
               throw new Error('el payload referencia un evento que no está en el backup');
             }
+            if (record.op === 'upsert' && storedRow.event_id !== row.event_id) {
+              throw new Error('el payload y la fila del backup pertenecen a eventos distintos');
+            }
           }
-          if (
-            record.op === 'upsert' && table === 'events' &&
-            typeof createdByUserId === 'string' &&
-            row.owner_id !== createdByUserId
-          ) {
-            throw new Error('el payload de evento no pertenece al owner del backup');
+          if (table === 'events' && typeof createdByUserId === 'string') {
+            const ownerId = record.op === 'upsert' ? row.owner_id : storedRow.owner_id;
+            if (ownerId !== createdByUserId) {
+              throw new Error('el payload de evento no pertenece al owner del backup');
+            }
           }
         } catch {
           throw new Error('No se pudo autenticar un payload de la cola ' + queueKey + '.');
