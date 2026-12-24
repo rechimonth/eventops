@@ -344,7 +344,13 @@ export async function createLocalBackup(): Promise<LocalBackupResult> {
 
     const snapshot = await captureRawSnapshot(database as unknown as LocalDatabase, AsyncStorage);
     sealOfflineQueueSnapshots(snapshot.asyncStorage, (table, value) => sealPayload(table, value));
-    validateFieldEnvelopesWithRecoveryCode(recoveryCode, snapshot);
+
+    const createdAt = new Date().toISOString();
+    const payload = makePayload(snapshot, userId, createdAt);
+    // Validate the final document, including owner scope and event references,
+    // before persisting any queue migration back to the live device.
+    validateFieldEnvelopesWithRecoveryCode(recoveryCode, payload);
+    validateLocalBackupPayload(payload, validationOptions(userId, database.schema.version));
 
     // Persist the queue migration as part of the same exclusive maintenance
     // window, so the device itself no longer keeps legacy PII queue payloads
@@ -353,10 +359,6 @@ export async function createLocalBackup(): Promise<LocalBackupResult> {
       .filter((key) => snapshot.asyncStorage[key] !== undefined)
       .map((key) => [key, snapshot.asyncStorage[key]] as [string, string]);
     if (normalizedQueues.length > 0) await AsyncStorage.multiSet(normalizedQueues);
-
-    const createdAt = new Date().toISOString();
-    const payload = makePayload(snapshot, userId, createdAt);
-    validateLocalBackupPayload(payload, validationOptions(userId, database.schema.version));
 
     const finalUserId = await currentAuthenticatedUserId();
     if (finalUserId !== userId) {
