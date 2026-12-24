@@ -21,9 +21,19 @@ if (!isMockMode()) {
     // Nunca generar una clave nueva hasta comprobar SQLite y las colas cifradas.
     // Si la inspección falla, el arranque queda bloqueado en vez de arriesgar datos.
     probeExistingEncryptedData: () => findExistingEncryptedData(database, AsyncStorage),
-  }).then((state) => {
-    // Una vez por instalación: lo que quedó en claro de versiones anteriores.
-    if (state.status === 'enabled') void sealExistingRows(database, { store: AsyncStorage });
+  }).then(async (state) => {
+    // El sellado legacy compite con la sincronización y las escrituras locales.
+    // Se ejecuta con la misma exclusividad que un backup/restauración.
+    if (state.status === 'enabled') {
+      const { withExclusiveLocalMaintenance } = await import('../src/db/localBackup');
+      await withExclusiveLocalMaintenance(() => sealExistingRows(database, { store: AsyncStorage })).then((report) => {
+        if (report.failed > 0) {
+          console.warn(`[db] ${report.failed} filas legacy siguen pendientes de cifrado.`);
+        }
+      });
+    }
+  }).catch((error) => {
+    console.warn('[db] no se pudo completar la inicialización del cifrado local', error);
   });
 }
 
