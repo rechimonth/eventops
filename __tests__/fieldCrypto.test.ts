@@ -497,6 +497,35 @@ describe('llave del cifrado en reposo', () => {
     };
     expect(() => validateFieldEnvelopesWithRecoveryCode(code, snapshot))
       .toThrow(/No se pudo autenticar un payload de la cola/);
+
+    snapshot.asyncStorage['@eventops/retry-queue'] = JSON.stringify([]);
+    expect(() => validateFieldEnvelopesWithRecoveryCode(code, snapshot))
+      .toThrow(/No se pudo autenticar o validar el outbox de colaboradores/);
+  });
+
+  test('rechaza una operación de evento en cola si no pertenece al owner del backup', () => {
+    const code = FIELD_RECOVERY_PREFIX + '11'.repeat(32);
+    const foreign = createFieldCipher(KEY, fixedIv).seal(
+      JSON.stringify({ id: 'event-1', owner_id: 'other-owner', name: 'Evento ajeno' }),
+      'events.payload',
+    );
+    const snapshot = {
+      createdByUserId: 'owner-1',
+      tables: { events: [{ id: 'event-1', owner_id: 'owner-1' }] },
+      deletedRecords: {},
+      asyncStorage: {
+        '@eventops/retry-queue': JSON.stringify([{
+          id: 'retry-event',
+          table: 'events',
+          op: 'upsert',
+          attempts: 0,
+          nextRetryAt: 1766500000000,
+          payload: { __eventops_sealed: foreign },
+        }]),
+      },
+    };
+    expect(() => validateFieldEnvelopesWithRecoveryCode(code, snapshot))
+      .toThrow(/No se pudo autenticar un payload de la cola/);
   });
 
   test('rechaza operaciones incompletas dentro del outbox autenticado', () => {
