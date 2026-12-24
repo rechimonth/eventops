@@ -157,6 +157,14 @@ describe('formato cifrado de backup local', () => {
     expect(() => validateLocalBackupPayload(candidate, options)).toThrow(/no está cifrado/);
   });
 
+  test('rechaza una fecha externa alterada que no coincide con la fecha autenticada', () => {
+    const file = createLocalBackupFile(payload(), backupCipher);
+    const parsed = JSON.parse(file);
+    parsed.createdAt = '2027-01-01T00:00:00.000Z';
+    expect(() => openLocalBackupFile(JSON.stringify(parsed), backupCipher))
+      .toThrow(/fecha externa del contenedor no coincide/);
+  });
+
   test('rechaza un archivo que incluya la sesión o claves fuera del alcance', () => {
     const candidate = payload();
     candidate.asyncStorage['@eventops/auth/token'] = 'token-secreto';
