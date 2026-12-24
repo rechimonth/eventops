@@ -465,7 +465,7 @@ describe('llave del cifrado en reposo', () => {
     const code = FIELD_RECOVERY_PREFIX + '11'.repeat(32);
     const cipher = createFieldCipher(KEY, fixedIv);
     const invalidOutbox = cipher.seal(
-      JSON.stringify({ v: 1, ops: [{ eventId: 'event-1', userId: 'member-1', kind: 'owner' }] }),
+      JSON.stringify({ v: 1, ops: [{ eventId: 'event-1', userId: 'member-1', kind: 'role', role: 'owner', queuedAt: 1766500000000 } ] }),
       'event_members.payload',
     );
     const snapshot = {
