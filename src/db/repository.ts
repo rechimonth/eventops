@@ -2,6 +2,7 @@ import { Database, Model, Q } from '@nozbe/watermelondb';
 import type { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
 import { newUuid } from '../lib/uuid';
+import { withLocalStorageMutation } from './localMaintenance';
 import { normalizeTaxRate } from '../logistics/budget';
 import { generateInviteSlug, isValidInviteSlug } from '../lib/inviteSlug';
 import { checkInKind, nextProviderStatus, PROVIDER_FLOW, type ProviderStatus } from '../logistics/dispatch';
@@ -91,7 +92,7 @@ export interface NewEventInput {
   guestCount?: number;
 }
 
-export async function createEvent(db: Database, input: NewEventInput, writer?: string): Promise<EventModel> {
+async function createEventUnlocked(db: Database, input: NewEventInput, writer?: string): Promise<EventModel> {
   const coords = resolveVenueCoords({}, { venueLat: input.venueLat, venueLng: input.venueLng });
   const events = db.get<EventModel>('events');
   return db.write(async () =>
@@ -126,7 +127,7 @@ export interface UpdateEventInput {
  * guardados, así un cambio parcial (p. ej. solo el venue) no exige reenviar
  * nombre y fecha. `ownerId`, `mode` y `guestCount` no se tocan desde acá.
  */
-export async function updateEvent(
+async function updateEventUnlocked(
   db: Database,
   eventId: string,
   input: UpdateEventInput,
@@ -169,7 +170,7 @@ export interface NewGuestInput {
   inviteSlug?: string;
 }
 
-export async function createGuest(db: Database, input: NewGuestInput, writer?: string): Promise<GuestModel> {
+async function createGuestUnlocked(db: Database, input: NewGuestInput, writer?: string): Promise<GuestModel> {
   const fullName = input.fullName.trim();
   if (!fullName) throw new Error('El invitado necesita un nombre');
   const inviteSlug = input.inviteSlug ?? generateInviteSlug();
@@ -193,7 +194,7 @@ export async function createGuest(db: Database, input: NewGuestInput, writer?: s
   );
 }
 
-export async function assignGuestTable(
+async function assignGuestTableUnlocked(
   db: Database,
   guestId: string,
   tableId: string,
@@ -211,7 +212,7 @@ export async function assignGuestTable(
   );
 }
 
-export async function confirmGuestRsvp(
+async function confirmGuestRsvpUnlocked(
   db: Database,
   guestId: string,
   writer?: string,
@@ -292,7 +293,7 @@ export interface UpdateGuestInput {
  * cambio parcial (p. ej. solo el teléfono) no exige reenviar el nombre ni pisa
  * mesa/RSVP. Registra el reloj LWW y el writer.
  */
-export async function updateGuest(
+async function updateGuestUnlocked(
   db: Database,
   guestId: string,
   input: UpdateGuestInput,
@@ -327,7 +328,7 @@ export interface NewProviderInput {
 
 const DEFAULT_PROVIDER_DURATION_MIN = 60;
 
-export async function createProvider(
+async function createProviderUnlocked(
   db: Database,
   input: NewProviderInput,
   writer?: string,
@@ -369,7 +370,7 @@ export interface UpdateProviderInput {
  * despacho, agenda, dependencias ni QR: esos se gobiernan por sus propias
  * operaciones. Parcial y con reloj LWW + writer.
  */
-export async function updateProvider(
+async function updateProviderUnlocked(
   db: Database,
   providerId: string,
   input: UpdateProviderInput,
@@ -410,7 +411,7 @@ async function nextSortOrder(db: Database, eventId: string): Promise<number> {
   return rows.reduce((max, node) => Math.max(max, node.sortOrder), -1) + 1;
 }
 
-export async function createTimelineNode(
+async function createTimelineNodeUnlocked(
   db: Database,
   input: NewTimelineNodeInput,
   writer?: string,
@@ -455,7 +456,7 @@ export interface UpdateTimelineNodeInput {
  * valores ya guardados, para que un cambio parcial (p. ej. solo el título) no
  * rompa un rango horario que sigue siendo válido.
  */
-export async function updateTimelineNode(
+async function updateTimelineNodeUnlocked(
   db: Database,
   nodeId: string,
   input: UpdateTimelineNodeInput,
@@ -493,7 +494,7 @@ export async function updateTimelineNode(
  * posición (en el caso normal, dos), para no generar churn de sync innecesario.
  * En los extremos es no-op: devuelve el nodo sin escribir.
  */
-export async function moveTimelineNode(
+async function moveTimelineNodeUnlocked(
   db: Database,
   nodeId: string,
   direction: 'up' | 'down',
@@ -543,7 +544,7 @@ function orderTimeline(nodes: TimelineNodeModel[]): TimelineNodeModel[] {
   );
 }
 
-export async function advanceProvider(
+async function advanceProviderUnlocked(
   db: Database,
   providerId: string,
   writer?: string,
@@ -592,7 +593,7 @@ export type QrCheckInResult =
  * empuja después. `late`/`cancelled` (y cualquier estado desconocido) no se
  * avanzan: se reportan para que una persona decida.
  */
-export async function checkInProviderByQr(
+async function checkInProviderByQrUnlocked(
   db: Database,
   eventId: string,
   qrToken: string,
@@ -609,7 +610,7 @@ export async function checkInProviderByQr(
     return { ok: true, kind: 'done', status: provider.status, provider };
   }
 
-  const updated = await advanceProvider(db, provider.id, writer);
+  const updated = await advanceProviderUnlocked(db, provider.id, writer);
   return { ok: true, kind: 'advance', status: updated.status, provider: updated };
 }
 
@@ -620,7 +621,7 @@ export interface NewBudgetItemInput {
   taxRate?: number;
 }
 
-export async function createBudgetItem(
+async function createBudgetItemUnlocked(
   db: Database,
   input: NewBudgetItemInput,
   writer?: string,
@@ -660,7 +661,7 @@ export interface UpdateBudgetItemInput {
  * Edita un ítem de presupuesto (concepto, monto, alícuota) de forma parcial. Los
  * campos no enviados conservan su valor; todos los enviados se validan.
  */
-export async function updateBudgetItem(
+async function updateBudgetItemUnlocked(
   db: Database,
   itemId: string,
   input: UpdateBudgetItemInput,
@@ -689,13 +690,13 @@ export async function updateBudgetItem(
   );
 }
 
-export async function setBudgetItemAmount(
+async function setBudgetItemAmountUnlocked(
   db: Database,
   itemId: string,
   amount: number,
   writer?: string,
 ): Promise<BudgetItemModel> {
-  return updateBudgetItem(db, itemId, { amount }, writer);
+  return updateBudgetItemUnlocked(db, itemId, { amount }, writer);
 }
 
 /** Tablas que la UI puede borrar con tombstone (no incluye `audit_logs`: es server-side). */
@@ -707,7 +708,7 @@ export type DeletableTable = 'events' | 'guests' | 'providers' | 'budget_items' 
  * WatermelonDB no permite `markAsDeleted` sobre `_status === 'created'`.
  * Idempotente: si el registro ya no existe (o ya es tombstone), no falla.
  */
-export async function softDeleteRecord(
+async function softDeleteRecordUnlocked(
   db: Database,
   table: DeletableTable,
   id: string,
@@ -725,3 +726,32 @@ export async function softDeleteRecord(
   }
   await db.write(async () => record.markAsDeleted());
 }
+
+
+// All user-driven WatermelonDB mutations use the same gate as the offline
+// queues. The gate wraps the entire operation (including find/query calls),
+// not just db.write(), so a model fetched before a restore cannot be written
+// back after the database snapshot has been replaced.
+function withLocalWriteGate<Args extends unknown[], Result>(
+  operation: (...args: Args) => Promise<Result>,
+): (...args: Args) => Promise<Result> {
+  return (...args) => withLocalStorageMutation(() => operation(...args));
+}
+
+export const createEvent = withLocalWriteGate(createEventUnlocked);
+export const updateEvent = withLocalWriteGate(updateEventUnlocked);
+export const createGuest = withLocalWriteGate(createGuestUnlocked);
+export const assignGuestTable = withLocalWriteGate(assignGuestTableUnlocked);
+export const confirmGuestRsvp = withLocalWriteGate(confirmGuestRsvpUnlocked);
+export const updateGuest = withLocalWriteGate(updateGuestUnlocked);
+export const createProvider = withLocalWriteGate(createProviderUnlocked);
+export const updateProvider = withLocalWriteGate(updateProviderUnlocked);
+export const createTimelineNode = withLocalWriteGate(createTimelineNodeUnlocked);
+export const updateTimelineNode = withLocalWriteGate(updateTimelineNodeUnlocked);
+export const moveTimelineNode = withLocalWriteGate(moveTimelineNodeUnlocked);
+export const advanceProvider = withLocalWriteGate(advanceProviderUnlocked);
+export const checkInProviderByQr = withLocalWriteGate(checkInProviderByQrUnlocked);
+export const createBudgetItem = withLocalWriteGate(createBudgetItemUnlocked);
+export const updateBudgetItem = withLocalWriteGate(updateBudgetItemUnlocked);
+export const setBudgetItemAmount = withLocalWriteGate(setBudgetItemAmountUnlocked);
+export const softDeleteRecord = withLocalWriteGate(softDeleteRecordUnlocked);
