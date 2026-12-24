@@ -208,7 +208,7 @@ export function validateFieldEnvelopesWithRecoveryCode(
             typeof record.userId !== 'string' || !record.userId.trim() ||
             !['upsert', 'role', 'remove'].includes(String(record.kind)) ||
             typeof record.queuedAt !== 'number' || !Number.isFinite(record.queuedAt) ||
-            (record.kind !== 'remove' && !['owner', 'manager', 'staff'].includes(String(record.role)))
+            (record.kind !== 'remove' && !['manager', 'staff'].includes(String(record.role)))
           ) {
             throw new Error('operación incompleta');
           }
