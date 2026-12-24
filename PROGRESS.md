@@ -1,0 +1,5151 @@
+# EventOps — Progreso de recuperación
+
+Actualizado: 2026-12-22
+Rama de trabajo: `openhands/eventops-sync-hardening`
+Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
+Repo: `rechimonth/eventops` (exclusivo)
+
+## Estado del entorno (ejecución HITO 45)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `b667370`
+  (HITOS 1–44 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Este hito no toca SQL: `test:rls` y `test:lww` no cambiaron y no se
+  reejecutaron. `test:rls:pg` no se reejecutó (sin migración nueva).
+
+## Estado del entorno (ejecución HITO 34)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `555bbca`
+  (HITOS 1–33 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- PostgreSQL nativo no fue necesario: el hito no toca SQL (sin migración nueva).
+  Las suites PGlite/PostgreSQL no cambiaron; `test:rls:pg` no se reejecutó.
+
+## Estado del entorno (ejecución HITO 31)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `4828731`
+  (HITOS 1–30 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (18 s).
+- PostgreSQL nativo no fue necesario: el hito no toca SQL (no hay migración
+  nueva). Las suites PGlite/PostgreSQL no cambiaron; `test:rls:pg` no se reejecutó.
+
+## Estado del entorno (ejecución HITO 30)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `7e8b8e7`
+  (HITOS 1–29 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- PostgreSQL nativo no fue necesario: el hito no toca SQL (no hay migración
+  nueva). Las suites PGlite no cambiaron; `test:rls:pg` no se reejecutó.
+
+## Estado del entorno (ejecución HITO 29)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `2ec1b7a`
+  (HITOS 1–28 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- PostgreSQL 17 nativo instalado (`apt-get install postgresql postgresql-contrib`)
+  porque el hito toca SQL: `npm run test:rls:pg` se ejecutó de verdad → **PASS**.
+
+## Estado del entorno (ejecución HITO 27)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `dab85f2`
+  (HITOS 1–26 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (18 s).
+- PostgreSQL nativo no fue necesario: este hito no toca SQL. `test:rls:pg` no se
+  ejecutó (sin cambios de migraciones); sí corrieron las suites PGlite.
+
+## Estado del entorno (ejecución HITO 24)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `3ad0f6a`
+  (HITOS 1–23 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- Esta ejecución sí dispone de PostgreSQL 17 nativo (`apt-get install postgresql`),
+  así que `npm run test:rls:pg` se ejecutó de verdad: **PASS**.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+
+## Estado del entorno (ejecución HITO 5)
+
+- OpenHands inició correctamente. No fue un caso `SKIPPED — Preparing environment`.
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `fb1a299`
+  (HITOS 1–4 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (19 s).
+- `npx tsc --noEmit` → OK (sin errores).
+- `npm run test:logic` → **65/65** tests OK (9 suites; incluye `syncErrors`).
+- `npm run test:rls` → **35/35** checks OK (PGlite).
+- `npm run test:sync:pg` → **31/31** checks OK (PGlite + código real de sync).
+- `npm run test:rls:pg` → no ejecutado: el entorno no trae PostgreSQL/`psql`.
+  La suite sigue en CI (`postgres:17`).
+
+## HITO 1 — Seguridad y RLS: COMPLETADO
+
+### Archivos
+
+- `supabase/migrations/0003_rls_owner_isolation.sql` (nuevo, aditivo; no toca migraciones históricas).
+- `supabase/tests/rls_isolation.mjs` (nuevo; tests ejecutables con PostgreSQL real vía PGlite).
+- `package.json`: script `test:rls` + devDependency `@electric-sql/pglite`.
+- `.github/workflows/build.yml`: el job `verify` corre `npm run test:rls`.
+
+### Qué implementa la migración
+
+Modelo actual: `events.owner_id` es la raíz de propiedad.
+
+- `events`: SELECT/INSERT/UPDATE/DELETE solo si `owner_id = auth.uid()`.
+  - INSERT y UPDATE usan `WITH CHECK`, así nadie inserta un evento a nombre de otro
+    ni transfiere un evento propio a otro usuario.
+  - `owner_id` toma `default auth.uid()`.
+- `guests`, `providers`, `budget_items`, `timeline_nodes`: acceso solo cuando el
+  `event_id` pertenece a un evento del usuario autenticado.
+  - `USING` protege la fila existente y `WITH CHECK` la fila nueva; por eso un
+    usuario no puede mover un registro propio a un evento de otro.
+- `audit_logs`: SELECT solo del dueño del evento. Sin políticas de escritura para
+  clientes (deny by default).
+- Trigger `log_guest_change()`: `SECURITY DEFINER`, `search_path` fijo, actor real
+  desde `request.jwt.claims->>'sub'`. Escribe auditoría sin abrir INSERT a los
+  clientes. Evita violar la FK si el evento se borra en cascada.
+- Privilegios: `anon` sin acceso a las tablas del dominio; `authenticated` con
+  CRUD bajo RLS; `service_role` conserva acceso total (solo backend).
+- RSVP público: no se agregó ninguna política para `anon` sobre `guests`. El flujo
+  sigue siendo el backend `POST /rsvp` con `service_role` filtrando por
+  `invite_slug`.
+
+### Pruebas de aislamiento (roles y claims reales)
+
+`supabase/tests/rls_isolation.mjs` levanta PostgreSQL (PGlite, WASM), crea los roles
+`anon`, `authenticated` y `service_role`, define `auth.uid()` leyendo
+`request.jwt.claims` y aplica `schema.sql` + `0002` + `0003`. Cada aserción corre
+con `SET ROLE`, nunca como superusuario.
+
+Cubre:
+
+- A solo lee sus events/guests/providers/budget/timeline; B solo los suyos.
+- A no puede UPDATE/DELETE filas de B (0 filas).
+- A no puede INSERTAR hijos en un evento de B (rechazo por `WITH CHECK`).
+- A no puede mover un hijo propio a un evento de B.
+- A no puede transferir su evento a B.
+- El dueño legítimo sí puede crear/editar/borrar sus filas.
+- INSERT de evento sin `owner_id` toma `auth.uid()`.
+- `anon` no lee ni escribe guests/events/audit_logs.
+- `authenticated` sin claims JWT no ve ni crea eventos.
+- Auditoría: cada dueño solo lee la de sus eventos; A no puede escribirla directo.
+- `service_role` ve ambos tenants (bypass RLS, camino del backend).
+
+Resultado: **32 passed, 0 failed**.
+
+Control negativo ejecutado (script temporal, ya borrado): al desactivar RLS, el
+usuario A ve las filas de B. Esto confirma que el test detecta fugas reales y no
+pasa de forma vacía.
+
+### Aplicación de la migración
+
+La migración **no se aplicó a ninguna base Supabase** en esta ejecución (no hay
+credenciales y está prohibido tocar producción). Para aplicarla:
+
+1. Revisar `supabase/migrations/0003_rls_owner_isolation.sql`.
+2. Aplicarla en un proyecto Supabase de staging/desarrollo con `supabase db push`
+   o el mecanismo habitual del proyecto.
+3. Verificar con dos cuentas reales que A no ve datos de B.
+
+## HITO 1 — segunda capa de verificación (ejecución de reconciliación)
+
+Se conservó la implementación previa (`868cc43`) como base. Sobre ella se añadió:
+
+- `supabase/tests/bootstrap.sql`, `supabase/tests/seed.sql`,
+  `supabase/tests/rls_isolation.sql` y `scripts/test-rls.sh`: segunda suite que
+  corre sobre **PostgreSQL real** (clúster temporal local o servicio en CI), con
+  `SET ROLE authenticated/anon` y claims JWT. Complementa la suite PGlite y valida
+  el mismo aislamiento en un motor distinto.
+  - Script: `npm run test:rls:pg`.
+  - CI: job `rls-pg` con `postgres:17`.
+  - Control negativo verificado: al desactivar RLS en `guests`, la suite falla.
+- `functions/server.ts`: `/ai/rsvp-chase` usa `service_role` (bypassa RLS); ahora
+  verifica `events.owner_id = userId` antes de contar y responde 404 si el evento
+  no pertenece al usuario. Cierra una fuga de conteo entre inquilinos sin
+  reconstruir el backend.
+
+Evidencia (2026-12-13):
+- `npm run test:rls` (PGlite) → 32/32.
+- `npm run test:rls:pg` (PostgreSQL 17 real, local y modo externo) → PASS.
+- `npm run test:logic` → 15/15; `npm run typecheck` → OK.
+- Migración `0003` aplicada dos veces seguidas → OK (idempotente).
+
+Nota: el modelo de organizaciones/membresías sigue fuera de alcance (no definido).
+
+## HITO 2 — Almacenamiento local persistente: COMPLETADO
+
+### Archivos
+
+- `src/db/storageMode.ts` (nuevo): selección de adaptador pura y testeable.
+- `src/db/database.ts`: un modo por entorno, sin fallback silencioso.
+- `src/db/watermelonSchema.ts`: esquema v4 (espejo completo de Supabase).
+- `src/db/migrations.ts` (nuevo): migración local v3 → v4.
+- `src/db/models.ts`: modelos alineados 1:1 con el esquema.
+- `supabase/migrations/0004_uniform_sync_columns.sql`: columnas LWW/soft delete
+  uniformes en `events`, `providers`, `budget_items`, `timeline_nodes` + índices.
+- `__tests__/storage.test.ts`: 11 tests (selección de modo + invariantes de esquema).
+- `app.json` + `package.json`: plugin `@morrowdigital/watermelondb-expo-plugin@2.3.3`.
+
+### Comportamiento
+
+- Nativo producción → **SQLite persistente** (`jsi: true`, `dbName: eventops`).
+  Si el módulo nativo no está compilado, se lanza un error explícito; ya no se
+  cae a LokiJS en memoria.
+- `EXPO_PUBLIC_USE_MOCKS=true` (sin `EXPO_PUBLIC_USE_SQLITE`) → LokiJS en memoria,
+  con warning; solo demos.
+- Web producción → LokiJS sobre IndexedDB (persistente); web mock → memoria.
+- `EXPO_PUBLIC_USE_SQLITE=true` fuerza SQLite aunque haya mocks.
+- Esquema v4 agrega `is_deleted`, `last_write_at`, `last_writer`, `owner_id`
+  (events), `invite_slug`, `source`, `phone`, `venue_lat/lng` y timestamps; la
+  migración local v3 → v4 los crea en instalaciones existentes.
+
+### Evidencia (2026-12-13, ejecución de continuación)
+
+- `npm run typecheck` → OK.
+- `npm run test:logic` → 26/26.
+- `npm run test:rls` → 35/35 (incluye 3 checks nuevos de esquema e idempotencia).
+- `npm run test:rls:pg` → PASS.
+- `npx expo config --type prebuild` → exit 0 (el plugin resuelve).
+
+### Límites y pendientes de este hito
+
+- No se compiló un binario nativo (no hay Android SDK/Xcode en el entorno): el
+  plugin se validó a nivel de configuración, no con un build real de EAS.
+- `npx expo-doctor` reporta 2 fallos **preexistentes** (peers de `expo-router` y
+  `sentry-expo` sin instalar, y drift de versiones de `react-native`,
+  `expo-contacts`, `netinfo`, `sentry-expo`). No los introdujo este cambio y no
+  se tocaron para no mezclar alcances; conviene resolverlos en un hito de build.
+
+## HITO 3 — Sincronización bidireccional: COMPLETADO
+
+### Archivos
+
+- `src/sync/mapping.ts` (nuevo): conversión pura Supabase <-> WatermelonDB.
+  - `remoteToLocal` / `localToRemote`: timestamptz ISO <-> epoch ms, coerción de
+    numéricos y booleanos, y **whitelist de columnas** (descarta claves que no
+    existen en el esquema local/remoto).
+  - `splitRemoteRows`: particiona el pull en `created`/`updated`/`deleted`
+    comparando contra los ids locales y usando `is_deleted` como tombstone.
+  - `maxUpdatedAtMs`: marca de agua del pull.
+  - `TABLE_COLUMNS` declarado por tabla; un test lo contrasta contra
+    `watermelonSchema` para detectar desincronización.
+- `src/db/sync.ts`: `pushPull` dejó de ser un stub. Ahora lee lo remoto, decide
+  por LWW (`resolveConflict` con `last_write_at` en ms) qué filas locales
+  empujar (upsert), y devuelve las filas remotas nuevas ya convertidas a formato
+  local. Cliente inyectable (`SyncClient`) para testear con un fake.
+- `src/sync/syncEngine.ts`: reescrito.
+  - Pull sobre **las 5 tablas** (`SYNC_TABLES`, incluida la raíz `events`).
+  - **Incluye tombstones**: ya no filtra `is_deleted = false`; las filas borradas
+    viajan como ids en `deleted`.
+  - **Push de borrados**: los ids en `changes[table].deleted` se empujan como
+    `update { is_deleted: true }` (nunca `DELETE`).
+  - Timestamps convertidos en ambos sentidos (antes Watermelon los colapsaba a 0).
+  - Marca de agua = máximo `updated_at` observado (evita saltos por reloj).
+- `__tests__/mapping.test.ts` (nuevo) y `__tests__/sync.test.ts` (ampliado):
+  conversión ISO/ms, round-trip, tombstones, paridad de columnas y `pushPull`
+  bidireccional (empuja local más nuevo, respeta remoto más nuevo, tombstone en
+  empate, pull con `since`).
+- `package.json`: `test:logic` incluye `mapping.test.ts`.
+
+### Evidencia (2026-12-14)
+
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- `npx tsc --noEmit` → OK (sin errores).
+- `npm run test:logic` → **48/48** (antes 26/26; +22 nuevos).
+- `npm run test:rls` (PGlite) → **35/35** (sin regresión en HITO 1).
+- `npm run test:rls:pg` → no ejecutado en esta sesión: el entorno no tiene
+  PostgreSQL ni `psql`/`pg_ctlcluster` instalados. La suite sigue en CI
+  (`postgres:17`). No se tocó SQL en este hito.
+
+### Límite conocido (para HITO 5)
+
+- WatermelonDB excluye de las consultas locales los registros marcados como
+  borrados (`_status='deleted'`). En un caso borde (borrado local pendiente +
+  pull que vuelve a traer la fila remota) podría producirse un "resurrection".
+  La suite integral con dos usuarios (HITO 5) debe cubrirlo. El LWW por
+  `last_write_at` ya está implementado; falta la prueba end-to-end.
+- El PK remoto es `uuid`. La app todavía no crea registros (la UI usa mocks);
+  cuando se cablee la escritura real, los ids locales deben generarse como UUID
+  para que el `upsert` remoto sea válido. El motor respeta el id tal cual.
+
+## HITO 4 — RetryQueue efectiva: COMPLETADO
+
+Problema: el drenaje vivía inline en `SyncSemaphore.tsx` y solo corría en el
+evento NetInfo; al agotar `MAX_ATTEMPTS` el cambio se descartaba en silencio y
+los borrados encolados no se podían reintentar (`op` solo era `'upsert'`).
+
+### Archivos
+
+- `src/sync/retryDrain.ts` (nuevo): drenaje **puro e inyectable** (sin
+  AsyncStorage ni Supabase), testeable en CI.
+  - `RetryRecord.op` ahora es `'upsert' | 'soft-delete'`.
+  - `RetryStore` (due/remove/reschedule/deadLetter) y `RetryClient`
+    (upsert/softDelete) son interfaces; la cola y el cliente reales se inyectan.
+  - `drainRetryQueue(store, client, now)` procesa cada registro vencido:
+    éxito → `remove`; fallo con intentos → `reschedule` con backoff; fallo al
+    agotar `MAX_ATTEMPTS` → `deadLetter` (**visible, no descartado**).
+  - `'soft-delete'` hace `update { is_deleted: true }` por id; nunca `DELETE`.
+- `src/sync/RetryQueue.ts`: reescrito como implementación de `RetryStore` sobre
+  AsyncStorage + lista de **dead-letter** separada (`@eventops/retry-dead-letter`).
+  Expone `pendingCount`, `deadLetterCount`, `loadDeadLetters`, `clearDeadLetters`.
+- `src/sync/retryClient.ts` (nuevo): adaptador `RetryClient` sobre Supabase
+  (`upsert` / `softDelete`). Aísla la red para que `retryDrain.ts` quede puro.
+- `src/sync/syncEngine.ts`: el push de borrados que falla ahora se **encola**
+  como `op: 'soft-delete'` (antes se perdía al abortar el push).
+- `src/sync/SyncSemaphore.tsx`: el drenaje corre en **tres** momentos:
+  1. al montar (arranque), 2. al recuperar la red, 3. por **temporizador** (60 s).
+  Guard anti-concurrencia (`draining`); reporta por `console.warn` los cambios
+  que caen a dead-letter y muestra el conteo en cuarentena en la UI.
+- `src/sync/useSyncUI.ts`: agrega `dead` al estado del semáforo.
+- `__tests__/retryDrain.test.ts` (nuevo): 8 tests con `RetryStore`/`RetryClient`
+  falsos: upsert OK, soft-delete OK, reprogramación con backoff, dead-letter al
+  agotar intentos, solo vencidos, varios registros, excepción del cliente, cola
+  vacía.
+
+### Evidencia (2026-12-14, ejecución de continuación)
+
+- `npx tsc --noEmit` → OK.
+- `npm run test:logic` → **56/56** (antes 48/48; +8 de `retryDrain.test.ts`).
+- `npm run test:rls` (PGlite) → **35/35** (sin regresión de HITO 1).
+
+### Límite
+
+- No hay un runner de componentes RN en CI: `SyncSemaphore.tsx` se valida por
+  tipos y por la lógica pura de `retryDrain.ts`, no con un render montado.
+
+## HITO 5 — Errores visibles y pruebas integrales: COMPLETADO
+
+### Problema
+
+`syncEngine.fullSync` atrapaba cualquier fallo y emitía siempre `offline`. Un
+401/JWT vencido, un 403 por RLS o un esquema sin migrar quedaban ocultos como
+"sin conexión", y la cola de reintentos gastaba 16 intentos en errores que no se
+arreglan esperando red. Además no había ninguna prueba que ejercitara el motor
+real de sync con dos usuarios.
+
+### Archivos
+
+- `src/sync/syncErrors.ts` (nuevo): clasificación pura de errores.
+  - `classifySyncError(error)` → `{ kind, message, code, status, retriable }`.
+  - Kinds: `offline`, `auth` (401/JWT), `forbidden` (403/`42501`/RLS), `schema`
+    (`42P01`/`42703`/`PGRST204`/`PGRST205`), `conflict` (`23505`/`23514`; FK
+    `23503` sí reintenta por orden de push), `server` (5xx), `unknown`.
+  - `statusForFailure` traduce a estado de UI; `isRetriable` expone la política.
+- `src/sync/syncEngine.ts`:
+  - `SyncStatus` ahora incluye `auth | forbidden | schema`; `fullSync` devuelve
+    `SyncOutcome { status, failure? }` y reporta la causa por `onStatus`.
+  - Solo se encola en `RetryQueue` si el fallo es reintentable. Un 403/RLS o un
+    esquema desactualizado se reporta y Watermelon lo reenvía en el próximo sync
+    (no se gastan 16 reintentos inútiles).
+- `src/sync/useSyncUI.ts`: estados `auth`/`forbidden`/`schema` + `message`.
+- `src/sync/SyncSemaphore.tsx`: muestra el estado clasificado y el mensaje real
+  (truncado a 120 caracteres), en vez de un genérico.
+- `__tests__/syncErrors.test.ts` (nuevo): 9 tests de clasificación y mapeo a UI.
+- `supabase/tests/sync_two_users.mjs` (nuevo): integración con **dos usuarios**
+  sobre PostgreSQL real (PGlite), roles y claims JWT reales.
+  - Ejercita el código **real**: `pushPull` (`src/db/sync.ts`) y
+    `splitRemoteRows` (`src/sync/mapping.ts`), compilados con
+    `tsconfig.sync-test.json` a `.test-build/` (gitignored).
+  - Adaptador `SyncClient` sobre PGlite que emula el upsert de PostgREST
+    (`INSERT ... ON CONFLICT (id) DO UPDATE`) bajo `SET ROLE authenticated`.
+  - Cubre: pull aislado por RLS, push a evento propio, rechazo de insert/upsert
+    en el tenant de B, evento con `owner_id` de B, `owner_id` por defecto
+    (`auth.uid()`), LWW (local viejo no pisa remoto nuevo, local nuevo sí gana),
+    tombstone remoto que no resucita con copia local vieja, empate donde gana el
+    borrado, push de soft delete sin `DELETE` físico, partición del pull en
+    `deleted`, y `anon` sin lectura ni escritura.
+  - Evidencia de clasificación: el rechazo de RLS se clasifica como `forbidden`
+    (no `offline`).
+- `package.json`: `test:sync:pg` (`tsc -p tsconfig.sync-test.json && node ...`);
+  `test:logic` incluye `syncErrors.test.ts`.
+- `.github/workflows/build.yml`: el job `verify` corre `test:sync:pg`.
+- `.gitignore`: `.test-build/`.
+
+### Evidencia (2026-12-14)
+
+- `npx tsc --noEmit` → OK.
+- `npm run test:logic` → **65/65** (antes 56/56; +9 de `syncErrors`).
+- `npm run test:rls` (PGlite) → **35/35** (sin regresión de HITO 1).
+- `npm run test:sync:pg` → **31/31**.
+- No se aplicó ninguna migración ni se tocó Supabase productivo.
+- `functions/server.ts` no se modificó.
+
+### Límites
+
+- La integración corre sobre PGlite (mismo motor PostgreSQL, WASM) y un adaptador
+  que emula PostgREST; no hay un proyecto Supabase real en este entorno. Las
+  políticas RLS y el esquema aplicados son los archivos reales del repo.
+- `SyncSemaphore.tsx` sigue sin test de render (no hay runner de componentes RN);
+  su lógica se valida por tipos y por `syncErrors`/`retryDrain` puros.
+
+## Ejecución 2026-12-15 — PostgreSQL real + cierre de un hueco de tenencia
+
+### Entorno
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- La rama ya existía en origin con HITOS 1–5. Se recuperó y se continuó sobre ella;
+  no se creó otra rama ni se reimplementó nada.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Esta vez el entorno **sí** trae PostgreSQL: `postgresql` 17.12 instalado vía apt.
+
+### `test:rls:pg` ejecutado por primera vez contra PostgreSQL real
+
+Hasta ahora la evidencia RLS era sobre PGlite (PostgreSQL compilado a WASM) con un
+adaptador que emula PostgREST. Nunca se había corrido la suite contra un motor
+PostgreSQL nativo. En esta ejecución:
+
+- `bash scripts/test-rls.sh` → **`RLS isolation suite: PASS`** sobre PostgreSQL 17
+  real (clúster temporal, `rls_tester` no superusuario, `SET ROLE authenticated`).
+
+Esto no reemplaza la prueba contra un proyecto Supabase real (sigue pendiente),
+pero sí elimina la duda de si el comportamiento dependía del emulador.
+
+### Hueco encontrado y cerrado: `timeline_nodes.provider_id`
+
+La política de `timeline_nodes` (0003) validaba `event_id` pero **no** `provider_id`.
+Reproducido sobre el esquema real:
+
+```
+-- como usuario A, con claims reales
+insert into timeline_nodes (event_id, provider_id, ...)
+values ('<evento de A>', '<provider de B>', ...);   -- INSERT 0 1
+```
+
+No era una lectura cruzada directa (`providers` tiene su propia RLS), pero dejaba
+una referencia entre inquilinos: cualquier join futuro sobre `provider_id` la
+convierte en fuga, y el borrado de B puede arrastrar filas de A.
+
+**`supabase/migrations/0005_timeline_provider_tenant_guard.sql`** (aditivo,
+idempotente, recrea solo las políticas INSERT/UPDATE de `timeline_nodes`) exige
+que el `provider_id` pertenezca a un evento del usuario autenticado. La
+verificación es explícita sobre `pe.owner_id = auth.uid()`, así que no depende de
+que la RLS de `providers` siga siendo estricta.
+
+Control negativo ejecutado (misma base, mismo INSERT):
+
+| Estado | Resultado |
+|--------|-----------|
+| sin 0005 | `INSERT 0 1` — el nodo se crea apuntando al provider de B |
+| con 0005 | bloqueado con `42501` |
+
+### Evidencia de esta ejecución
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm test` | **65/65** (9 suites) |
+| `npm run typecheck` | OK |
+| `npm run test:rls` (PGlite) | **38/38** (antes 35: +3 del guard) |
+| `npm run test:sync:pg` (PGlite) | **31/31** |
+| `bash scripts/test-rls.sh` (PostgreSQL 17 real) | **PASS** |
+
+Se agregaron tres aserciones en las dos suites (SQL y PGlite): no insertar un nodo
+con el provider de otro, no mover un nodo propio al provider de otro, y el control
+positivo de que el provider propio sí se puede asociar (para no sobre-restringir).
+
+`0005` quedó cableada en `scripts/test-rls.sh`, `rls_isolation.mjs` (incluido el
+chequeo de idempotencia) y `sync_two_users.mjs`.
+
+### Límite
+
+`0005` tampoco está aplicada contra un proyecto Supabase: no hay credenciales en
+este entorno. Está validada contra PostgreSQL 17 real.
+
+## Ejecución 2026-12-15 (2) — HITO 6: build nativo + re-verificación independiente
+
+### Re-verificación del trabajo recuperado (evidencia, no afirmación)
+
+La rama ya existía en origin con HITOS 1–5 + guard 0005. Se recuperó (no se
+reimplementó) y se re-ejecutó todo en este entorno limpio:
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | OK |
+| `npx jest` | **65/65** (9 suites) |
+| `node supabase/tests/rls_isolation.mjs` (PGlite) | **38/38** |
+| `npm run test:sync:pg` (PGlite) | **31/31** |
+| `bash scripts/test-rls.sh` (PostgreSQL 17 nativo, rol `rls_tester`) | **PASS** |
+
+### HITO 6 — Build nativo: COMPLETADO
+
+`npx expo-doctor` partía de **14/16**. Se corrigieron los dos fallos reales:
+
+1. Peers nativos faltantes (la app podía crashear fuera de Expo Go):
+   `expo-constants`, `expo-status-bar`, `react-native-safe-area-context`,
+   `react-native-screens`, `expo-application`, `expo-device` (requeridos por
+   expo-router y sentry-expo). Se agregó también `expo-dev-client`, que el perfil
+   `development` de `eas.json` (`developmentClient: true`) necesita.
+2. Versiones fuera de SDK 50: `@react-native-community/netinfo` 11.5.2→11.1.0,
+   `expo-contacts` 12.3.1→~12.8.2, `react-native` 0.73.0→0.73.6,
+   `sentry-expo` 7.0.1→~7.2.0. Se fijaron con `npx expo install` (versiones
+   compatibles con el SDK).
+
+Resultado: `npx expo-doctor` → **16/16, sin issues**.
+
+Validación de la configuración nativa:
+- `npx expo config --type public` resuelve OK (incluye el plugin
+  `@morrowdigital/watermelondb-expo-plugin`).
+- `npx expo prebuild --platform android --no-install` → OK. El plugin cableó
+  WatermelonDB JSI en el proyecto nativo generado:
+  - `android/settings.gradle`: `include ':watermelondb-jsi'`
+  - `android/app/build.gradle`: `implementation project(':watermelondb-jsi')`
+  - `MainApplication.kt`: `WatermelonDBJSIPackage()`
+
+  Esto confirma que el almacenamiento SQLite persistente de HITO 2 tiene su
+  módulo nativo correctamente enlazado (no depende de Expo Go).
+- Tras los cambios: `tsc --noEmit` OK y `jest` 65/65 siguen verdes.
+
+No se ejecutó un build EAS completo: requiere `EXPO_TOKEN` y red, y no hay
+credenciales en este entorno. La validación llega hasta config + prebuild nativo.
+
+## Ejecución 2026-12-16 — HITO 7: `updated_at` autoridad del servidor
+
+### Entorno
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **Lección de proceso:** el clon es *shallow* y solo traía `main`; la rama
+  `openhands/eventops-sync-hardening` **ya existía en origin** con HITOS 1–6.
+  Por no verla, se reimplementó HITO 1 localmente (commit `5daa711`, guardado en
+  el ref local `backup/local-hito1-duplicate`, **no pusheado**). Al detectar la
+  rama se descartó ese trabajo y se continuó sobre la existente.
+  → **Antes de escribir código, correr `git fetch origin <rama>` y revisar su
+  contenido.**
+- `npm ci` → OK. PostgreSQL 17.12 disponible.
+
+### Re-verificación independiente del trabajo recuperado
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm run typecheck` | exit 0 |
+| `npm run test:logic` | **65/65** (9 suites) |
+| `npm run test:rls` (PGlite) | 38/38 → **40/40** tras este hito |
+| `npm run test:sync:pg` (PGlite + código real) | 31/31 → **33/33** tras este hito |
+| `bash scripts/test-rls.sh` (PostgreSQL 17 nativo) | **PASS** |
+
+Todo lo de HITOS 1–6 se reproduce en este entorno limpio.
+
+### Defecto real encontrado y corregido
+
+El cursor del pull incremental es `updated_at > lastPulledAt`, pero `updated_at`
+lo escribía el **cliente**: `localToRemote` (`src/sync/mapping.ts`) le pasa
+`clock.now = new Date().toISOString()` del dispositivo.
+
+Consecuencia con dos dispositivos y un reloj desfasado:
+
+- Reloj **atrasado**: el equipo escribe `updated_at` en el pasado. El otro
+  dispositivo ya avanzó su cursor y **nunca trae esa fila**. El cambio se pierde
+  en silencio, sin error ni dead-letter.
+- Reloj **adelantado**: el cursor salta al futuro y congela los pulls siguientes.
+
+Ninguna suite lo cubría: `sync_two_users.mjs` solo probaba que el cursor filtra
+filas viejas, que es justamente el comportamiento que falla.
+
+**Fix — `supabase/migrations/0006_server_updated_at.sql`** (aditivo e
+idempotente, no toca 0002–0005): trigger `BEFORE INSERT OR UPDATE` que fuerza
+`updated_at = now()` en las 5 tablas de sync. El cliente deja de decidir el
+cursor.
+
+`last_write_at` **sigue** siendo del cliente a propósito: es el reloj que resuelve
+Last-Write-Wins. Separar los dos relojes es lo que permite un cursor monótono sin
+romper la semántica de conflicto — por eso el test verifica ambas cosas a la vez.
+
+### Regresiones añadidas (fallan si alguien quita el trigger)
+
+- `rls_isolation.mjs`: INSERT y UPDATE con `updated_at = '2001-01-01'` → el
+  servidor lo pisa (2 aserciones nuevas; de 38 a 40).
+- `sync_two_users.mjs`: un push con `now` de 2001 a través del `pushPull` **real**
+  queda con `updated_at` del servidor, y `last_write_at` conserva 2001
+  (2 aserciones nuevas; de 31 a 33). Esta aserción falló primero porque
+  `sync_two_users.mjs` no aplicaba `0006`: detecta la migración faltante, que es
+  exactamente lo que debe hacer.
+- `0006` cableada en `scripts/test-rls.sh`, `rls_isolation.mjs` y
+  `sync_two_users.mjs`; la idempotencia ahora cubre `0003..0006`.
+
+### Evidencia (2026-12-16)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm run typecheck` | exit 0 |
+| `npm run test:logic` | **65/65** |
+| `npm run test:rls` (PGlite) | **40/40** |
+| `npm run test:sync:pg` | **33/33** |
+| `npm run test:rls:pg` (PostgreSQL 17 real) | **PASS** |
+
+Ninguna migración se aplicó a Supabase; no se tocó `functions/server.ts`.
+
+### Límite que queda abierto (honesto)
+
+`updated_at = now()` es monótono por reloj, pero **no** por orden de commit: dos
+transacciones concurrentes pueden commitear fuera de orden y una fila con
+`updated_at` menor podría llegar después de que otro dispositivo avanzó el
+cursor. Cerrarlo del todo requiere un cursor lógico (`xmin`, una secuencia o
+`pg_current_snapshot`). Con pocos dispositivos el riesgo es bajo, pero es real y
+es el próximo candidato natural (HITO 8).
+
+## Ejecución 2026-12-17 — HITO 8: cursor con ventana de solape verificada
+
+### Entorno
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **Continuidad respetada:** antes de escribir código se hizo
+  `git fetch --depth=50 origin openhands/eventops-sync-hardening`; la rama ya
+  existía con HITOS 1–7 (`0316809`). Se recuperó y se continuó sobre ella; no se
+  creó otra rama ni se reimplementó nada.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (18 s).
+- Esta vez el entorno **no** trae PostgreSQL nativo (`psql`/`pg_ctlcluster`
+  ausentes). La verificación RLS/sync corre sobre PGlite (mismo motor, WASM).
+  `test:rls:pg` queda para CI (`postgres:17`), como en ejecuciones previas.
+
+### Re-verificación del trabajo recuperado (antes del hito)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **65/65** |
+| `npm run test:rls` (PGlite) | **40/40** |
+| `npm run test:sync:pg` (PGlite + código real) | **33/33** |
+
+Todo HITOS 1–7 se reproduce en este entorno limpio.
+
+### Problema
+
+`updated_at = now()` (0006) es monótono por reloj, pero **no por orden de
+commit**: dos transacciones concurrentes pueden commitear fuera de orden. Una
+fila cuyo `updated_at` (inicio de transacción) es anterior al cursor que otro
+dispositivo ya avanzó **nunca se trae** y el cambio se pierde en silencio. No
+había ninguna prueba que lo reprodujera.
+
+### Fix — ventana de solape verificada
+
+- `src/sync/cursor.ts` (nuevo, puro y testeable):
+  - `DEFAULT_OVERLAP_MS = 5 min`.
+  - `pullSinceMs(cursor, overlap)` → `max(0, cursor - overlap)`; cursor 0 (primer
+    sync) devuelve 0 (trae todo).
+  - `nextWatermark(prev, rows)` → `max(prev, maxUpdatedAtMs(rows))`, nunca
+    retrocede.
+- `src/sync/syncEngine.ts` (`pullChanges`): consulta
+  `updated_at >= cursor - overlap` (`gte`, inclusivo en el borde) y avanza el
+  cursor con `nextWatermark`. La aplicación local es idempotente (upsert por id),
+  así que releer la ventana no tiene efecto; una fila que commiteó tarde, dentro
+  de la ventana, se recupera.
+- `src/db/sync.ts` (`pushPull`): mismo criterio (`overlapMs` configurable;
+  `overlapMs: 0` = cursor estricto) para que la implementación de referencia y
+  las pruebas de integración se comporten igual que el motor.
+- `supabase/migrations/0007_cursor_indexes.sql` (aditivo, idempotente): índices
+  `updated_at` **sin predicado** en las 5 tablas. Los de 0004 son parciales
+  (`where is_deleted = false`) y no cubren tombstones, que el pull ahora incluye.
+
+### Pruebas
+
+- `__tests__/cursor.test.ts` (nuevo, 9 tests): ventana, clamp a 0, overlap 0,
+  cursor monótono, no retroceso, y el caso de commit fuera de orden (estricto la
+  pierde, con solape se recupera).
+- `__tests__/sync.test.ts`: la aserción de cursor estricto pasa a
+  `overlapMs: 0`; se agrega un test que prueba que la ventana recupera la fila
+  tardía.
+- `supabase/tests/sync_two_users.mjs`: **reproduce la carrera con SQL real**.
+  Inserta una fila con `updated_at = cursor - 60 s` (trigger deshabilitado solo
+  para el fixture, restaurado en `finally`) y verifica:
+  - cursor estricto (`overlapMs: 0`) **no** la trae → la carrera existe;
+  - ventana de solape (por defecto) **sí** la trae.
+- `supabase/tests/rls_isolation.mjs`: 0007 se aplica; se afirma que existen los 5
+  índices de cursor; la idempotencia ahora cubre `0003..0007`.
+- `scripts/test-rls.sh`: aplica 0007.
+- `package.json`: `test:logic` incluye `cursor.test.ts`.
+
+### Evidencia (2026-12-17)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **74/74** (antes 65; +9 de cursor) |
+| `npm run test:rls` (PGlite) | **41/41** (antes 40; +1 índice 0007) |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** (antes 33; +2 carrera/solape) |
+| `npm run test:rls:pg` | no ejecutado: sin PostgreSQL nativo en esta sesión (sigue en CI) |
+
+Ninguna migración se aplicó a Supabase; no se tocó `functions/server.ts`.
+
+### Límite honesto que queda
+
+La ventana acota la carrera al tiempo entre el **inicio** de una transacción
+(que fija `now()`) y el pull que avanza el cursor. Con 5 min y transacciones
+cortas el riesgo es despreciable, pero **no es un cierre exacto**: una
+transacción abierta más que la ventana aún podría perderse. Un cierre exacto
+requiere un cursor de commit (`xmin`/snapshot/`track_commit_timestamp`), que un
+Supabase gestionado no expone de forma simple; queda documentado, no fingido.
+
+## Hitos pendientes (continuar en próximas ejecuciones)
+
+- **Aplicar 0003..0007 a un proyecto Supabase real** y reejecutar
+  `test:rls:pg` + `test:sync:pg` contra él. Todo lo verificado hasta ahora es
+  PostgreSQL real local y PGlite, nunca el proyecto remoto.
+- **Cierre exacto de la carrera de commit** (opcional): cursor lógico
+  `xmin`/snapshot si se migra a un Postgres propio o se habilita
+  `track_commit_timestamp`. La ventana de solape ya cubre el caso práctico.
+- Pendiente de cableado de UI real: la UI todavía usa mocks; cuando se conecte la
+  escritura, los ids locales deben generarse como UUID para el upsert remoto.
+- Auditoría: `trg_guest_audit` cubre solo `guests`; las demás tablas no generan
+  `audit_logs`.
+
+## Reglas de continuidad
+
+- **Antes de escribir código:** `git fetch origin openhands/eventops-sync-hardening`
+  y leer este archivo + `git log`. El clon es *shallow* y solo trae `main`; la rama
+  de trabajo no aparece hasta hacer fetch (en la ejecución del 2026-12-16 se
+  duplicó HITO 1 por no hacerlo).
+- Seguir en `openhands/eventops-sync-hardening`; no crear ramas duplicadas.
+- Un hito principal por ejecución, con tests ejecutados y evidencia.
+- No reescribir migraciones históricas; cambios aditivos.
+- No tocar `functions/server.ts` ni reconstruir el backend.
+- No aplicar migraciones a producción ni introducir secretos.
+
+## Ejecución 2026-12-17 (2) — Verificación nativa de HITOS 1–8
+
+### Entorno
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **Incidencia de continuidad (corregida y registrada):** el clon solo traía
+  `main`; se creó una rama local desde `9687a8e` y se reimplementó HITO 1 antes
+  de descubrir que `origin/openhands/eventops-sync-hardening` ya existía con
+  HITOS 1–8 (`7c97f97`). El `git push` fue rechazado (non-fast-forward); se hizo
+  `git fetch`, se preservó el commit local en la rama local
+  `backup/hito1-local-236bcca` y se continuó sobre la rama remota. No se forzó
+  push ni se borró nada. **Regla reforzada: `git fetch` de la rama de trabajo
+  antes de escribir una sola línea.**
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Esta sesión **sí** dispone de PostgreSQL 17 nativo (instalado en el
+  contenedor), por lo que se pudo ejecutar `test:rls:pg`, que en las sesiones
+  anteriores nunca había corrido.
+
+### Re-verificación sobre la rama recuperada (`7c97f97`)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **74/74** (10 suites) |
+| `npm run test:rls` (PGlite) | **41/41** |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** — primera ejecución nativa |
+
+`test:rls:pg` corre con el rol **no-superusuario** `rls_tester`, que hace
+`SET ROLE authenticated|anon`: no elude RLS.
+
+### Controles extra nativos (no estaban en la suite)
+
+- **Idempotencia:** aplicar `0003..0007` dos veces y luego la suite → PASS.
+- **Control negativo:** eliminar la política `events_owner_select` y correr la
+  suite → falla con `A: esperaba 2 eventos propios, vio 0`. La suite no es vacua.
+
+### Estado
+
+- HITOS 1–8 quedan verificados en un entorno limpio. La brecha
+  "`test:rls:pg` nunca ejecutado" queda cerrada **localmente**.
+- Sin cambios de código en esta ejecución: recuperación + verificación nativa +
+  bitácora. El commit local duplicado quedó aislado en una rama de respaldo y
+  **no** se integró.
+
+### Pendientes (sin cambios respecto de arriba)
+
+- Aplicar `0003..0007` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en el encargo actual: no se aplican
+  migraciones a Supabase productivo).
+- Cierre exacto de la carrera de commit (cursor lógico), opcional.
+- Cableado de UI a escritura real (ids UUID locales para el upsert remoto).
+- Auditoría: `trg_guest_audit` cubre solo `guests`; el resto no genera
+  `audit_logs` (candidato a próximo hito acotado).
+
+## Ejecución 2026-12-17 (3) — HITO 9: los borrados locales ya no resucitan
+
+### Entorno
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **Continuidad respetada:** antes de escribir código se hizo
+  `git fetch --depth=50 origin openhands/eventops-sync-hardening`. La rama ya
+  existía con HITOS 1–8 (`bf38d45`); se recuperó y se continuó sobre ella. No se
+  creó otra rama ni se reimplementó nada.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (17 s).
+- Esta sesión **no** trae PostgreSQL nativo (`psql`/`pg_ctlcluster` ausentes), así
+  que RLS/sync se verifican sobre PGlite. `test:rls:pg` queda para CI
+  (`postgres:17`), igual que en la ejecución anterior.
+
+### Re-verificación del trabajo recuperado (antes del hito)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **74/74** (10 suites) |
+| `npm run test:rls` (PGlite) | **41/41** |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** |
+
+Todo HITOS 1–8 se reproduce en este entorno limpio.
+
+### Defecto real encontrado y corregido: resurrección de borrados locales
+
+Era el límite documentado en HITO 3 y nunca se había probado de punta a punta.
+**Sí existía, y con pérdida total del borrado.**
+
+Secuencia real de `synchronize` (`@nozbe/watermelondb`): `pullChanges` →
+`applyRemoteChanges` → `pushChanges`. En el pull, `database.get(t).query().fetchIds()`
+**excluye** los registros con `_status = 'deleted'`. Por eso una fila que el
+usuario borró y todavía no se propagó se clasificaba como `created`. Entonces
+`applyRemoteChanges` hacía exactamente esto (log real capturado en el test):
+
+```
+[Sync] Server wants client to create record events#e1, but it already exists
+locally and is marked as deleted. ... Will delete local record and recreate it instead.
+```
+
+`applyRemoteChanges` destruye el tombstone y recrea la fila con
+`prepareCreateFromRaw` → `_status: 'synced'`. Resultado medido: el registro
+reaparece en la UI **y como ya está "sincronizado" no se empuja nada**, así que
+el borrado se pierde en silencio (sin error, sin dead-letter, sin retry). La
+ventana de solape de HITO 8 amplifica el problema: cada pull relee 5 minutos de
+filas, incluidas las que el usuario acaba de borrar.
+
+Reproducido con WatermelonDB real (LokiJS) antes del fix: `deleted before sync:
+['e1']` → `deleted after sync: []`, `_status: 'synced'`, `pushChanges` nunca se
+llamó.
+
+### Fix
+
+- `src/sync/mapping.ts` — `splitRemoteRows(table, rows, localIds, locallyDeletedIds)`:
+  una fila remota viva cuyo id tiene borrado local pendiente se **omite**. El
+  push posterior (que corre después del pull) propaga el borrado.
+- `src/sync/pullPlan.ts` (nuevo) — `buildTablePull(table, rows, state)`: reúne
+  `fetchLocalIds()` **y** `fetchDeletedIds()` (`adapter.getDeletedRecords`, la
+  API que el propio WatermelonDB usa) y delega en `splitRemoteRows`. Se inyecta
+  el estado local para poder testear con el adaptador real.
+- `src/sync/syncEngine.ts` — el pull usa `buildTablePull` con
+  `database.adapter.getDeletedRecords(table)`.
+
+Política de conflicto explícita (**delete-wins**): un borrado local pendiente gana
+sobre una edición remota concurrente, igual que ya ocurría con los tombstones
+remotos (`resolveConflict` en empate). Es preferible a recrear la fila, que es
+justamente el defecto. Queda documentado, no fingido: una edición remota
+concurrente sobre un registro borrado localmente se descarta.
+
+### Pruebas
+
+- `__tests__/mapping.test.ts`: **+5** casos puros (no resucita, gana el borrado
+  aunque el remoto parezca más nuevo, otras filas del mismo pull sí se aplican,
+  tombstone remoto sigue viajando como `deleted`, sin borrados locales no cambia).
+- `__tests__/syncEngine.wm.test.ts` (nuevo): integración con **WatermelonDB real
+  (LokiJS) y `synchronize` real**, usando el código de producción
+  (`buildTablePull` + `splitRemoteRows`):
+  1. borrado local pendiente + fila remota viva → el registro **no** reaparece y
+     el borrado se envía (`deleted` contiene `e1`, nunca `created`/`updated`);
+  2. **control negativo** con el comportamiento anterior → la fila vuelve viva y
+     no se empuja ningún borrado (el test detecta la regresión, no pasa en vacío);
+  3. tombstone remoto → borra el registro local.
+- `package.json`: script `test:sync:wm` (`jest ... --forceExit`; LokiJS deja un
+  temporizador vivo) y `forceExit: true` en la config de jest para que `npm test`
+  no quede colgado.
+- `.github/workflows/build.yml`: el job `verify` corre `npm run test:sync:wm`.
+
+### Evidencia (2026-12-17)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **79/79** (antes 74; +5 de mapping) |
+| `npm test` (todas las suites) | **82/82**, 11 suites |
+| `npm run test:rls` (PGlite) | **41/41** (sin regresión) |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** (sin regresión) |
+| `npm run test:sync:wm` (WatermelonDB real) | **3/3** |
+
+No se aplicó ninguna migración ni se tocó Supabase; no se modificó
+`functions/server.ts`; no hubo cambios de esquema remoto.
+
+### Pendientes (actualizados)
+
+- Aplicar `0003..0007` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- Cierre exacto de la carrera de commit (cursor lógico `xmin`/snapshot), opcional.
+- Cableado de UI a escritura real: la UI todavía usa mocks; cuando se conecte,
+  los ids locales deben generarse como UUID para el upsert remoto.
+- Auditoría: `trg_guest_audit` cubre solo `guests`; el resto no genera
+  `audit_logs`.
+- `applyRemoteChanges` de WatermelonDB registra un `logError` cuando recrea un
+  registro; con este fix ya no se dispara en el camino normal, pero conviene no
+  confundirlo con un fallo si apareciera por otra causa.
+
+## Ejecución 2026-12-18 (4) — HITO 10: auditoría uniforme para todas las entidades
+
+### Entorno
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **Continuidad respetada:** `git fetch origin openhands/eventops-sync-hardening`
+  recuperó HITOS 1–9 (`254bdb0`). Se continuó sobre esa rama; no se creó otra.
+  (El intento inicial de esta sesión reimplementó HITO 1 en paralelo; se
+  descartó al detectar la rama remota. Queda preservado localmente en
+  `local-backup/hito1-duplicate`, sin push.)
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- PostgreSQL 17.12 instalado en el contenedor; `test:rls:pg` corre nativo.
+
+### Re-verificación del trabajo recuperado (antes del hito)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **79/79** (10 suites) |
+| `npm run test:rls` (PGlite) | **41/41** |
+| `npm run test:rls:pg` (PostgreSQL 17 real) | PASS |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** |
+| `npm run test:sync:wm` (WatermelonDB real) | **3/3** |
+
+### Defecto real corregido: solo `guests` dejaba auditoría
+
+Hasta 0007, `trg_guest_audit` era el único trigger de auditoría. `providers`,
+`budget_items`, `timeline_nodes` y la raíz `events` no generaban `audit_logs`,
+así que los cambios sobre proveedores, presupuesto, cronograma y el propio
+evento quedaban sin rastro. Estaba documentado como pendiente acotado.
+
+### Fix — `supabase/migrations/0008_audit_all_entities.sql` (nueva, aditiva)
+
+- Generaliza el trigger a `public.log_row_change()`:
+  - `events` usa `id` como `event_id`; las tablas hijas usan `event_id`.
+  - `SECURITY DEFINER` + `search_path = public, pg_temp`: los clientes siguen
+    SIN poder escribir `audit_logs`; solo el trigger escribe.
+  - `actor` = `sub` del JWT (`request.jwt.claims` o `request.jwt.claim.sub`),
+    con `session_user` como último recurso.
+  - No audita borrados en cascada cuando el evento padre ya no existe (evita
+    violar la FK `audit_logs.event_id`).
+- Triggers AFTER INSERT/UPDATE/DELETE en `guests`, `providers`,
+  `budget_items`, `timeline_nodes` y `events` (reemplaza `trg_guest_audit`).
+- Idempotente: re-aplicar 0008 no duplica triggers.
+
+### Pruebas añadidas
+
+- `supabase/tests/rls_isolation.mjs` (PGlite, `npm run test:rls`): **+8** casos.
+  - UPDATE auditado en `events`, `guests`, `providers`, `budget_items`,
+    `timeline_nodes`.
+  - INSERT y DELETE de `providers` auditados.
+  - `actor` de auditoría = `sub` del JWT.
+  - Ajuste de la aserción "A solo ve su auditoría" para derivar los eventos
+    propios dinámicamente (el test crea un evento extra legítimo).
+  - Idempotencia extendida a `0003..0008`.
+- `supabase/tests/rls_isolation.sql` (PostgreSQL real, `npm run test:rls:pg`):
+  verifica INSERT de las cuatro tablas hijas, UPDATE de `events` y DELETE de
+  `providers`, con `actor` correcto.
+- `scripts/test-rls.sh`, `supabase/tests/rls_isolation.mjs` y
+  `supabase/tests/sync_two_users.mjs`: aplican 0008 en orden.
+
+### Evidencia (2026-12-18)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **79/79** |
+| `npm run test:rls` (PGlite) | **49/49** (antes 41; +8) |
+| `npm run test:rls:pg` (PostgreSQL 17 real) | PASS |
+| `npm run test:sync:pg` | **35/35** (sin regresión) |
+| `npm run test:sync:wm` | **3/3** (sin regresión) |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- Cierre exacto de la carrera de commit (cursor lógico `xmin`/snapshot), opcional.
+- Cableado de UI a escritura real: la UI todavía usa mocks; al conectarla, los
+  ids locales deben generarse como UUID para el upsert remoto.
+- `audit_logs` no se sincroniza al cliente (es server-side); si se quiere
+  mostrar en la app, definir política de retención y endpoint de lectura.
+
+---
+
+## HITO 11 — Capa de datos LIVE (UI ↔ WatermelonDB): COMPLETADO
+
+Ejecución 2026-12-18. El entorno inició correctamente (no fue
+`SKIPPED — Preparing environment`). Se recuperó `openhands/eventops-sync-hardening`
+@ `02e0409` (HITOS 1–10) y se continuó sobre esa rama.
+
+### Defecto real corregido: la UI no tenía capa de datos real
+
+En modo live, `app/(organizer)/dashboard.tsx` solo mostraba
+"Conecta Supabase…": no leía ni escribía nada. Toda la UI operaba contra
+`MockProvider` (estado en memoria). El motor de sync existía pero no tenía
+consumidor. Además, los ids locales no se generaban como UUID, así que un
+`upsert` contra una columna `uuid` de Postgres habría fallado.
+
+### Implementación
+
+- `src/lib/uuid.ts` (nuevo): `newUuid()` RFC 4122 v4 (`crypto.randomUUID` →
+  `getRandomValues` → fallback). Los ids locales ahora son UUID válidos.
+- `src/logistics/dispatch.ts` (nuevo): `PROVIDER_FLOW` + `nextProviderStatus`,
+  extraídos para compartirlos entre mock y live (una sola definición del flujo).
+- `src/db/repository.ts` (nuevo): capa local-first con `Database` inyectado.
+  - Observers: `observeEvents/Guests/Providers/Timeline/Budget`.
+  - Escrituras: `createEvent`, `createGuest`, `assignGuestTable`,
+    `confirmGuestRsvp`, `advanceProvider`, `setBudgetItemAmount`,
+    `softDeleteRecord`.
+  - Toda escritura fija `last_write_at = Date.now()` y `is_deleted = false`;
+    los ids son UUID. El borrado usa tombstone (`markAsDeleted`) para que el
+    sync lo propague como soft delete; un registro nunca sincronizado
+    (`_raw._status === 'created'`) se destruye, porque WatermelonDB no permite
+    `markAsDeleted` en ese estado.
+- `src/live/LiveProvider.tsx` (nuevo): proveedor live con la misma forma que
+  `MockProvider`, suscripto a los observers. Expone `loading`/`error` (no
+  oculta fallos) y `createEvent` (owner = `auth.uid()`).
+- `app/(organizer)/dashboard.tsx`: se extrajo `DashboardBody` compartido; el
+  modo live usa `LiveProvider` (lee/escribe WatermelonDB), con estados de
+  carga/error y alta de evento cuando no hay ninguno. El modo mock conserva su
+  comportamiento (Gantt demo +30min).
+- `src/mocks/MockProvider.tsx`: usa `nextProviderStatus` (sin FLOW duplicado).
+
+### Pruebas añadidas
+
+- `__tests__/dispatch.test.ts` (puro, `test:logic`): avance del flujo, estado
+  terminal y estado desconocido.
+- `__tests__/repository.wm.test.ts` (WatermelonDB real + LokiJS, `test:sync:wm`):
+  - `createEvent`/`createGuest` generan UUID v4 y campos LWW;
+  - `observeGuests` emite y filtra por `event_id`;
+  - `assignGuestTable`/`confirmGuestRsvp` actualizan el registro;
+  - `advanceProvider` recorre el flujo hasta `done`;
+  - `softDeleteRecord` destruye un registro nunca sincronizado.
+
+### Evidencia (2026-12-18)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **82/82** (11 suites; antes 79, +3) |
+| `npm run test:sync:wm` | **9/9** (antes 3; +6) |
+| `npm run test:rls` (PGlite) | **49/49** (sin regresión) |
+| `npm run test:sync:pg` | **35/35** (sin regresión) |
+| `npm run test:rls:pg` | no ejecutado: el contenedor no trae PostgreSQL; no hubo cambios de esquema/migraciones en este hito |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build: `LiveProvider` depende de un dev build
+  con SQLite (Expo Go no incluye WatermelonDB). En web usa LokiJS/IndexedDB.
+- `createProvider`/`createTimelineNode` en el repositorio: la UI live aún no
+  crea proveedores ni nodos (solo los lee y avanza estado). Próximo hito natural.
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- Cierre exacto de la carrera de commit (cursor lógico `xmin`/snapshot), opcional.
+- `audit_logs` no se sincroniza al cliente (es server-side).
+
+---
+
+## HITO 12 — Alta de proveedores y nodos de cronograma desde la UI live: COMPLETADO
+
+Ejecución 2026-12-18. El entorno inició correctamente (no fue
+`SKIPPED — Preparing environment`). Se recuperó `openhands/eventops-sync-hardening`
+@ `e0979b1` (HITOS 1–11) y se continuó sobre esa rama; no se creó otra.
+
+### Defecto real corregido: la UI live no podía crear proveedores ni cronograma
+
+El repositorio solo exponía lectura (`observeProviders`/`observeTimeline`) y
+`advanceProvider`. `LiveProvider` no tenía forma de dar de alta un proveedor ni
+un nodo de cronograma, así que el flujo live quedaba incompleto: un evento nuevo
+nunca podía poblarse desde la app (había que insertar por fuera). Además,
+`providers.qr_token` es `unique not null` en Supabase: cualquier alta debía
+generar un token único o el upsert habría fallado.
+
+### Implementación
+
+- `src/db/repository.ts`:
+  - `createProvider(db, input, writer?)`: id UUID v4, `status` inicial del flujo
+    (`pending`), `duration_min` default 60, `qr_token = QR-<uuid>` único,
+    `is_deleted = false`, `last_write_at`/`last_writer` (LWW). Valida nombre y
+    categoría no vacíos.
+  - `createTimelineNode(db, input, writer?)`: id UUID v4, `sort_order`
+    incremental por evento (máximo + 1) para no reordenar al insertar,
+    `provider_id` opcional, campos LWW. Valida título y rango
+    (`ends_at >= starts_at`).
+- `src/live/LiveProvider.tsx`: expone `createProvider`/`createTimelineNode`,
+  ligados al `eventId` activo y con `last_writer = auth.uid()`; falla con mensaje
+  claro si no hay evento.
+- `app/(organizer)/dashboard.tsx`: `DashboardBody` acepta `actions`; en modo live
+  se agrega `LiveCreateForms` (alta de proveedor y de nodo con inicio relativo
+  en minutos + duración). El modo mock queda intacto.
+
+### Pruebas añadidas
+
+- `__tests__/repository.wm.test.ts` (WatermelonDB real + LokiJS, `test:sync:wm`):
+  - `createProvider` genera UUID v4, `qr_token` no vacío y distinto entre
+    proveedores, status `pending`, `duration_min` 60, campos LWW y se observa por
+    evento.
+  - `createProvider` rechaza nombre/categoría vacíos.
+  - `createTimelineNode` asigna `sort_order` 0 y 1, enlaza `provider_id` y
+    `observeTimeline` respeta el orden de inserción (no el horario).
+  - `createTimelineNode` rechaza rango inválido y título vacío.
+
+### Evidencia (2026-12-18)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **82/82** (sin regresión) |
+| `npm run test:sync:wm` | **13/13** (antes 9; +4) |
+| `npm run test:rls` (PGlite) | **49/49** (sin regresión) |
+| `npm run test:sync:pg` | **35/35** (sin regresión) |
+| `npm run test:rls:pg` | no ejecutado: el contenedor no trae PostgreSQL; este hito no cambia esquema ni migraciones |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build: `LiveProvider` depende de un dev build
+  con SQLite (Expo Go no incluye WatermelonDB). En web usa LokiJS/IndexedDB.
+- La UI live aún no crea invitados ni ítems de presupuesto (sí proveedores y
+  cronograma). `createGuest`/`setBudgetItemAmount` ya existen en el repositorio.
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- Cierre exacto de la carrera de commit (cursor lógico `xmin`/snapshot), opcional.
+- `audit_logs` no se sincroniza al cliente (es server-side).
+
+## HITO 13 — Alta de invitados e ítems de presupuesto desde la UI live: COMPLETADO
+
+Ejecución 2026-12-18. El entorno inició correctamente (no fue
+`SKIPPED — Preparing environment`). Se recuperó `openhands/eventops-sync-hardening`
+@ `b3490b9` (HITOS 1–12) y se continuó sobre esa rama; no se creó otra.
+
+### Defecto real corregido: el flujo live seguía incompleto
+
+`createGuest` existía en el repositorio, pero la UI live no lo exponía; y no había
+forma de dar de alta un ítem de presupuesto (`setBudgetItemAmount` solo editaba
+uno ya existente). Un evento creado desde la app podía tener proveedores y
+cronograma, pero nunca invitados ni presupuesto: había que insertarlos por fuera.
+
+### Implementación
+
+- `src/db/repository.ts`:
+  - `createGuest` ahora recorta el nombre y rechaza uno vacío (mismo criterio que
+    proveedores y nodos).
+  - `createBudgetItem(db, input, writer?)` (nuevo): UUID v4, `tax_rate` default
+    0.21, `is_deleted = false`, `last_write_at`/`last_writer` (LWW). Valida
+    concepto no vacío, monto finito ≥ 0 y alícuota finita ≥ 0.
+  - `setBudgetItemAmount(..., writer?)`: valida monto ≥ 0 y registra `last_writer`
+    para que el LWW no dependa solo del reloj.
+- `src/live/LiveProvider.tsx`: `currentWriter()` (una sola lectura de sesión) y
+  nuevos métodos `createGuest`, `createBudgetItem`, `setBudgetItemAmount`, todos
+  ligados al `eventId` activo. `createProvider`/`createTimelineNode` reutilizan el
+  mismo helper.
+- `app/(organizer)/dashboard.tsx`:
+  - `DashboardBody` lista los invitados (`full_name · rsvp_status`).
+  - `LiveCreateForms` suma alta de invitado (nombre + teléfono opcional), alta de
+    ítem de presupuesto (concepto + monto) y edición de monto por ítem.
+  - El modo mock queda intacto (los tipos nuevos son opcionales).
+
+### Pruebas añadidas
+
+- `__tests__/repository.wm.test.ts` (WatermelonDB real + LokiJS, `test:sync:wm`):
+  - `createGuest` recorta el nombre, guarda `lastWriter` y rechaza nombre vacío.
+  - `createBudgetItem` genera UUID v4, aplica alícuota default 0.21, respeta una
+    alícuota explícita, setea campos LWW y se observa por evento.
+  - `createBudgetItem` rechaza concepto vacío, monto negativo/NaN y alícuota
+    negativa.
+  - `setBudgetItemAmount` actualiza monto y `lastWriter`, y rechaza negativos.
+- `__tests__/syncEngine.wm.test.ts`: invitado e ítem de presupuesto creados con la
+  API del repositorio llegan al `pushChanges` del `synchronize` real, con
+  `event_id`/`rsvp_status`/`tax_rate`/`last_writer` correctos y timestamps ISO al
+  mapearse con `localToRemote`.
+
+### Evidencia (2026-12-18)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **82/82** (sin regresión) |
+| `npm run test:sync:wm` | **18/18** (antes 13; +5) |
+| `npm run test:rls` (PGlite) | **49/49** (sin regresión) |
+| `npm run test:sync:pg` | **35/35** (sin regresión) |
+| `npm run test:rls:pg` | no ejecutado: el contenedor no trae PostgreSQL; este hito no cambia esquema ni migraciones |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+`npx expo export --platform web` no corre en este entorno porque faltan
+`react-native-web`/`react-dom` (brecha preexistente, ajena a este hito). La
+verificación de UI es por `tsc` + la capa de datos real (LokiJS/WatermelonDB).
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- La UI live aún no borra registros ni asigna mesas desde la pantalla (el
+  repositorio ya tiene `softDeleteRecord`/`assignGuestTable`).
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- `audit_logs` no se sincroniza al cliente (es server-side).
+
+## HITO 14 — Borrado lógico, mesas y confirmación de RSVP desde la UI live: COMPLETADO
+
+Ejecución 2026-12-18. El entorno inició correctamente (no fue
+`SKIPPED — Preparing environment`). Se recuperó `openhands/eventops-sync-hardening`
+@ `a821249` (HITOS 1–13) y se continuó sobre esa rama; no se creó otra.
+
+### Defecto real corregido: la UI live no podía borrar, asignar mesas ni confirmar
+
+El repositorio ya tenía `softDeleteRecord`, `assignGuestTable` y
+`confirmGuestRsvp`, y `LiveProvider` exponía `assignTable`/`confirmRsvp`, pero la
+pantalla no los usaba: un evento creado desde la app solo podía crecer, nunca
+corregirse. Además, tras el HITO 13 solo `setBudgetItemAmount` registraba
+`last_writer`; `assignGuestTable`, `confirmGuestRsvp` y `advanceProvider` no, así
+que el desempate LWW dependía del reloj solo en esas tres mutaciones.
+
+### Implementación
+
+- `src/db/repository.ts`:
+  - `assignGuestTable(..., writer?)`: recorta y rechaza mesa vacía; registra
+    `last_writer`.
+  - `confirmGuestRsvp(..., writer?)`: idempotente (si ya está `confirmed` no
+    reescribe ni pisa el writer original) y registra `last_writer`.
+  - `advanceProvider(..., writer?)`: registra `last_writer` en cada avance.
+  - `softDeleteRecord(db, table, id)`: `table` ahora es el tipo
+    `DeletableTable` (las 5 tablas sincronizables; `audit_logs` queda fuera por
+    ser server-side), así un typo no apunta a una colección inexistente.
+    Idempotente: si el registro ya no existe o ya es tombstone, no falla.
+- `src/live/LiveProvider.tsx`: `assignTable`/`confirmRsvp`/`advanceProvider`
+  pasan `auth.uid()` como writer y ahora devuelven `Promise<void>` (la UI puede
+  reportar el error). Nuevo `deleteRecord(table, id)`.
+- `app/(organizer)/dashboard.tsx`: `LiveManagePanel` — por invitado: mesa
+  (asignar), confirmar RSVP y borrar; listas de baja para proveedores, nodos de
+  cronograma e ítems de presupuesto. El modo mock queda intacto (el panel vive
+  solo en la rama live).
+
+### Pruebas añadidas
+
+- `__tests__/repository.wm.test.ts` (+4, WatermelonDB real + LokiJS):
+  `assignGuestTable` recorta/valida mesa y registra writer; `confirmGuestRsvp`
+  registra writer y es idempotente; `advanceProvider` registra writer;
+  `softDeleteRecord` destruye un registro nunca sincronizado y repetir el
+  borrado no falla.
+- `__tests__/syncEngine.wm.test.ts` (+1, `synchronize` real): un invitado ya
+  sincronizado, borrado desde la UI, **no resucita** aunque el remoto lo traiga
+  vivo y más nuevo, y viaja al push como `deleted` (nunca como created/updated).
+
+### Evidencia (2026-12-18)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **82/82** (sin regresión) |
+| `npm run test:sync:wm` | **23/23** (antes 18; +5) |
+| `npm run test:rls` (PGlite) | **49/49** (sin regresión) |
+| `npm run test:sync:pg` | **35/35** (sin regresión) |
+| `npm run test:rls:pg` | no ejecutado: el contenedor no trae PostgreSQL; este hito no cambia esquema ni migraciones |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- La UI live aún no edita nodos ni reordena el cronograma (solo alta/baja).
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- `audit_logs` no se sincroniza al cliente (es server-side).
+
+## HITO 15 — Edición y reordenamiento de nodos del cronograma desde la UI live: COMPLETADO
+
+Ejecución 2026-12-18. El entorno inició correctamente (no fue
+`SKIPPED — Preparing environment`). Se recuperó `openhands/eventops-sync-hardening`
+@ `98bf6e2` (HITOS 1–14) y se continuó sobre esa misma rama; no se creó otra ni se
+tocó `main`. `node_modules` faltaba en el clon: se instaló una sola vez con
+`npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps`.
+
+### Defecto real corregido: el cronograma no se podía corregir
+
+Hasta el HITO 14 la UI live solo permitía **crear** y **borrar** nodos: un nodo
+con título mal escrito, duración equivocada o fuera de orden quedaba inmóvil, y la
+única salida era borrarlo y volver a crearlo (perdiendo su identidad/sync).
+
+Además, `observeTimeline` ordenaba con `Q.sortBy('sort_order')`, que **no
+desempata**: con `sort_order` repetido el orden dependía del adaptador. La UI
+podía mostrar una secuencia distinta a la que usaba cualquier reordenamiento.
+
+### Implementación
+
+- `src/db/repository.ts`:
+  - `updateTimelineNode(db, nodeId, input, writer?)` (nuevo): edición **parcial**.
+    Solo valida los campos enviados contra los valores ya guardados (título no
+    vacío tras `trim`, fechas finitas, `endsAt >= startsAt`), de modo que cambiar
+    solo el título no rompe un rango válido. Registra `last_write_at` y
+    `last_writer`. `providerId: null` desvincula.
+  - `moveTimelineNode(db, nodeId, 'up' | 'down', writer?)` (nuevo): reordena el
+    array del evento y reescribe `sort_order = índice` **solo** en los nodos que
+    cambiaron de posición (en el caso normal, dos), para no generar churn de sync.
+    Es no-op en los extremos (no escribe ni pisa `last_write_at`). Normaliza
+    `sort_order` duplicado en lugar de perder el orden.
+  - `orderTimeline(...)` (nuevo, interno): orden estable `sort_order` →
+    `created_at` → `id`.
+  - `observeTimeline` ahora ordena en JS con **ese mismo** criterio (`pipe(map(...))`)
+    en vez de `Q.sortBy`, así la UI y el reordenamiento ven idéntica secuencia
+    aunque haya `sort_order` repetido.
+- `src/live/LiveProvider.tsx`: `updateTimelineNode` y `moveTimelineNode` en el
+  contexto `LiveDB`, con `auth.uid()` como writer (igual que el resto de mutaciones).
+- `app/(organizer)/dashboard.tsx`: `LiveTimelineNodeRow` — edición inline de
+  título y duración (min), guardar, subir/bajar y borrar por nodo. El inicio se
+  conserva al editar la duración; los botones de borde se deshabilitan en los
+  extremos. El modo mock queda intacto (el panel vive solo en la rama live).
+
+### Pruebas añadidas
+
+- `__tests__/repository.wm.test.ts` (+5, WatermelonDB real + LokiJS):
+  - `updateTimelineNode` edita título y fin sin tocar el inicio y registra writer.
+  - `updateTimelineNode` rechaza título vacío y rango invertido **sin escribir**.
+  - `moveTimelineNode` sube/baja la posición, registra writer y es no-op en los
+    extremos (no reescribe `last_write_at`).
+  - `moveTimelineNode` normaliza `sort_order` duplicado a `0..n-1`.
+- `__tests__/syncEngine.wm.test.ts` (+1, `synchronize` real): un nodo editado
+  tras el primer sync viaja al `pushChanges` como **updated** (con el nuevo
+  título/fin y `last_writer`), nunca como `created`.
+
+### Evidencia (2026-12-18)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **82/82** (sin regresión) |
+| `npm run test:sync:wm` | **28/28** (antes 23; +5) |
+| `npm run test:rls` (PGlite) | **49/49** (sin regresión) |
+| `npm run test:rls:pg` / `test:sync:pg` | no ejecutados: el contenedor no trae PostgreSQL y este hito no cambia esquema ni migraciones |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- La UI live aún no edita invitados/proveedores/ítems de presupuesto más allá de
+  mesa/RSVP/monto (no hay edición de nombre ni de categoría).
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- `audit_logs` no se sincroniza al cliente (es server-side).
+
+## HITO 16 — Edición de invitados, proveedores e ítems de presupuesto desde la UI live: COMPLETADO
+
+Ejecución 2026-12-19. El entorno inició correctamente (no fue
+`SKIPPED — Preparing environment`). Se recuperó `openhands/eventops-sync-hardening`
+@ `b5e4462` (HITOS 1–15) y se continuó sobre esa misma rama; no se creó otra ni se
+tocó `main`. `node_modules` faltaba en el clon: se instaló una sola vez con
+`npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps`.
+
+### Defecto real corregido: los registros existentes no se podían corregir
+
+Hasta el HITO 15 la UI live permitía crear y borrar invitados, proveedores e
+ítems de presupuesto, y ajustar mesa/RSVP/monto. Un nombre mal escrito, un
+teléfono equivocado, una categoría incorrecta o una alícuota mal cargada
+obligaban a borrar y recrear el registro (perdiendo su identidad y su historial
+de sync). La edición de texto sólo existía para los nodos del cronograma.
+
+### Implementación
+
+- `src/db/repository.ts`:
+  - `updateGuest(db, guestId, input, writer?)` (nuevo): edición **parcial** de
+    `fullName`, `phone`, `dietary`. Sólo valida los campos enviados; `phone`/
+    `dietary` aceptan `null` para limpiar. No toca mesa, RSVP ni `source`.
+  - `updateProvider(db, providerId, input, writer?)` (nuevo): edición parcial de
+    `name`, `category`, `phone`. No toca estado de despacho, agenda,
+    dependencias ni `qr_token`.
+  - `updateBudgetItem(db, itemId, input, writer?)` (nuevo): edición parcial de
+    `concept`, `amount`, `taxRate`.
+  - `setBudgetItemAmount` ahora delega en `updateBudgetItem` (una sola ruta de
+    validación/escritura, mismo comportamiento).
+  - Helper `normalizeOptionalText`: `null`/vacío limpia; `undefined` no toca.
+  - Todas registran `last_write_at = Date.now()` y `last_writer`.
+- `src/live/LiveProvider.tsx`: `updateGuest`, `updateProvider`,
+  `updateBudgetItem` en el contexto `LiveDB`, con `auth.uid()` como writer. Los
+  tipos `LiveGuest`/`LiveProviderRow` ahora exponen `phone`.
+- `app/(organizer)/dashboard.tsx`: filas editables en el panel live —
+  `LiveGuestRow` (nombre + teléfono + mesa/RSVP/borrar), `LiveProviderEditRow`
+  (nombre + categoría + teléfono + borrar) y `LiveBudgetEditRow` (concepto +
+  IVA % + borrar). El modo mock queda intacto.
+
+No hubo cambios de esquema, migraciones ni `functions/server.ts`: todos los
+campos ya existían en `watermelonSchema` (v4), en `mapping.ts` y en Supabase.
+
+### Pruebas añadidas
+
+- `__tests__/repository.wm.test.ts` (+6, WatermelonDB real + LokiJS):
+  - `updateGuest` edita nombre/teléfono y conserva mesa/RSVP, registra writer.
+  - `updateGuest` limpia teléfono/dietaria con `null` y rechaza nombre vacío sin escribir.
+  - `updateProvider` edita nombre/categoría/teléfono y conserva estado/QR, registra writer.
+  - `updateProvider` rechaza nombre/categoría vacíos sin escribir.
+  - `updateBudgetItem` edita concepto/alícuota y conserva el monto, registra writer.
+  - `updateBudgetItem` rechaza concepto vacío, monto y alícuota inválidos sin escribir.
+- `__tests__/syncEngine.wm.test.ts` (+1, `synchronize` real): invitado,
+  proveedor e ítem editados tras el primer sync viajan al `pushChanges` como
+  **updated** (con los nuevos valores y `last_writer`), nunca como `created`.
+
+### Evidencia (2026-12-19)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **82/82** (sin regresión) |
+| `npm run test:sync:wm` | **35/35** (antes 28; +7) |
+| `npm run test:rls` (PGlite) | **49/49** (sin regresión) |
+| `npm run test:rls:pg` / `test:sync:pg` | no ejecutados: el contenedor no trae PostgreSQL y este hito no cambia esquema ni migraciones |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- `audit_logs` no se sincroniza al cliente (es server-side).
+- La UI live aún no edita nombre/fecha/venue del evento raíz.
+
+## HITO 17 — Edición del evento raíz desde la UI live: COMPLETADO
+
+### Contexto
+
+Tras el HITO 16 la UI live permitía crear y editar invitados, proveedores,
+ítems de presupuesto y nodos del cronograma, pero el **evento raíz** seguía sin
+poder editarse: nombre, fecha y venue solo se fijaban al crearlo. Era el último
+hueco de CRUD básico en la capa live.
+
+### Implementación
+
+- `src/db/repository.ts`:
+  - `updateEvent(db, eventId, input, writer?)` (nuevo): edición **parcial** de
+    `name`, `eventDate` y `venue`. Solo valida los campos enviados contra los
+    valores guardados; `venue` acepta `null` para limpiar.
+  - No toca `ownerId`, `mode` ni `guestCount` (no son parte de esta edición).
+  - Rechaza nombre vacío y fechas inválidas (`Invalid Date`) **antes** de
+    escribir; registra `last_write_at = Date.now()` y `last_writer`.
+- `src/live/LiveProvider.tsx`: `updateEvent(eventId, input)` en el contexto
+  `LiveDB`, con `auth.uid()` como writer.
+- `app/(organizer)/dashboard.tsx`: `LiveEventEditor` en el panel live —
+  nombre, fecha (`AAAA-MM-DD`) y venue (vacío limpia). La fecha se interpreta
+  como **local a mediodía** (`new Date(y, m-1, d, 12)`) para no correrse de día
+  por zona horaria. El editor se monta con `key={eventId}` y solo en modo live;
+  el modo mock queda intacto.
+
+No hubo cambios de esquema, migraciones ni `functions/server.ts`: `name`,
+`event_date` y `venue` ya existían en `watermelonSchema` (v4), en
+`src/sync/mapping.ts` y en Supabase.
+
+### Pruebas añadidas
+
+- `__tests__/repository.wm.test.ts` (+3, WatermelonDB real + LokiJS):
+  - `updateEvent` edita nombre/fecha/venue, conserva `ownerId`/`mode`/`guestCount`
+    y registra el writer.
+  - edición parcial conserva nombre/fecha; `venue: null` limpia el campo.
+  - rechaza nombre vacío y fecha inválida **sin escribir** (nombre, fecha,
+    `lastWriter` y `lastWriteAt` intactos).
+- `__tests__/syncEngine.wm.test.ts` (+1, `synchronize` real): un evento editado
+  tras el primer sync viaja al `pushChanges` como **updated** con
+  `name`/`event_date`/`venue` nuevos y `last_writer`, nunca como `created`.
+
+### Evidencia (2026-12-19)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **82/82** (sin regresión) |
+| `npm run test:sync:wm` | **39/39** (antes 35; +4) |
+| `npm run test:rls` (PGlite) | **49/49** (sin regresión) |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** (sin regresión) |
+| `npm run test:rls:pg` | no ejecutado: el contenedor no trae PostgreSQL y este hito no cambia esquema ni migraciones |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0008` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- `audit_logs` no se sincroniza al cliente (es server-side).
+- `venue_lat`/`venue_lng` siguen sin edición desde la UI (solo el texto del
+  venue).
+
+## HITO 18 — RSVP público con capability slug real: COMPLETADO
+
+### Contexto
+
+`POST /rsvp` identifica al invitado por `invite_slug` (nunca por teléfono) y el
+backend lo trata como una **capability**: quien conoce el slug puede confirmar.
+Pero hasta el HITO 17 ningún invitado creado desde la UI tenía slug:
+
+- `repository.createGuest` no lo generaba (columna opcional y nula);
+- el único helper existente, `inviteSlug(fullName)`, derivaba el slug del nombre
+  (`ana-perez`), o sea era **adivinable** y colisionaba entre homónimos; además
+  no se usaba en ningún lado;
+- no había backfill ni restricción de formato en la base.
+
+Resultado: el RSVP público no podía funcionar para ningún invitado real.
+
+### Implementación
+
+- `src/lib/inviteSlug.ts` (nuevo, puro): `generateInviteSlug()` = 128 bits en
+  hex (32 chars, URL-safe) con `crypto.getRandomValues`; `isValidInviteSlug()`
+  con el mismo formato que valida el backend (`^[A-Za-z0-9_-]{8,64}$`).
+- `src/db/repository.ts`: `createGuest` genera el slug en el dispositivo (existe
+  aunque todavía no haya sincronizado) y acepta `inviteSlug` explícito solo si
+  cumple el formato; uno inválido se rechaza **antes** de escribir.
+- `src/contacts/inviteDistributor.ts`: se elimina `inviteSlug(fullName)` (no se
+  usaba y era adivinable).
+- `src/live/LiveProvider.tsx` + `app/(organizer)/dashboard.tsx`: `LiveGuest`
+  expone `inviteSlug` y la fila live muestra el enlace `RSVP público: /<slug>`.
+- `supabase/migrations/0009_invite_slug_capability.sql` (nueva, aditiva e
+  idempotente):
+  - backfill de slugs nulos/vacíos o fuera de formato con `gen_random_uuid()`
+    (128 bits, sin extensión extra);
+  - dedupe defensivo por si un esquema antiguo no tenía UNIQUE;
+  - `DEFAULT` para que un insert que omita el slug reciba uno (clientes viejos
+    o SQL directo siguen funcionando);
+  - índice único + `CHECK` de formato + `NOT NULL`.
+
+No se tocó `functions/server.ts`, `schema.sql` ni migraciones históricas.
+
+### Pruebas añadidas
+
+- `__tests__/inviteSlug.test.ts` (nuevo, 3): formato 128-bit, 5000 generaciones
+  sin colisión, validación 8..64 URL-safe.
+- `__tests__/repository.wm.test.ts` (+2, WatermelonDB real + LokiJS): dos
+  invitados homónimos reciben slugs distintos y no derivados del nombre; un
+  slug explícito válido se respeta y uno inválido se rechaza sin escribir.
+- `__tests__/syncEngine.wm.test.ts` (+1): el `invite_slug` viaja en el push.
+- `supabase/tests/rls_isolation.mjs` (+7, PGlite con roles reales): filas
+  previas a 0009 con slug nulo/corto se backfillean a 128-bit único; el
+  `DEFAULT` llena un insert sin slug; se rechazan duplicado, `null` explícito y
+  formato no URL-safe; 0003..0009 siguen siendo idempotentes.
+
+### Evidencia (2026-12-19)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **85/85** (antes 82; +3) |
+| `npm run test:sync:wm` | **42/42** (antes 39; +3) |
+| `npm run test:rls` (PGlite) | **56/56** (antes 49; +7) |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** (sin regresión) |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** (0009 aplicada antes de `seed.sql`, que omite el slug y usa el DEFAULT) |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0009` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- El backend `/rsvp` no fija `last_writer` (el trigger 0006 sí actualiza
+  `updated_at`, así que el pull lo ve); es un detalle, no un hueco funcional.
+
+## HITO 19 — Coordenadas del venue de punta a punta: COMPLETADO
+
+### Contexto
+
+`venue_lat`/`venue_lng` existían en `schema.sql`, en `watermelonSchema`
+(v4), en `models.ts` y en `sync/mapping.ts`, pero **nadie las escribía**:
+`createEvent`/`updateEvent` no las aceptaban y el editor del evento en la UI
+live no tenía campos. El dato viajaba bien si venía del servidor, pero no
+había forma de producirlo desde la app.
+
+### Implementación
+
+- `src/db/repository.ts`:
+  - `NewEventInput` y `UpdateEventInput` aceptan `venueLat`/`venueLng`
+    (`null` limpia, `undefined` conserva).
+  - Validación como **par resultante**: latitud ∈ [-90, 90], longitud ∈
+    [-180, 180], ambas finitas. Una sola coordenada sobre un evento que no
+    tenía el par es un error (`… deben informarse juntas`); sobre un evento
+    que ya tenía el par, editar un eje es válido y conserva el otro.
+  - Todo se valida **antes** de `db.write`, así un valor inválido no deja el
+    registro a medio escribir ni mueve `last_write_at`/`last_writer`.
+  - Limpiar cuando ya estaba vacío es no-op, no error.
+- `app/(organizer)/dashboard.tsx` (`LiveEventEditor`): dos `TextInput`
+  (latitud/longitud) con `numbers-and-punctuation`, parseo decimal, vacío =
+  `null`, y errores de formato/pareja mostrados en el formulario antes de
+  llamar al repositorio.
+- Sin cambios de esquema ni de migraciones: las columnas ya existían y el
+  push/pull ya las mapeaba (`NUMBER_COLUMNS`).
+
+### Pruebas añadidas
+
+- `__tests__/repository.wm.test.ts` (+3, WatermelonDB real + LokiJS):
+  - `createEvent` guarda el par; `updateEvent` lo mueve y lo limpia con
+    `null`, conservando venue/nombre y registrando writer.
+  - rechazo de lat > 90, lng < -180, `NaN` e `Infinity` **sin escribir**
+    (`last_writer`/`last_write_at` intactos).
+  - exigencia de par completo sin coordenadas previas, edición de un solo eje
+    cuando el otro ya existe, no-op al limpiar lo vacío y limpieza del par.
+- `__tests__/syncEngine.wm.test.ts` (+1): el par viaja en el `updated` del
+  push y la limpieza se empuja como `venue_lat: null`/`venue_lng: null`.
+
+### Evidencia (2026-12-19)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **85/85** (sin regresión) |
+| `npm run test:sync:wm` | **46/46** (antes 42; +4) |
+| `npm run test:rls` (PGlite) | **56/56** (sin regresión) |
+| `npm run test:sync:pg` (PGlite + código real) | **35/35** (sin regresión) |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0009` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- El backend `/rsvp` no fija `last_writer`; el trigger 0006 actualiza
+  `updated_at`, así que el pull lo ve.
+- El par lat/lng se edita como texto decimal; un selector de mapa queda fuera
+  de alcance (no hay dependencia de mapas en el proyecto).
+
+## HITO 20 — Colaboradores por evento (base del modelo de organizaciones): COMPLETADO
+
+### Contexto
+
+Hasta 0009 el único acceso posible era el del propietario (`events.owner_id`).
+El modelo de organizaciones quedaba explícitamente pendiente ("no implementar
+hasta definir el modelo de membresías"). Esta ejecución define ese modelo y lo
+implementa con RLS verificable, sin abrir el aislamiento ya probado en 0003.
+
+### Modelo de roles
+
+- `owner` — implícito en `events.owner_id`. Control total.
+- `manager` — colaborador con escritura sobre datos operativos
+  (`guests`/`providers`/`budget_items`/`timeline_nodes`) y lectura del evento y
+  su auditoría. **No** edita el evento raíz, **no** lo borra y **no** gestiona
+  la plantilla (evita escalada y transferencia de propiedad).
+- `staff` — colaborador de solo lectura.
+
+`event_members` es plano de control: no se sincroniza con WatermelonDB. Un
+colaborador ya recibe el evento compartido por el pull normal porque las
+políticas nuevas amplían el SELECT; no hace falta tabla sincronizada.
+
+### Implementación
+
+- `supabase/migrations/0010_event_members.sql` (nueva, aditiva e idempotente):
+  - tabla `event_members(event_id, user_id, role, created_at)` con PK
+    `(event_id, user_id)`, FK `on delete cascade` y `CHECK role in
+    ('manager','staff')`; índice por `user_id`.
+  - helpers `SECURITY DEFINER` con `search_path` fijo:
+    `is_event_owner(ev)` y `event_role(ev)` → `'owner'|'manager'|'staff'|null`.
+    Al ejecutarse como dueño de las tablas evitan la recursión de políticas
+    (la política de `events` consulta `event_role`, que consulta
+    `event_members`).
+  - políticas de `event_members`: ver plantilla si `event_role(event_id) is not
+    null`; añadir/editar/quitar solo el propietario; un miembro puede salir por
+    sí mismo; INSERT/UPDATE exigen `user_id <> auth.uid()` (nadie se inserta ni
+    se asciende a sí mismo).
+  - `events`: se añade SELECT para cualquier rol; INSERT/UPDATE/DELETE siguen
+    siendo exclusivos del propietario.
+  - tablas hijas: SELECT para cualquier rol, INSERT/UPDATE/DELETE para
+    `owner`/`manager`, con `USING` + `WITH CHECK` (no se puede mover una fila a
+    un evento donde no se colabora).
+  - **`timeline_nodes` se trata aparte**: una política permisiva nueva se
+    combina con OR y habría saltado el guard de tenencia de `provider_id` de
+    0005. La política nueva repite explícitamente que el `provider_id` debe
+    pertenecer a un evento con rol de escritura. (Regresión detectada y
+    corregida por la propia suite antes de cerrar el hito.)
+  - `audit_logs`: SELECT para cualquier rol del evento; sin política de INSERT
+    (la auditoría sigue escribiéndose solo por triggers).
+  - privilegios: `anon` revocado; `authenticated` con CRUD bajo RLS;
+    `service_role` total; helpers sin EXECUTE para `PUBLIC`/`anon`.
+- `src/lib/team.ts` (nuevo, puro): `EventRole`/`MemberRole`,
+  `isMemberRole`, `isEventRole`, `canReadEvent`, `canWriteEventData`,
+  `canManageEvent`, `canLeaveEvent`. Refleja exactamente las políticas para que
+  la UI deshabilite acciones sin duplicar reglas.
+
+### Pruebas añadidas
+
+- `__tests__/team.test.ts` (nuevo, 6): valida el modelo de roles y los
+  predicados de permiso.
+- `supabase/tests/rls_isolation.mjs` (+23, PGlite con roles/claims reales):
+  manager/staff leen solo el evento compartido; manager escribe hijos pero no
+  el evento raíz; staff no escribe ni borra; no se puede mover una fila a un
+  evento ajeno; nadie se autoañade/autoasciende; el propietario gestiona la
+  plantilla (alta, cambio de rol, baja); la plantilla y la auditoría solo son
+  visibles para miembros; `anon` no lee `event_members`; 0003..0010 idempotentes.
+- `supabase/tests/rls_isolation.sql` + `seed.sql` (+5 bloques, PostgreSQL 17
+  nativo como `rls_tester` no superusuario): mismo aislamiento y RBAC con
+  `SET ROLE` real, incluido el guard de `provider_id` bajo rol `manager`.
+- `supabase/tests/sync_two_users.mjs` (+5, código real de `pushPull`): un
+  manager hace pull del evento y sus invitados, empuja una edición de invitado,
+  no puede cambiar el evento raíz ni escribir en otro inquilino.
+
+### Evidencia (2026-12-19)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **91/91** (antes 85; +6) |
+| `npm run test:rls` (PGlite) | **79/79** (antes 56; +23) |
+| `npm run test:sync:pg` (PGlite + código real) | **40/40** (antes 35; +5) |
+| `npm run test:sync:wm` (WatermelonDB real) | **46/46** (sin regresión) |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** (0003..0010, rol no superusuario) |
+
+No se aplicó ninguna migración a Supabase; no se tocó `functions/server.ts`.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0010` a un proyecto Supabase real y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (sigue prohibido tocar producción).
+- UI de gestión de colaboradores (invitar/quitar/rol): el modelo y las RLS ya
+  existen; falta la pantalla del organizador. No se añadió en este hito para no
+  mezclar capas.
+- `event_members` no se sincroniza offline: es plano de control. Si se quiere
+  gestionar la plantilla sin conexión, habría que versionar el esquema
+  Watermelon y añadirla a `SYNC_TABLES`.
+- El backend `/rsvp` no fija `last_writer`; el trigger 0006 actualiza
+  `updated_at`, así que el pull lo ve.
+
+## HITO 21 — UI de gestión de colaboradores: COMPLETADO
+
+`event_members` y sus RLS ya existían (HITO 20); faltaba la pantalla del
+organizador. Esta entrega es solo cliente: no toca migraciones ni
+`functions/server.ts`.
+
+### Archivos
+
+- `src/lib/members.ts` (nuevo, puro): `EventMember`, `buildMemberPayload`,
+  `parseMemberUserId`, `toEventMember`, `sortMembers`, `isSelf`,
+  `canRemoveMember`, `memberRoleLabel`, `shortUserId`.
+- `src/lib/membersClient.ts` (nuevo): `fetchEventMembers`, `addEventMember`,
+  `setEventMemberRole`, `removeEventMember` contra `event_members` (PostgREST),
+  validando la entrada con `members.ts`.
+- `src/lib/uuid.ts`: nuevo `isUuid` reutilizable.
+- `src/live/LiveMembersPanel.tsx` (nuevo): lista de la plantilla, alta por UUID
+  con rol gestor/staff, cambio de rol, baja y "salir del evento".
+- `app/(organizer)/dashboard.tsx`: monta el panel en modo live.
+- `__tests__/members.test.ts` (nuevo, 14) + `package.json` `test:logic`.
+
+### Decisiones
+
+- `event_members` es plano de control: el panel habla directo con Supabase y
+  requiere conexión. El resto de la app sigue offline-first; no se añadió
+  `event_members` a `SYNC_TABLES` (habría que versionar el esquema Watermelon).
+- El organizador invita por **UUID de usuario** porque los clientes no tienen
+  (ni deben tener) un directorio de `auth.users`. La UI valida el UUID, evita
+  auto-invitación y duplicados antes de llamar a la red.
+- La UI deshabilita acciones según `owner` (comparando `events.owner_id` con la
+  sesión): solo el propietario invita/cambia rol; cualquier miembro puede salir.
+  Las RLS siguen siendo la autoridad final (defensa en profundidad).
+- No se expone el UUID completo en la lista (`shortUserId`).
+
+### Evidencia (2026-12-19)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **105/105** (antes 91; +14) |
+| `npm run test:rls` (PGlite) | **79/79** (sin cambios) |
+| `npm run test:sync:pg` | **40/40** (sin cambios) |
+| `npm run test:sync:wm` | **46/46** (sin cambios) |
+
+No se aplicaron migraciones; no se tocó `functions/server.ts` ni el backend.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0010` a un proyecto Supabase real y reejecutar `test:rls:pg` +
+  `test:sync:pg` allí (prohibido en producción; sin staging disponible aún).
+- Para invitar por email/nombre habría que exponer un directorio de usuarios
+  (edge function con `service_role`) o un flujo de invitación por email; hoy es
+  por UUID.
+- `event_members` no se sincroniza offline: gestionar la plantilla sin conexión
+  exige versionar el esquema Watermelon y añadirla a `SYNC_TABLES`.
+- El backend `/rsvp` no fija `last_writer`; el trigger 0006 actualiza
+  `updated_at`, así que el pull lo ve.
+
+
+## HITO 22 — Last-Write-Wins aplicado en la base: COMPLETADO
+
+### El problema (verificado, no supuesto)
+
+`resolveConflict()` / `pushPull()` (LWW por `last_write_at`) se usaban **solo en
+tests y en `scripts/check-sync.ts`**. El camino real (`fullSync` →
+WatermelonDB `synchronize`) hace `upsert` y el servidor aplicaba en **orden de
+llegada**: una edición offline vieja podía pisar una edición más nueva de otro
+dispositivo. Además, `localToRemote()` pisaba `last_write_at` con el reloj del
+**push**, así que el reloj que decidía el LWW no era el de la edición.
+
+### Archivos
+
+- `supabase/migrations/0011_lww_enforcement.sql` (nuevo, aditivo e idempotente):
+  trigger `BEFORE UPDATE` en las 5 tablas sincronizadas que descarta escrituras
+  con `last_write_at` menor que el almacenado.
+- `src/sync/mapping.ts`: `localToRemote()` conserva el `last_write_at` de la fila
+  (reloj de edición) y usa `clock.now` solo para `updated_at`. Si la fila no
+  trae reloj, cae al del push.
+- `supabase/tests/lww_conflict.mjs` (nuevo, 14 checks, PGlite).
+- `__tests__/mapping.test.ts` (+2) y `__tests__/sync.test.ts` (expectativa
+  corregida: el push ya no pisa el reloj LWW).
+- `package.json` (`test:lww`), `.github/workflows/build.yml` (verify),
+  `scripts/test-rls.sh`, `rls_isolation.mjs` y `sync_two_users.mjs` (0011 en las
+  listas de migraciones, incluida la re-aplicación de idempotencia).
+
+### Reglas del trigger (empate = mismo `last_write_at`)
+
+| Caso | Resultado |
+|---|---|
+| `new < old` | descartar (llegó tarde) |
+| `new = old`, tombstone viejo, fila viva nueva | descartar (no resucita) |
+| `new = old`, tombstone nuevo | aceptar (el borrado gana) |
+| `new = old`, ambas vivas | aceptar (última en llegar) |
+| `new > old` | aceptar (resurrección explícita) |
+| `last_write_at` nulo | cuenta como `epoch` |
+
+`updated_at` sigue siendo autoridad del servidor (0006). El trigger corre
+también para superusuario y `service_role`; el `/rsvp` usa `now()` y gana.
+
+### Evidencia (2026-12-19, PostgreSQL 17 instalado en el entorno)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm run test:lww` | **14/14** (nuevo) |
+| `npm run test:logic` | **107/107** (antes 105; +2 mapping) |
+| `npm run test:rls` (PGlite) | **79/79** |
+| `npm run test:sync:pg` | **40/40** (con 0011 aplicado) |
+| `npm run test:sync:wm` | **46/46** |
+| `npm run test:rls:pg` (PostgreSQL 17 real) | **PASS** (antes no ejecutable: sin PG) |
+| `npx tsc --noEmit` | exit 0 |
+
+### Límites honestos
+
+- LWW es **por fila**, no por campo: el push manda la fila completa.
+- El reloj es del cliente: un dispositivo con el reloj muy adelantado gana
+  siempre. Es el trade-off ya elegido en 0004/0006; corregirlo exige HLC o
+  reloj de servidor por campo.
+- Un empate entre dos escrituras vivas lo gana la última en llegar (no hay
+  desempate por `last_writer`), para no romper la semántica actual del cliente.
+- Una escritura descartada **no** avanza `updated_at`: si el reloj del
+  dispositivo retrocede más que la ventana de solape (5 min), el cliente puede
+  quedarse con su copia local hasta el próximo cambio de esa fila. En el caso
+  normal (offline + edición remota) el pull posterior sí trae la fila remota.
+- El soft delete de `pushChanges` sella `last_write_at` con el reloj del push
+  (Watermelon solo entrega ids en `deleted`, no el reloj del tombstone). Un
+  dispositivo con el reloj atrasado puede ver su borrado rechazado.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- `test:sync:pg` sigue usando PGlite; no hay variante contra PostgreSQL real.
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+- El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).
+
+## HITO 23 — Pull paginado: fin de la pérdida silenciosa por el tope de filas: COMPLETADO
+
+### El problema (verificado en el código real)
+
+`fullSync().pullChanges` hacía, por cada tabla, `supabase.from(t).select('*')`
+**sin `.range()` y sin `ORDER BY`**. PostgREST —el que expone Supabase— devuelve
+como máximo `db-max-rows` filas por request (1000 por defecto). Con más filas
+que ese tope:
+
+1. la respuesta llegaba truncada y en un orden arbitrario, y
+2. el cursor avanzaba a `nextWatermark(...)` = `max(updated_at)` de esa página.
+
+Si la página truncada incluía una fila reciente, el cursor saltaba por encima
+de las filas no recibidas y **no se volvían a pedir nunca**: el espejo local
+quedaba incompleto de forma permanente y silenciosa. Es el peor fallo posible en
+un ERP offline-first: el usuario ve una lista incompleta y nada lo advierte.
+
+El mismo `select('*')` sin paginar estaba en `pushPull()` (`src/db/sync.ts`), que
+es el código que ejercitan las suites de integración.
+
+### Archivos
+
+- `src/sync/pullPager.ts` (nuevo, puro):
+  - `pullTablePaged(table, source, { sinceMs, pageSize, maxPages })` — drena la
+    tabla página por página.
+  - `makePullPageSource(queryFor)` — arma la consulta real:
+    `.select('*')` → `.gte('updated_at', cursor)` (solo si hay cursor) →
+    `.order('updated_at', asc)` → `.order('id', asc)` → `.range(from, to)`.
+    Ordenar es obligatorio: sin `ORDER BY` el recorte es arbitrario y la
+    paginación por offset no es estable.
+  - `cappedMaxUpdatedAtMs(rows, pullStartedAtMs)` — acota el avance del cursor.
+- `src/sync/syncEngine.ts`: el pull usa el paginador y la fuente de páginas;
+  `timestamp` = `max(cursor anterior, cappedMaxUpdatedAtMs(...))`.
+- `src/db/sync.ts`: `SyncClient.select(columns, page?)` acepta la ventana
+  (`from`, `to`, `sinceMs`) y `pushPull()` pagina igual que el camino real.
+- `__tests__/pullPager.test.ts` (nuevo, 15), `__tests__/sync.test.ts` (el cliente
+  falso ahora respeta `from`/`to`, como un servidor real).
+- `supabase/tests/sync_two_users.mjs`: el adaptador PGlite emula PostgREST
+  (`order by updated_at, id`, `limit/offset` y un tope `maxRows` configurable,
+  1000 por defecto).
+- `package.json` (`test:logic` incluye el test nuevo), `tsconfig.sync-test.json`
+  (`pullPager.ts` en el build de las suites de integración).
+
+### Decisiones
+
+- **El offset avanza por las filas realmente recibidas** (`from += page.length`)
+  y se corta en la primera página **vacía**, no en la primera corta. Si el tope
+  del servidor es menor que el `pageSize` pedido, una página "corta" no significa
+  fin de tabla; cortar ahí reproduciría el defecto con otro disfraz. Costo: un
+  request extra por tabla.
+- `PULL_PAGE_SIZE = 500`, por debajo del tope de 1000 de Supabase: menos riesgo
+  de payloads grandes y de timeouts.
+- **El cursor no pasa de `pullStartedAtMs`**: una fila escrita mientras el pull
+  ya estaba en curso puede quedar antes del offset actual; al no avanzar más allá
+  del inicio del pull, el próximo pull la relee (con la ventana de solape del
+  HITO 8).
+- Guarda de bucle: `MAX_PULL_PAGES = 20000`; una fuente que no avanza el offset
+  falla con error en vez de colgar la app.
+- Un error de página **aborta** el pull (no devuelve resultado parcial): Watermelon
+  no guarda `lastPulledAt` y el siguiente intento repite la lectura.
+
+### Pruebas
+
+- Unitarias (`pullPager.test.ts`): página corta, múltiples páginas con offsets
+  contiguos, **tope del servidor menor que `pageSize`**, propagación de
+  `sinceMs`, error a mitad de tabla, fuente que no avanza (falla, no cuelga),
+  cursor acotado, forma exacta de la consulta (orden + rango + filtro) y
+  propagación del error del servidor.
+- Integración (`sync_two_users.mjs`, PostgreSQL real vía PGlite + RLS por rol y
+  claims): 1006 invitados de A, control negativo (una lectura sin paginar se
+  corta en 1000), pull completo de las 1006 filas sin duplicados, 4 requests de
+  página, tope del servidor de 200 filas por request y pull incremental con
+  cursor.
+
+### Evidencia (2026-12-20)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **122/122** (antes 107; +15) |
+| `npm run test:rls` (PGlite) | **79/79** |
+| `npm run test:lww` (PGlite) | **14/14** |
+| `npm run test:sync:pg` (PGlite + código real) | **49/49** (antes 40; +9) |
+| `npm run test:sync:wm` (WatermelonDB real) | **46/46** |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** |
+
+Sin migraciones nuevas: 0003..0011 no cambian. No se tocó `functions/server.ts`.
+
+### Límites honestos
+
+- La paginación es por **offset**: si una fila cambia su `updated_at` mientras el
+  pull ya pasó su offset, se mueve a una página posterior y este pull puede no
+  verla. El cursor acotado al inicio del pull más la ventana de solape la releen
+  en el siguiente pull; no es una garantía de consistencia instantánea.
+- El tope de PostgREST se **emula** en los tests (1000 y 200). No se verificó
+  contra un proyecto Supabase real (sigue sin haber staging).
+- `pushChanges` sigue haciendo un request por fila: 1000 filas nuevas = 1000
+  llamadas. No pierde datos, pero es lento; un upsert por lote queda pendiente.
+
+### Pendientes (actualizados)
+
+- `pushChanges` por lote (upsert de N filas por request) para altas masivas.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+- El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).
+
+## HITO 24 — Push por lote: fin del request por fila: COMPLETADO
+
+### El problema (verificado en el código real)
+
+`syncEngine.pushChanges` hacía `supabase.from(t).upsert(row)` **dentro de un
+bucle por fila**. Con altas masivas (importar invitados, sembrar un evento), 1000
+filas nuevas = 1000 requests secuenciales. No perdía datos, pero era lento y
+frágil en redes móviles. `pushPull()` (`src/db/sync.ts`) ya mandaba un array; el
+camino real de la app no.
+
+### Archivos
+
+- `src/sync/pushBatch.ts` (nuevo, puro e inyectable):
+  - `PUSH_BATCH_SIZE = 500` (alineado con el pull, por debajo del tope de payload).
+  - `chunk(items, size)` — parte en lotes; tamaño inválido falla explícito.
+  - `toRemoteRows(table, rows, clock)` — conversión local→remoto + default de
+    `owner_id = auth.uid()` para `events`.
+  - `pushRowsBatched(client, table, rows, opts)` — un `upsert` por lote;
+    devuelve `{ pushed, requests }`.
+- `src/sync/syncEngine.ts`: `pushChanges` usa `pushRowsBatched`. Si un lote falla:
+  - error **reintentable** → se encola el lote completo (cada fila) y se relanza;
+  - error **no reintentable** (RLS/esquema) → no se encola, se relanza para que
+    la UI muestre la causa real (HITO 5).
+- `__tests__/pushBatch.test.ts` (nuevo, 12).
+- `supabase/tests/sync_two_users.mjs`: adaptador `pushBatchClient` (cuenta
+  requests de upsert, aplica cada fila bajo rol/claims) y pruebas de lote.
+- `package.json` (`test:logic` incluye el test nuevo), `tsconfig.sync-test.json`
+  (`pushBatch.ts` en el build de integración).
+
+### Decisiones
+
+- **Un upsert por lote es atómico**: si falla, fallan todas sus filas. Por eso se
+  encola el lote entero, no una fila suelta como antes. No se pierde nada y el
+  reintento es idempotente (upsert por `id`).
+- **Sin filas no hay request**: se evita el `upsert([])` que PostgREST rechaza.
+- **`PUSH_BATCH_SIZE = 500`**: mismo orden que `PULL_PAGE_SIZE`; menos riesgo de
+  payloads grandes/timeouts que un lote de 1000.
+- El soft delete sigue yendo **por id** (Watermelon solo entrega ids en
+  `deleted`); agruparlo con `.in('id', ids)` queda como pendiente.
+- No se tocó `functions/server.ts` ni ninguna migración.
+
+### Pruebas
+
+- Unitarias (`pushBatch.test.ts`): partición exacta/resto/vacío, tamaño inválido,
+  `PUSH_BATCH_SIZE` por defecto, `batchSize` explícito, sellado de `updated_at`
+  preservando `last_write_at`, default de `owner_id` en `events`, fallo
+  reintentable que encola **solo el lote fallido** y aborta, y fallo no
+  reintentable (RLS 42501) que no encola.
+- Integración (`sync_two_users.mjs`, PGlite + RLS real): 1037 invitados subidos
+  en **3 requests** (antes serían 1037), todas las filas persistidas, lote
+  dirigido a otro tenant rechazado por RLS sin persistir ninguna fila, y eventos
+  en lote sin `owner_id` que toman `auth.uid()`.
+
+### Evidencia (2026-12-20)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **134/134** (antes 122; +12) |
+| `npm run test:rls` (PGlite) | **79/79** |
+| `npm run test:lww` (PGlite) | **14/14** |
+| `npm run test:sync:pg` (PGlite + código real) | **56/56** (antes 49; +7) |
+| `npm run test:sync:wm` (WatermelonDB real) | **46/46** |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** |
+
+### Límites honestos
+
+- El upsert masivo de PostgREST exige claves uniformes por lote. Watermelon
+  entrega filas completas, pero no se verificó contra un Supabase real (sin
+  staging). Si una fila llegara con columnas distintas, el lote podría fallar.
+- `PUSH_BATCH_SIZE = 500` es heurístico; el límite real depende del tamaño de
+  fila y del `db-max-rows`/payload del proyecto.
+- El soft delete sigue siendo un request por id.
+
+### Pendientes (actualizados)
+
+- Batch de soft deletes (`.in('id', ids)`), todavía uno por id.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+- El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).
+
+## HITO 25 — Soft delete por lote: fin del DELETE por id: COMPLETADO
+
+### El problema (verificado en el código real)
+
+`syncEngine.pushChanges` propagaba los ids en `set.deleted` con un
+`.update({ is_deleted: true, ... }).eq('id', id)` **dentro de un bucle por id**.
+Borrar 1000 invitados = 1000 requests secuenciales. No perdía datos, pero era
+lento y frágil en redes móviles, justo el caso de "vaciar la lista" tras un
+evento.
+
+### Archivos
+
+- `src/sync/pushBatch.ts`:
+  - `DELETE_BATCH_SIZE = 100`. Los ids viajan en la **query string**
+    (`id=in.(...)`), no en el cuerpo; 100 UUID ≈ 3.7 KB de URL, por debajo del
+    límite de headers de PostgREST. Por eso es más chico que el lote de upsert
+    (500, que va en el body).
+  - `uniqueIds(ids)` — quita vacíos y duplicados preservando el orden.
+  - `softDeleteRowsBatched(client, table, ids, opts)` — un
+    `UPDATE ... WHERE id IN (...)` por lote; devuelve `{ deleted, requests }`.
+    Sin ids no hace request. Un fallo reintentable encola el lote completo y
+    relanza; uno no reintentable (RLS) relanza sin encolar.
+- `src/sync/syncEngine.ts`: reemplaza el bucle por id con
+  `softDeleteRowsBatched`; el adaptador usa
+  `supabase.from(t).update(patch).in('id', ids)`. El contrato de la cola no
+  cambia: cada id fallido se sigue encolando como op `soft-delete`.
+- `__tests__/pushBatch.test.ts` (+9).
+- `supabase/tests/sync_two_users.mjs`: adaptador `softDeleteBatchClient` (cuenta
+  requests y aplica el `UPDATE ... IN` bajo rol/claims) + pruebas de lote.
+
+### Decisiones
+
+- **Deduplicar antes de pedir**: `set.deleted` no debería traer repetidos, pero
+  deduplicar es gratis y evita inflar la URL.
+- **Lote más chico que el upsert**: el cuerpo del upsert tolera payloads grandes;
+  la URL no. 100 es conservador y suficiente (207 ids = 3 requests).
+- **Un fallo de lote aborta el push** (igual que el upsert por lote, HITO 24):
+  Watermelon reintenta el push completo; el lote reintentable ya quedó encolado.
+- No se tocó `functions/server.ts` ni ninguna migración.
+
+### Pruebas
+
+- Unitarias (`pushBatch.test.ts`): `uniqueIds` (orden y descarte), tamaño por
+  defecto, `batchSize` explícito, vacío sin request, dedupe (3 ids iguales → 1),
+  patch con `is_deleted`/`updated_at`/`last_write_at`, fallo reintentable que
+  encola **solo el lote fallido** y aborta, y fallo RLS que no encola.
+- Integración (`sync_two_users.mjs`, PGlite + RLS real): 207 invitados
+  soft-deleted en **3 requests**, todos quedan como tombstones con
+  `last_write_at` sellado; un lote dirigido a otro tenant **no modifica** la
+  fila (RLS filtra el UPDATE, 0 filas sin error); ids repetidos colapsan en un
+  request; sin ids no hay request.
+
+### Evidencia (2026-12-20)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **143/143** (antes 134; +9) |
+| `npm run test:rls` (PGlite) | **79/79** |
+| `npm run test:lww` (PGlite) | **14/14** |
+| `npm run test:sync:pg` (PGlite + código real) | **66/66** (antes 56; +10) |
+| `npm run test:sync:wm` (WatermelonDB real) | **46/46** |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** |
+
+Sin migraciones nuevas: 0003..0011 no cambian. No se tocó `functions/server.ts`.
+
+### Límites honestos
+
+- Un `UPDATE` filtrado por RLS afecta **0 filas sin error**: el cliente no
+  puede distinguir "no me pertenece" de "no existe". El borrado de otro tenant
+  no se aplica (verificado), pero tampoco se reporta.
+- `DELETE_BATCH_SIZE = 100` es heurístico; el límite real depende del largo de
+  los ids y del proxy. Los ids son UUID (36 chars), así que el margen es amplio.
+- No se verificó contra un Supabase real (sin staging).
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+- El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).
+
+## HITO 26 — Un solo bucle de sincronización: COMPLETADO
+
+### El problema (verificado en el código real)
+
+`SyncSemaphore` se monta en **cinco** lugares: `app/_layout.tsx` (todas las
+rutas) y cuatro veces en `app/(organizer)/dashboard.tsx` (cuerpo, carga, error y
+estado sin eventos). La lógica del bucle vivía **dentro del `useEffect` de cada
+instancia**, así que cada montaje abría:
+
+- su propia suscripción a NetInfo,
+- su propio `setInterval` de drenaje,
+- su propio `drainRetryQueue(...)`,
+- su propio `fullSync()`.
+
+En la pantalla de dashboard convivían al menos dos instancias. Cuando NetInfo
+emitía "conectado", ambas llamaban a `fullSync()` a la vez. WatermelonDB aborta
+la segunda con un invariante explícito:
+
+```
+[Sync] Concurrent synchronization is not allowed. More than one synchronize()
+call was running at the same time, and the later one was aborted before
+committing results to local database.
+```
+
+Ese error no es de red ni de RLS, así que `classifySyncError` lo devolvía como
+`unknown` y la UI mostraba un 🔴 genérico, además de descartar el pull que había
+hecho la llamada abortada. En paralelo, dos drenajes simultáneos podían
+reintentar la misma fila dos veces y duplicar requests.
+
+### Archivos
+
+- `src/sync/singleFlight.ts` (nuevo, puro): `createSingleFlight<T>()` deduplica
+  ejecuciones concurrentes. La tarea arranca en un microtask (`Promise.resolve()
+  .then(task)`) para que el lock ya esté tomado cuando empieza; el `finally`
+  libera el lock tanto en éxito como en fallo.
+- `src/sync/syncEngine.ts`: el cuerpo de `fullSync` pasa a `runSync()` y
+  `fullSync()` lo envuelve con un single-flight de módulo. Los llamadores
+  concurrentes comparten la ejecución en vuelo; todos reciben el estado final
+  por una lista de listeners, y cada uno se da de baja en su propio `finally`
+  (sin fugas si un llamador se suma con la sincronización ya en curso).
+- `src/sync/syncLoop.ts` (nuevo, puro e inyectable): coordinador único por
+  proceso. `acquire()` cuenta suscriptores; la primera adquisición abre **una**
+  suscripción de red y **un** temporizador, la última liberación los cierra.
+  `syncNow()` es single-flight; `drainOnce()` también (el temporizador y el ciclo
+  comparten drenaje). El drenaje corre antes del sync, y el ciclo publica
+  `syncing` → resultado → conteos.
+- `src/sync/SyncSemaphore.tsx`: pasa a ser una vista. Mantiene un singleton
+  perezoso (`getSharedLoop()`) con las dependencias reales (Supabase retry
+  client, `fullSync`, NetInfo, `useSyncUI`) y en `useEffect` solo hace
+  `acquire()` / release.
+- `__tests__/singleFlight.test.ts` (5), `__tests__/syncLoop.test.ts` (10),
+  `__tests__/syncConcurrency.wm.test.ts` (3, WatermelonDB real).
+- `package.json`: los tests nuevos entran en `test:logic` y `test:sync:wm`.
+
+### Decisiones
+
+- **Un coordinador por proceso, no por componente.** Quitar los montajes
+  duplicados habría arreglado el síntoma de hoy y dejado la trampa para el
+  próximo `SyncSemaphore`; el refcount hace que montar de más sea inofensivo.
+- **El single-flight devuelve la ejecución en curso.** Un llamador que llega
+  tarde recibe el resultado de la sincronización que ya estaba corriendo, no una
+  segunda. Es lo que se quiere: el estado del servidor es el mismo.
+- **El temporizador solo drena, no sincroniza.** Se mantiene el comportamiento
+  anterior: el pull completo se dispara por evento de red, no cada 60 s.
+- **El drenaje se deduplica aparte del ciclo.** Si el temporizador y una
+  reconexión coinciden, hay un solo `drainRetryQueue`.
+- No se tocó `functions/server.ts`, ni migraciones, ni el esquema local.
+
+### Pruebas
+
+- Unitarias de `singleFlight`: dos y tres llamadas concurrentes ejecutan una
+  sola tarea, `isRunning` refleja el estado, y un rechazo llega a todos los
+  llamadores y libera el lock.
+- Unitarias de `syncLoop`: dos `acquire()` abren una sola suscripción; tres
+  eventos de red seguidos disparan un solo ciclo; el drenaje precede al sync;
+  sin conexión publica `offline` y no sincroniza; un fallo se publica con su
+  causa y no rechaza; un sync que lanza se reporta como `error`; el temporizador
+  drena sin sincronizar; la última liberación apaga red y temporizador; liberar
+  dos veces no deja el contador negativo; `syncNow()` concurrente se deduplica.
+- WatermelonDB real (LokiJS + `synchronize` real):
+  - **control negativo**: dos `synchronize()` concurrentes sobre la misma base
+    → uno rechaza con `/Concurrent synchronization is not allowed/`;
+  - con single-flight → **un solo pull**, ambos llamadores resuelven;
+  - después del ciclo compartido la base sigue sincronizando (lock liberado).
+- **Control negativo del arreglo**: al desactivar el dedupe en
+  `singleFlight.run`, las tres suites nuevas fallan (7 tests); restaurado, 18/18.
+
+### Evidencia (2026-12-20)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **158/158** (antes 143; +15) |
+| `npm run test:rls` (PGlite) | **79/79** |
+| `npm run test:lww` (PGlite) | **14/14** |
+| `npm run test:sync:pg` (PGlite + código real) | **66/66** |
+| `npm run test:sync:wm` (WatermelonDB real) | **49/49** (antes 46; +3) |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | no ejecutado: el entorno no trae PostgreSQL y este hito no toca SQL |
+
+Sin migraciones nuevas: `0003..0011` no cambian. No se tocó `functions/server.ts`.
+
+### Límites honestos
+
+- No se probó en dispositivo ni dev build: el arreglo se valida con la lógica
+  pura, el `synchronize` real de WatermelonDB y el tipo del componente, no con
+  una app montada.
+- El single-flight es por proceso: dos procesos (p. ej. app + headless task) no
+  se coordinan entre sí. WatermelonDB sigue siendo la última barrera.
+- Los montajes duplicados de `SyncSemaphore` se dejaron como estaban (no se
+  cambió UI); ahora comparten bucle, así que el segundo ya no rompe el sync.
+
+### Pendientes (actualizados)
+
+- Recuperación manual de cambios en cuarentena (dead-letter): hoy solo se
+  cuentan y se reportan; no hay acción para reintentarlos sin borrar datos.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+- El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).
+
+## HITO 27 — Recuperación de la cuarentena (dead-letter): COMPLETADO
+
+### Problema real
+
+El HITO 4 dejó una cola persistente con cuarentena, pero la cuarentena era un
+callejón sin salida: un cambio que agotaba los 16 intentos (~8 h) quedaba
+listado y contado en el semáforo, y **no existía ninguna acción para
+reintentarlo**. La única función disponible era `clearDeadLetters()`, que
+borraba todo sin devolver nada: exactamente el "descarte en silencio" que el
+propio comentario del módulo decía evitar.
+
+### Archivos
+
+- `src/sync/deadLetter.ts` (nuevo): lógica pura de recuperación.
+  - `requeueDeadLetters(dead, active, now, ids?)` → `{ active, dead, requeued,
+    skipped }`. Reinicia `attempts` a 0 y fija `nextRetryAt = now`; omite (y
+    reporta en `skipped`) cualquier id que ya esté en la cola activa.
+  - `discardDeadLetters(dead, ids)` → `{ dead, discarded }`. Exige ids
+    explícitos; sin ids no descarta nada.
+- `src/sync/RetryQueue.ts`: `requeueDeadLetters(ids?, now)` y
+  `discardDeadLetter(id)` sobre AsyncStorage. Se eliminó `clearDeadLetters()`
+  (descarte masivo silencioso, sin llamadores).
+- `src/sync/syncLoop.ts`: nueva `drainNow()` — drena y refresca conteos sin pull
+  completo, deduplicada por el mismo single-flight que el temporizador.
+- `src/sync/SyncSemaphore.tsx`: la cuarentena pasa a ser accionable. Un toque
+  despliega la lista (tabla · operación · intentos) con **Reintentar** por
+  registro, **Descartar** por registro y **Reintentar todo**. Reintentar
+  encola, refresca la lista y llama a `drainNow()`.
+
+### Decisiones
+
+- **Reintentar reinicia `attempts`.** Sin ese reinicio el registro volvería a
+  caer en cuarentena en el mismo drenaje, porque `due()` filtra
+  `attempts < MAX_ATTEMPTS`. Es el error fácil de cometer y lo cubre un test.
+- **Reintentar no duplica.** Si el id ya está en la cola activa se omite; el
+  registro activo conserva sus intentos y el de cuarentena se queda donde está.
+- **Orden de escritura fail-safe.** Se guarda primero la cola activa y después
+  la cuarentena: si la segunda escritura falla, el registro queda en ambas
+  listas y se reintenta, en vez de desaparecer de las dos.
+- **Descartar es explícito y por registro.** No hay "vaciar todo": perder un
+  cambio es una decisión del usuario, no un efecto colateral.
+- **La UI se despliega solo al tocarla.** El semáforo se monta en el layout y en
+  cuatro sitios del dashboard; un panel siempre visible habría roto esos
+  layouts. Colapsado no ocupa espacio.
+- No se tocó `functions/server.ts`, ni migraciones, ni el esquema local, ni el
+  motor de sync.
+
+### Pruebas
+
+`__tests__/deadLetter.test.ts` (14):
+
+- Puro: reintentar toda la cuarentena deja `attempts: 0` y `nextRetryAt = now`;
+  reintentar un subconjunto conserva el resto; un id ya activo se omite y se
+  reporta; un id inexistente no falla; el payload y `op` se preservan.
+- Integración con el drenaje real:
+  - un registro en cuarentena **no** se drena (0 intentos) — así se demuestra
+    que el problema existía;
+  - tras reintentar, el siguiente drenaje lo sube y sale de la cola;
+  - si vuelve a fallar se reprograma con `attempts: 1` (no cae directo a
+    cuarentena), que es la prueba de que el reinicio funciona.
+- Puro de descarte: solo los ids pedidos; sin ids no hace nada.
+- AsyncStorage real (mock oficial): mover cuarentena → cola activa con
+  `attempts: 0`; reintentar un id puntual; no duplicar si ya está activo (y
+  conservar sus intentos); descartar uno y devolver `false` si no existe.
+
+`__tests__/syncLoop.test.ts` (+2): `drainNow()` drena y publica conteos sin
+sincronizar; dos `drainNow()` concurrentes ejecutan un solo drenaje.
+
+### Control negativo
+
+Quitando el reinicio (`{ ...rec, nextRetryAt: now }` en vez de
+`{ ...rec, attempts: 0, nextRetryAt: now }`), **5 tests fallan**, incluidos los
+dos de drenaje. Restaurado el código, 14/14. Los tests detectan el fallo real,
+no pasan de forma vacía.
+
+### Evidencia (2026-12-20)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **174/174** (antes 158; +16) |
+| `npm run test:rls` (PGlite) | **79/79** |
+| `npm run test:lww` (PGlite) | **14/14** |
+| `npm run test:sync:pg` (PGlite + código real) | **66/66** |
+| `npm run test:sync:wm` (WatermelonDB real) | **49/49** |
+| `npm run test:rls:pg` | no ejecutado: sin cambios de SQL en este hito |
+
+Sin migraciones nuevas (`0003..0011` intactas). No se tocó `functions/server.ts`.
+
+### Límites honestos
+
+- La UI se valida con `tsc` y la lógica con tests; **no** se montó en
+  dispositivo ni dev build. No hay infraestructura de tests de componentes en el
+  repo y no se creó una para este hito.
+- `drainNow()` reintenta de inmediato, pero si la app está offline el intento
+  falla y el registro vuelve al backoff normal (3 min). No hay bypass de red.
+- **Entradas duplicadas por fila:** `syncEngine` encola con id
+  `tabla:fila:timestamp`, así que la misma fila puede acumular varias entradas
+  si falla en drenajes distintos. Reintentar deduplica por id de entrada, no por
+  fila; el upsert es idempotente, pero la cuarentena puede mostrar repetidos.
+  Se deja anotado para un hito propio (dedupe por `tabla + payload.id`).
+
+### Pendientes (actualizados)
+
+- ~~Dedupe de la cola por fila (`tabla + payload.id`), conservando el payload más
+  nuevo, para no acumular entradas repetidas.~~ Resuelto en el HITO 28.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+- El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).
+
+## HITO 28 — Dedupe de la cola por fila: COMPLETADO
+
+### Problema real
+
+`syncEngine` encola con id `tabla:fila:timestamp`, que cambia en cada fallo. La
+guarda de `enqueueFailed` comparaba por ese id, así que **nunca coincidía**: la
+misma fila acumulaba una entrada por cada drenaje fallido. El upsert es
+idempotente, pero la cola crecía sin límite (16 intentos por entrada, una entrada
+por intento) y la cuarentena mostraba la misma fila repetida con payloads viejos.
+
+### Archivos
+
+- `src/sync/queueDedupe.ts` (nuevo): lógica pura.
+  - `rowKeyOf(rec)` = `tabla + payload.id` (cae al id de entrada si el payload no
+    trae id, para no colapsar filas desconocidas).
+  - `recordTimeOf(rec)` = `queuedAt`, o el timestamp numérico final del id de
+    entrada (`tabla:fila[:del]:timestamp`) para registros heredados.
+  - `dedupeRecords(records)` → `{ records, removed }`: deja **una entrada por
+    fila**, la más nueva, con el orden original preservado.
+- `src/sync/retryDrain.ts`: `RetryRecord` gana `queuedAt?: number`.
+- `src/sync/RetryQueue.ts`:
+  - `enqueueFailed` fija `queuedAt` y guarda `dedupeRecords([...cola, nueva])`.
+  - `deadLetter` deduplica también la cuarentena (una fila, una entrada).
+  - `compactQueue()`: repara colas heredadas con entradas repetidas.
+- `src/sync/deadLetter.ts`: `requeueDeadLetters` deduplica **por fila**, no por
+  id de entrada. Si la cola activa ya tiene la fila con payload igual o más
+  nuevo, la cuarentena se omite (conserva sus intentos). Si la cuarentena es más
+  nueva, reemplaza a la entrada activa de esa fila.
+- `src/sync/SyncSemaphore.tsx`: el drenaje llama a `compactQueue()` antes de
+  `drainRetryQueue`, incluyendo el drenaje de arranque del bucle.
+
+### Decisiones
+
+- **Gana la operación más nueva, sin importar el tipo.** Un soft-delete posterior
+  descarta el upsert anterior (el servidor solo necesita `is_deleted = true`); un
+  upsert posterior descarta el soft-delete (resucita la fila). Comparar por
+  tipo dejaría dos escrituras contradictorias en la cola.
+- **Reintentar un payload viejo no tiene sentido.** Al colapsar se descartan los
+  intentos acumulados de la entrada anterior: el backoff pertenece al payload,
+  no a la fila.
+- **`queuedAt` primero, sufijo del id después.** Así los registros encolados
+  antes del hito (sin `queuedAt`) se ordenan igual, sin migración.
+- **La reparación es perezosa y en el drenaje.** `compactQueue()` corre al inicio
+  de cada drenaje (incluido el de arranque), así que una cola heredada se
+  arregla en el primer ciclo sin tocar el esquema persistido a mano.
+- **La cuarentena conserva el payload más nuevo** y deja de listar repetidos en
+  el panel del semáforo.
+
+### Pruebas
+
+`__tests__/queueDedupe.test.ts` (15):
+
+- Puro: clave por fila (no por id de entrada); payload sin id no colapsa filas
+  distintas; dos upserts dejan el payload nuevo y reportan el id quitado; filas
+  distintas se conservan en orden; soft-delete posterior manda; upsert posterior
+  resucita; entradas heredadas se ordenan por el sufijo del id; empate → gana la
+  posterior en la lista.
+- AsyncStorage (mock oficial): dos fallos de la misma fila → **1** entrada con el
+  payload nuevo; filas distintas → 3; cuarentena → 1 por fila; `compactQueue`
+  repara una cola heredada (`removed: 1`, segunda pasada `0`); el drenaje real
+  tras compactar hace **una** subida con el payload nuevo; reintentar una
+  cuarentena más nueva reemplaza la entrada activa; si la activa es más nueva,
+  la cuarentena se omite (skipped 1).
+
+`__tests__/deadLetter.test.ts`: los fixtures ahora usan una fila distinta por
+entrada (`row-<id>`), que es lo que esos tests querían expresar. Un test de
+drenaje actualizó su aserción al id de fila resultante.
+
+### Control negativo
+
+Invirtiendo el desempate en `dedupeRecords` (`>` en vez de `<=`), **9 de 15**
+tests fallan, incluidos los de payload nuevo, soft-delete, cola persistida y
+drenaje. Restaurado el código, 15/15. Quitando la deduplicación de
+`enqueueFailed` falla el test de dos fallos de la misma fila.
+
+### Evidencia (2026-12-20)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **189/189** (antes 174; +15) |
+| `npm run test:sync:wm` (WatermelonDB real) | **49/49** |
+
+Sin migraciones nuevas. No se tocó `functions/server.ts` ni el esquema.
+
+### Límites honestos
+
+- La cola se deduplica por fila, pero **no** se fusionan payloads parciales: gana
+  el payload completo más nuevo, no un merge campo a campo.
+- `queuedAt` usa el reloj del dispositivo; en entradas nuevas el orden es el de
+  encolado local, que es justo lo que se quiere para reintentos.
+- La UI de cuarentena se valida con `tsc` y tests de lógica; no se montó en
+  dispositivo (Expo Go no incluye WatermelonDB).
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0011` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+- El backend `/rsvp` no fija `last_writer` (0006 ya actualiza `updated_at`).
+
+## HITO 29 — RSVP público autoritativo: `last_writer` y reloj monotónico: COMPLETADO
+
+### El fallo real (no era cosmético)
+
+`/rsvp` hacía un `UPDATE` directo con `last_write_at = now()`. Si el invitado
+había editado su fila desde un dispositivo con el reloj adelantado, el trigger
+LWW de 0011 descartaba el RSVP y el endpoint respondía **404** con 0 filas
+actualizadas: la confirmación del invitado se perdía en silencio. Además el
+`UPDATE` no marcaba `last_writer`, así que la UI no distinguía una confirmación
+pública de una edición local.
+
+### Archivos
+
+- `supabase/migrations/0012_rsvp_public_write.sql` (nuevo, aditivo e idempotente).
+- `functions/server.ts`: `/rsvp` llama a `rsvp_by_slug` por RPC en vez de
+  actualizar la tabla (cambio mínimo, sin reescribir el backend).
+- `supabase/tests/lww_conflict.mjs`: +14 checks del camino público.
+- Lista de migraciones actualizada en los 4 sitios: `scripts/test-rls.sh`,
+  `supabase/tests/rls_isolation.mjs`, `supabase/tests/sync_two_users.mjs` y
+  `supabase/tests/lww_conflict.mjs` (incluida la re-aplicación idempotente).
+
+### Qué hace `rsvp_by_slug(p_slug, p_status, p_dietary)`
+
+- `SECURITY DEFINER` + `set search_path = ''`; tabla siempre cualificada.
+- Solo `service_role` puede ejecutarla: `revoke ... from public/anon/authenticated`
+  y `grant execute ... to service_role`. La app y `anon` nunca la llaman; el
+  backend no expone `service_role` al cliente.
+- Valida `p_status in ('confirmed','declined')`; otro valor → excepción `22023`.
+- Fija `last_write_at = greatest(clock_timestamp(), last_write_at + 1 ms)`:
+  el RSVP gana al reloj del cliente **sin romper LWW** (una edición posterior
+  con reloj mayor sigue ganando, y una anterior se sigue descartando).
+- Fija `last_writer = 'public:rsvp'` para que el cambio se distinga de una
+  edición local.
+- No resucita invitados con `is_deleted = true` ni toca invitados de eventos
+  borrados; devuelve el número de filas actualizadas (0 → 404 en el endpoint).
+- `dietary`: si el payload no lo trae (`null`), conserva el valor guardado; si
+  lo trae, lo recorta a 200 caracteres **en SQL** (antes el recorte vivía solo
+  en el backend).
+
+### Decisiones
+
+- **Función acotada en vez de `UPDATE` abierto.** El backend solo puede cambiar
+  estado/dietario/reloj/autor de la fila del slug; no puede tocar `event_id`,
+  `full_name` ni ningún otro campo, ni hacer un update masivo.
+- **Adelantar 1 ms, no ignorar el reloj del cliente.** Reescribir
+  `last_write_at = now()` dejaría al RSVP perder contra un reloj adelantado;
+  ignorar LWW en el camino público abriría una vía para pisar ediciones. El
+  `greatest(...)` es la única opción que respeta ambas cosas.
+- **`null` conserva el dietario.** Confirmar sin escribir preferencias no debe
+  borrar las que ya estaban cargadas.
+- **`updated_at` sigue siendo del servidor (0006).** El RSVP entra en el pull
+  incremental como cualquier otra escritura.
+
+### Pruebas
+
+`npm run test:lww` → **28/28** (antes 14). Nuevos checks: `anon` y
+`authenticated` no pueden ejecutar la función; actualiza solo la fila del slug;
+respeta un reloj de cliente en 2099 (el bug original daba 0 filas); no toca
+`full_name`; `null` conserva el dietario; recorte a 200; slug inexistente → 0;
+invitado borrado → 0 y sigue borrado; invitado de evento borrado → 0; estado
+inválido → `22023` sin cambios; una edición con reloj anterior al RSVP se
+descarta y una con reloj posterior se aplica; `0011/0012` se pueden aplicar dos
+veces.
+
+### Control negativo
+
+- Cambiando el reloj a `clock_timestamp()` (el comportamiento viejo) fallan
+  **7** checks, incluido el del reloj futuro.
+- Dando `execute` a `authenticated` falla el check de permisos.
+- Restaurado el código: 28/28.
+
+### Evidencia (2026-12-20)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **189/189** |
+| `npm run test:lww` (PGlite) | **28/28** (antes 14) |
+| `npm run test:rls` (PGlite) | **79/79** |
+| `npm run test:sync:pg` (PGlite) | **66/66** |
+| `npm run test:sync:wm` (WatermelonDB real) | **49/49** |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** |
+
+### Límites honestos
+
+- **Orden de despliegue:** hay que aplicar `0012` antes de desplegar el backend
+  nuevo; si el backend arranca sin la función, `/rsvp` devuelve 500 (no pierde
+  datos, pero falla). No hay staging todavía para verificarlo.
+- No hay test HTTP de `functions/server.ts`: el archivo aborta al importarse sin
+  `SUPABASE_URL`/claves, así que el endpoint se verifica por `tsc` + la función
+  SQL; el contrato RPC (`data` escalar) está cubierto por los tests SQL.
+- El invitado no tiene forma de corregir un RSVP con reloj posterior: si otro
+  dispositivo escribe después del RSVP, gana esa escritura (LWW, por diseño).
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0012` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` no se sincroniza offline (plano de control).
+
+## HITO 30 — Caché offline de la plantilla de colaboradores (lectura): COMPLETADO
+
+### El fallo real
+
+`event_members` es plano de control: sus ESCRITURAS exigen conexión (RLS de 0010
+solo deja gestionar al propietario autenticado; la tabla no tiene `id` ni
+`updated_at`, así que no encaja en el modelo de WatermelonDB). Eso está bien
+para escribir, pero el panel de colaboradores (`LiveMembersPanel`) también
+**leía** por red: sin conexión fallaba entero y el organizador no podía ver
+siquiera quién tenía acceso a su evento. En una app offline-first ese hueco de
+lectura es un defecto real, no una decisión de diseño.
+
+### Decisión de alcance
+
+- **No se sincroniza `event_members` por WatermelonDB.** Haría falta añadir
+  `id`/`updated_at`/`is_deleted` al esquema remoto y una PK sintética para el
+  par (event_id,user_id); además abriría un segundo camino de escritura que
+  choca con el cliente de control (y con RLS, que solo permite escribir al
+  propietario). El plano de control sigue siendo la única vía de escritura.
+- **Se cachea la LECTURA.** La última plantilla conocida por evento se guarda en
+  AsyncStorage y se sirve solo cuando falla la red. Las acciones que escriben
+  (invitar/rol/quitar) se deshabilitan mientras se muestra la copia.
+
+### Archivos
+
+- `src/lib/membersCache.ts` (nuevo): validación/serialización pura de la
+  instantánea + persistencia por evento en AsyncStorage + `resolveMembersWithCache`
+  (orquestación fetch→caché, inyectable).
+- `src/lib/membersClient.ts`: `fetchEventMembersWithCache` delega en
+  `resolveMembersWithCache` (mínimo cambio; `fetchEventMembers` intacto).
+- `src/live/LiveMembersPanel.tsx`: usa la lectura cacheada, muestra banner
+  "Sin conexión · copia guardada (fecha)" y deshabilita invitar/rol/quitar con
+  `fromCache`.
+- `__tests__/membersCache.test.ts` (nuevo) + `package.json` (`test:logic`).
+
+### Reglas de seguridad / corrección
+
+- **Solo la falta de RED cae a la caché.** Se reutiliza `classifySyncError`
+  (HITO 5): si el error es auth/RLS/esquema/conflicto, se propaga. Así un 403 de
+  RLS nunca se disfraza de "offline" mostrando datos viejos.
+- **Aislamiento por evento:** la clave es `@eventops/members-cache/<eventId>`; la
+  copia de un evento no rescata un fallo de otro.
+- **Instantánea tolerante a corrupción:** JSON inválido, versión desconocida o
+  `savedAt` no finito → se descarta la copia; filas individuales malformadas
+  (rol no de membresía, ids vacíos) se descartan sin invalidar el resto;
+  dedupe por (eventId,userId).
+- **Best-effort al guardar:** un fallo de AsyncStorage no rompe una lectura que
+  sí tuvo éxito.
+
+### Pruebas
+
+`npm run test:logic` → **206/206** (antes 189; +17 en `membersCache`). Cubren:
+round-trip; JSON inválido/versión/`savedAt` inválidos; descarte de filas y
+dedupe; persistencia por evento y aislamiento; `clear`; `eventId` vacío no
+escribe; TTL; y la política de fallback (red con/sin copia; RLS con copia
+presente **no** se oculta; copia de otro evento no rescata un fallo de red).
+
+### Control negativo
+
+- Reemplazando el guard por `if (false)` (caer a la caché ante CUALQUIER error)
+  falla exactamente el test "RLS con copia presente NO se oculta" (1/17).
+- Haciendo que `membersCacheKey` ignore el `eventId` fallan los 3 tests de
+  aislamiento por evento. Restaurado el código: 17/17.
+
+### Evidencia (2026-12-21)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **206/206** (antes 189; +17) |
+
+Sin migraciones nuevas. No se tocó `functions/server.ts` ni el esquema remoto.
+Las suites PGlite/PostgreSQL no cambiaron (el hito no toca SQL).
+
+### Límites honestos
+
+- Es una caché de **lectura**: la plantilla puede quedar desactualizada hasta el
+  próximo sync con red; el banner muestra la fecha de la copia.
+- La UI (banner y deshabilitado de acciones) se valida con `tsc` + tests de
+  lógica; no se montó en dispositivo (Expo Go no incluye WatermelonDB).
+- No hay TTL que borre la copia: se sobrescribe en cada lectura con red. El TTL
+  (`isMembersSnapshotStale`) existe para señalizar antigüedad, no para purgar.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0012` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg` (prohibido en producción; sin staging aún).
+- Invitar por email/nombre: requiere directorio de usuarios (edge function con
+  `service_role`) o flujo de invitación por email; hoy es por UUID.
+- `event_members` sigue sin sincronizarse offline para ESCRITURA (por diseño:
+  plano de control con RLS owner-only y sin PK apta para WatermelonDB). La
+  lectura ya es offline vía HITO 30.
+
+## HITO 31 — Invitación de colaboradores por email: COMPLETADO
+
+### El fallo real
+
+`event_members` referencia `user_id` (UUID de Supabase Auth), pero el
+organizador conoce a las personas por su **email**. La UI obligaba a pegar un
+UUID, que nadie tiene a mano: en la práctica la función de colaboradores era
+inutilizable sin que el invitado te mandara su `auth.uid()`. Esto era el último
+pendiente funcional del roadmap (no un problema de sincronización).
+
+### Decisión de diseño
+
+- **El backend resuelve email → user_id**, no la app. El Admin API exige
+  `service_role`; la app móvil nunca la tiene (regla del proyecto). Nuevo
+  endpoint `POST /members/invite` en `functions/server.ts`, con el mismo patrón
+  ya usado en `/ai/rsvp-chase`: `requireUser` (JWT) + cliente `service_role` +
+  comprobación explícita de propiedad.
+- **La autorización se decide ANTES de consultar el directorio.** El orden es la
+  propiedad de seguridad: si se resolviera el email primero, cualquier usuario
+  autenticado podría usar el endpoint como oráculo para averiguar qué emails
+  tienen cuenta. Se prueba explícitamente (test que afirma `lookup` no llamado).
+- **No se filtra la existencia del evento.** "No es tuyo" y "no existe" devuelven
+  la misma respuesta (`not_owner`, HTTP 404), así que un tercero no puede
+  distinguir eventos reales de inventados.
+- **Sin tabla nueva ni migración.** La invitación crea la fila de `event_members`
+  que ya existe; no hay invitaciones pendientes con token (eso sería otro hito:
+  invitar a alguien *sin* cuenta requiere un flujo de aceptación y un token).
+- **Rechazos explícitos:** auto-invitación (`self`) y membresía duplicada
+  (`already_member`) se detectan antes de insertar; la RLS de 0010 sigue siendo
+  la última línea (el `service_role` la salta, por eso la comprobación en código).
+
+### Archivos
+
+- `src/lib/inviteMember.ts` (nuevo): módulo **puro** (sin Supabase ni React).
+  `normalizeEmail` (recorta, minúsculas, longitud ≤254, sin espacios),
+  `inviteMemberByEmail(deps, input)` con dependencias inyectadas
+  (`getEventOwner`, `lookupUserIdByEmail`, `isMember`, `addMember`) y resultado
+  discriminado `{ok:true,userId} | {ok:false,code,message}`.
+- `functions/server.ts`: `POST /members/invite` (`limiter(10)` + `requireUser`),
+  `findUserIdByEmail` (paginado sobre `auth.admin.listUsers`) y mapa
+  `code → HTTP` (400/404/409/500).
+- `src/lib/membersClient.ts`: `inviteEventMemberByEmail` manda el JWT de la
+  sesión; traduce la respuesta del backend a un `Error` con el mensaje en español.
+- `src/live/LiveMembersPanel.tsx`: bloque "Invitar por email" (input + rol
+  compartido + botón), deshabilitado con `fromCache` (sin conexión) y aviso de
+  que la persona debe tener cuenta.
+- `__tests__/inviteMember.test.ts` (nuevo) + `package.json` (`test:logic`).
+
+### Reglas de seguridad / corrección
+
+- El email se normaliza **antes** de buscar: `'  Ana@Example.COM '` consulta
+  `ana@example.com`.
+- Un fallo de infraestructura (directorio o insert) devuelve `error`, nunca
+  `not_found`: no se confunde "no existe" con "no pude preguntar".
+- El endpoint no devuelve el email en la respuesta (solo `userId`); no hay eco de
+  PII.
+- `service_role` vive solo en el backend; la app usa el JWT del usuario.
+
+### Pruebas
+
+`npm run test:logic` → **220/220** (antes 206; +14 en `inviteMember`). Cubren:
+normalización (incluye rechazos); validación sin tocar dependencias; rechazo a
+no-propietarios; equivalencia evento-ajeno/inexistente; **no consultar el
+directorio sin autorización**; email sin cuenta; auto-invitación; duplicado;
+normalización antes de la búsqueda; alta con el rol pedido; errores del
+directorio y del insert; mensajes por código.
+
+### Control negativo
+
+- Moviendo la consulta al directorio **antes** del chequeo de propiedad y
+  relajando el chequeo a `if (!owner)` fallan exactamente 3 tests (los de
+  autorización y orden); restaurado el código: 14/14.
+- El resto de la suite sigue verde (220/220).
+
+### Evidencia (2026-12-21)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npm run test:logic` | **220/220** (antes 206; +14) |
+| `tsc functions/server.ts` (compilación del backend) | exit 0 |
+| Smoke HTTP del backend compilado (`PORT=8799`) | sin token → **401**; token falso → **401**; ruta inexistente → **404**; arranque OK |
+
+Sin migraciones nuevas. No se tocó el esquema remoto ni `main`. Las suites
+PGlite/PostgreSQL no cambiaron (el hito no toca SQL).
+
+### Límites honestos
+
+- **El Admin API no expone "buscar usuario por email":** `findUserIdByEmail`
+  pagina `listUsers` (1000/página, tope 20 páginas ≈ 20k usuarios). Más allá de
+  ese tope responde `not_found`. Es correcto pero O(n): en un proyecto grande
+  convendría un índice propio (tabla `user_directory` mantenida por trigger) o
+  un flujo de invitación por token.
+- **Solo invita a quien YA tiene cuenta.** Invitar a alguien sin cuenta requiere
+  un flujo de invitación con token y aceptación posterior (hito futuro).
+- **No hay test HTTP con Supabase real**: el smoke verifica routing y auth (401),
+  no el camino autenticado completo. El camino completo (resolver + insertar) se
+  prueba en el módulo puro con dobles del borde de I/O. Falta staging para
+  ejercitarlo de verdad.
+- La UI se valida con `tsc`; no se montó en dispositivo (Expo Go no incluye
+  WatermelonDB).
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0012` a un proyecto Supabase real (staging) y reejecutar allí
+  `test:rls:pg` + `test:sync:pg`, y ahora también un test HTTP real de
+  `/members/invite` (prohibido en producción; sin staging aún).
+- Invitación a personas **sin cuenta**: token + aceptación (tabla
+  `event_invitations` + RLS + pantalla de aceptación).
+- `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
+- `event_members` sigue sin sincronizarse offline para ESCRITURA (por diseño:
+  plano de control con RLS owner-only y sin PK apta para WatermelonDB). La
+  lectura ya es offline vía HITO 30.
+- Inconsistencia detectada (fuera de alcance): `useAIAgents.ts` llama a `/ai/*`
+  sin `Authorization: Bearer`, pero `requireUser` exige JWT → esas llamadas
+  devuelven 401. Candidato a hito de corrección.
+
+## HITO 32 — `/ai/*` autenticado y fallos visibles: COMPLETADO
+
+### El fallo real
+
+`functions/server.ts` monta `requireUser` (JWT de Supabase como `Bearer`) en
+`/ai/boundary`, `/ai/scraper` y `/ai/rsvp-chase`. `src/hooks/useAIAgents.ts`
+hacía `fetch` **sin** `Authorization`, así que el backend devolvía 401 en todas
+las llamadas y el `catch` las convertía en respuestas mock. Resultado: la app
+mostraba datos inventados (presupuestos, conteos de pendientes) como si los
+hubiera producido la IA, y el fallo real nunca se veía. Es la misma clase de
+problema que el HITO 5 corrigió en sync: no disfrazar un error concreto de
+"sin conexión" o de éxito.
+
+### Decisión de diseño
+
+- **La lógica se saca del hook a un módulo puro** (`src/lib/aiClient.ts`) con
+  `fetch`, `getToken`, `refreshToken` y temporizadores inyectados. Así el borde
+  HTTP se testea sin React ni red (misma convención que `inviteMember`).
+- **Nunca se finge una respuesta cuando hay backend configurado.** Con
+  `EXPO_PUBLIC_AI_API` presente, un 401/403/429/5xx/red/timeout se devuelve como
+  `{ok:false, code}`; el hook expone `error` para que la UI lo muestre. Los mocks
+  solo aplican si no hay backend (modo demo de desarrollo) o si
+  `EXPO_PUBLIC_USE_MOCKS=true`, y en ambos casos van marcados `source:'mock'`.
+- **Sin sesión no se llama al backend** (`no_session`): evita un 401 inútil y
+  deja claro que hay que iniciar sesión.
+- **Un 401 se reintenta una sola vez tras `refreshSession()`.** Si el refresco
+  falla o devuelve el mismo token, se reporta `unauthorized` (sin bucles).
+- **Sin fuga de credenciales:** el token solo viaja en el header; los mensajes de
+  error son fijos y no interpolan la respuesta del servidor.
+
+### Archivos
+
+- `src/lib/aiClient.ts` (nuevo): `requestAi` (clasificación
+  `no_backend|no_session|unauthorized|forbidden|rate_limited|server|client|network|timeout|bad_response`),
+  `mockAiResponse` (respuestas quemadas, siempre `mock: true`), normalización de
+  la barra final del base.
+- `src/hooks/useAIAgents.ts`: wrapper fino; inyecta el JWT de Supabase y
+  `refreshSession`, devuelve `AiResult<T>` y expone `loading`/`error`/`resetError`.
+- `__tests__/aiClient.test.ts` (nuevo, 20 casos) + `package.json` (`test:logic`).
+
+### Pruebas
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npx jest __tests__/aiClient.test.ts` | **20/20** |
+| `npm run test:logic` | **240/240** (antes 220; +20) |
+| `tsc functions/server.ts … --strict` | exit 0 |
+| Smoke HTTP (`PORT=8799`, Supabase dummy) | `/ai/boundary` sin header → **401**; con `Bearer` inválido → **401**; `/ai/rsvp-chase` sin header → **401** (auth antes de validar body); `/nope` → **404** |
+
+Los tests cubren: header `Bearer` + cuerpo JSON + URL; `no_session` sin llamar a
+`fetch`; refresco y reintento único en 401 (y los dos casos en que **no** debe
+reintentar); 403/429/5xx/4xx como códigos distintos; red vs timeout; 2xx sin JSON;
+`no_backend`; mocks marcados y sin tocar la red; barra final; token ausente de los
+mensajes de error.
+
+### Control negativo
+
+- Quitando el header `Authorization` de `attempt()` fallan exactamente 2 tests
+  (el del header y el del reintento con token refrescado): 18/20. Restaurado:
+  20/20.
+
+### Límites honestos
+
+- **No hay JWT real en este entorno**, así que el smoke prueba que la ruta exige
+  autenticación (401), no el camino autenticado completo. La correspondencia
+  header→backend se prueba en el módulo puro (mismo header que `membersClient`).
+- **`useAIAgents` sigue sin consumidores en la app**: no existe pantalla de IA.
+  El hook queda correcto y tipado para cuando se cablee; no se inventó UI.
+- El timeout del cliente (8 s) es menor que el del backend (15 s) a propósito:
+  el cliente corta antes y muestra `timeout` en vez de esperar.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0012` a un Supabase de staging y reejecutar allí `test:rls:pg`,
+  `test:sync:pg` y un test HTTP real de `/members/invite` y `/ai/*`.
+- Invitación a personas **sin cuenta**: token + aceptación (`event_invitations`).
+- `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
+- Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
+  `error.code` al usuario.
+
+## HITO 33 — Invitaciones para personas sin cuenta: COMPLETADO
+
+### El problema real
+
+El HITO 31 invita por email, pero solo funciona si la persona **ya está
+registrada**: resuelve `email -> user_id` con el Admin API y escribe
+`event_members`. El caso normal es el contrario: el organizador conoce el email y
+la persona todavía no tiene cuenta. Sin una invitación pendiente, ese flujo era
+imposible y el backend respondía `not_found`.
+
+### Decisión de diseño
+
+- **Tabla `event_invitations`** con `event_id`, `email` normalizado, `role`,
+  `token`, `created_by`, `expires_at` (14 días por defecto), `accepted_at/by`.
+  Restricciones: email en minúsculas y con formato, token `^[a-f0-9]{32}$`
+  (128 bits, mismo criterio que `guests.invite_slug` de 0009) y coherencia
+  `(accepted_at is null) = (accepted_by is null)`.
+- **RLS solo para el propietario**: SELECT/INSERT/UPDATE/DELETE exigen
+  `is_event_owner(event_id)`; INSERT además `created_by = auth.uid()`. El
+  invitado **no** lee la tabla, así no puede enumerar tokens.
+- **Aceptación por RPC `accept_event_invitation(token)`** SECURITY DEFINER:
+  exige sesión, compara el email de la invitación con el claim `email` del JWT
+  (`auth.jwt()`, nunca un parámetro del cliente), rechaza vencidas y reutilizadas,
+  e inserta la membresía con el rol de la invitación (`on conflict do nothing`).
+  Devuelve `jsonb {status, event_id?, role?}` para distinguir los casos sin
+  filtrar si el token existía para otra persona.
+- **Estados**: `accepted`, `already_owner`, `already_used`, `email_mismatch`,
+  `expired`, `not_found`, `unauthenticated`. Un reintento del mismo usuario es
+  idempotente y devuelve el rol real; el propietario recibe `already_owner` sin
+  crear una membresía redundante.
+- **`anon` sin acceso** a la tabla ni a la función. `service_role` conserva
+  acceso total (bypass RLS), pero no se usa en la app.
+- **Duplicados**: no se impone unicidad por `(event_id, email)`. Dos invitaciones
+  pendientes para el mismo email son inofensivas porque aceptar es idempotente;
+  imponer unicidad obligaría a revocar antes de re-invitar.
+
+### Archivos
+
+- `supabase/migrations/0013_event_invitations.sql` (nuevo): tabla, índices, RLS,
+  RPC de aceptación y privilegios. Aditivo e idempotente.
+- `src/lib/invitations.ts` (nuevo, puro): validación del token/enlace
+  (`parseInviteToken`, `buildInviteLink`), TTL, vencimiento, validación del
+  borrador y traducción de estados (`parseAcceptResult`, `acceptStatusMessage`).
+- `src/lib/invitationsClient.ts` (nuevo): crear/listar/revocar y aceptar por RPC.
+- `app/invite/[token].tsx` (nuevo): pantalla de aceptación; sin sesión pide login.
+- `src/live/LiveMembersPanel.tsx`: sección "Invitar a alguien sin cuenta" con
+  enlace generado y lista de pendientes con revocar.
+- `src/auth/AuthProvider.tsx`: el guard no redirige desde `invite/*` (si no,
+  borraría el token del enlace).
+- `app/_layout.tsx`: ruta `invite/[token]`.
+- `__tests__/invitations.test.ts` (nuevo, 34 casos) + `package.json` (`test:logic`).
+- Harnesses SQL: `auth.jwt()` en `bootstrap.sql`, `rls_isolation.mjs`,
+  `sync_two_users.mjs` y `lww_conflict.mjs`; `0013` agregada a las cuatro listas
+  de migraciones (`rls_isolation.mjs`, `sync_two_users.mjs`, `lww_conflict.mjs`,
+  `scripts/test-rls.sh`) y al bloque de idempotencia. `rls_isolation.sql` gana
+  un bloque de invitaciones (crear, aislar, aceptar, reutilizar).
+
+### Pruebas
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npx jest __tests__/invitations.test.ts` | **34/34** |
+| `npm run test:logic` | **274/274** (antes 240; +34) |
+| `npm run test:rls` (PGlite) | **103/103** (antes 79; +24) |
+| `npm run test:rls:pg` (PostgreSQL 17 nativo) | **PASS** |
+| `npm run test:lww` | **28/28** |
+| `npm run test:sync:pg` | **66/66** |
+| `npm run test:sync:wm` | **49/49** |
+
+Las pruebas SQL corren con `SET ROLE` y claims JWT reales (incluido `email`),
+nunca como superusuario. Cubren: creación por el propietario, aislamiento entre
+A y B, `created_by` no falsificable, revocación/modificación cruzada bloqueada,
+no enumeración por el invitado, no creación por no-propietario, aceptación
+correcta, email distinto, vencimiento, replay por tercero, idempotencia del
+propio token, token inexistente, propietario, `anon` sin tabla ni función y
+reaplicación idempotente de 0013.
+
+### Control negativo
+
+- `parseAcceptResult`: mapear un estado desconocido a `accepted` y sacar
+  `already_owner` de los éxitos → **2 fallos** (32/34). Restaurado: 34/34.
+- RPC sin la comparación `v_email <> inv.email` → **2 fallos** (101/103:
+  "a different email cannot accept" y "the mismatched email gets no
+  membership"). Restaurado: 103/103.
+- Política SELECT con `using (true)` → **2 fallos** (101/103: "owner B cannot
+  read another tenant's invitations" y "the invitee cannot enumerate
+  invitations"). Restaurado: 103/103.
+
+### Límites honestos
+
+- **El token no sobrevive el round-trip del magic link.** Si el invitado no tiene
+  sesión, la pantalla pide login y hay que reabrir el enlace después de entrar.
+  Persistir el token (AsyncStorage) y retomarlo en el dashboard queda pendiente.
+- **No hay test HTTP con Supabase real**: el RPC se prueba en PGlite y en
+  PostgreSQL 17 nativo, no contra PostgREST/Supabase Auth reales. Falta staging.
+- **La UI se valida con `tsc`**, no en dispositivo (Expo Go no incluye
+  WatermelonDB y no hay dev build en este entorno).
+- El propietario ve los tokens de sus propias invitaciones (los necesita para
+  compartir el enlace); el invitado no ve ninguno. Es intencional.
+- Un usuario `service_role` puede leer/escribir invitaciones (bypass RLS); el
+  backend no lo hace y la app nunca lo usa.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0013` a un Supabase de staging y reejecutar allí `test:rls:pg`,
+  `test:sync:pg` y un test HTTP real de `/members/invite`, `/ai/*` y aceptación.
+- Persistir el token de invitación entre el login y la aceptación.
+- `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
+- `event_members` sigue sin sincronizarse offline para ESCRITURA (por diseño:
+  plano de control). La lectura ya es offline vía HITO 30.
+- Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
+  `error.code` al usuario.
+
+## HITO 34 — El token de invitación sobrevive al login: COMPLETADO
+
+### El problema real
+
+HITO 33 permite invitar a alguien sin cuenta, pero el flujo se cortaba justo en
+el login: `invite/[token]` pide iniciar sesión y el guard de `AuthProvider`
+reemplaza la ruta, así que el token del enlace se perdía. El invitado tenía que
+reabrir el enlace a mano después de entrar; si el magic link abría la app en
+login, no había forma de recuperarlo.
+
+### Decisión de diseño
+
+- **Persistir el token antes de salir de la ruta**: cuando la pantalla de
+  aceptación se abre sin sesión, guarda el token en AsyncStorage. Se escribe
+  antes de que el guard navegue, así no depende del orden de efectos.
+- **Retomar al volver la sesión**: el guard, al entrar en `(auth)` con sesión,
+  lee el pendiente y navega a `/invite/<token>` en vez del panel. Sin pendiente,
+  comportamiento anterior (`dashboard`).
+- **TTL de 7 días** (menor que los 14 de la invitación): si alguien no completa
+  el login en una semana, es mejor que reabra el enlace que arrastrar un token
+  viejo. Un pendiente vencido o corrupto se descarta al leerlo.
+- **Se limpia al aceptar con éxito**. Un `email_mismatch` o un vencimiento del
+  servidor **no** borran el pendiente: el usuario ve el mensaje y puede cambiar
+  de cuenta sin perder el token.
+- **El guard no se dispara dos veces**: un `useRef` (`resuming`) evita dobles
+  navegaciones mientras el `router.replace` cambia los segmentos.
+- **El storage nunca rompe el login**: `remember`/`read`/`clear` atrapan errores
+  de AsyncStorage y degradan a "sin pendiente".
+
+### Archivos
+
+- `src/lib/pendingInvite.ts` (nuevo): `serializePendingInvite`,
+  `parsePendingInvite` (forma, versión, TTL), `resolvePostLoginRoute` (puro),
+  y el ciclo `rememberPendingInvite` / `readPendingInvite` / `clearPendingInvite`.
+- `app/invite/[token].tsx`: persiste el token si no hay sesión; lo limpia al
+  aceptar; el texto de ayuda ya no pide reabrir el enlace.
+- `src/auth/AuthProvider.tsx`: resume el pendiente en lugar de ir siempre al panel.
+- `__tests__/pendingInvite.test.ts` (nuevo, 16 casos) + `package.json`
+  (`test:logic`).
+
+### Pruebas
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npx jest __tests__/pendingInvite.test.ts` | **16/16** |
+| `npm run test:logic` | **290/290** (antes 274; +16) |
+| `npm run test:sync:pg` | **66/66** (regresión del camino de compilación) |
+
+Los tests cubren: serialización con versión, rechazo de token/savedAt inválidos,
+parseo de JSON corrupto o de otra versión, vencimiento exacto en el borde del
+TTL, decisión de ruta post-login, y el ciclo real contra el mock oficial de
+AsyncStorage (guardar, leer, limpiar, vencido se descarta, corrupto se descarta,
+storage que falla no lanza).
+
+### Control negativo
+
+- Quitar la comprobación de TTL en `parsePendingInvite` → **2 fallos** (14/16:
+  "vence exactamente al cumplirse el TTL" y "leer un token vencido lo descarta").
+  Restaurado: 16/16.
+- `resolvePostLoginRoute` devolviendo siempre el panel → **1 fallo** (15/16:
+  "retoma la invitación con un token válido"). Restaurado: 16/16.
+
+### Límites honestos
+
+- **El guard no tiene test de componente**: el repo no trae
+  `@testing-library/react-native` ni `react-test-renderer`. La decisión de ruta
+  se prueba como función pura; el cableado en `AuthProvider` se valida con `tsc`.
+- **El token se guarda en AsyncStorage sin cifrar** (mismo criterio que la caché
+  de colaboradores). El token solo sirve con el email correcto en el JWT y vence
+  a los 14 días; no es una credencial de sesión.
+- **Sigue sin haber test HTTP real** contra Supabase/PostgREST: el RPC se prueba
+  en PGlite y PostgreSQL 17 nativo (HITO 33), no en staging.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0013` a un Supabase de staging y reejecutar allí `test:rls:pg`,
+  `test:sync:pg` y un test HTTP real de `/members/invite`, `/ai/*` y aceptación.
+- `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
+- `event_members` sigue sin sincronizarse offline para ESCRITURA (plano de
+  control; la lectura ya es offline vía HITO 30).
+- Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
+  `error.code` al usuario.
+
+## HITO 35 — Escritura offline de colaboradores (outbox): COMPLETADO
+
+### Problema
+
+Hasta el HITO 30 la plantilla de `event_members` se podía **leer** sin conexión
+(caché en AsyncStorage), pero cualquier **escritura** exigía red: el panel
+deshabilitaba los botones de rol y de baja cuando servía la copia guardada. Eso
+rompe la promesa offline-first en el peor momento: un organizador sin cobertura
+no podía degradar el acceso de un colaborador ni abandonar un evento.
+
+### Decisión de diseño
+
+- **Cola de salida persistente (outbox)** para las escrituras que operan sobre un
+  colaborador YA existente: cambio de rol y baja/abandono. Se guardan en
+  AsyncStorage y se drenan al reconectar.
+- **El alta NO se encola offline.** El `user_id` es un UUID de Supabase Auth y la
+  FK solo la valida el servidor; encolar un UUID mal tipeado produciría un
+  `23503` (FK) que `classifySyncError` marca *reintentable* y **bloquearía la
+  cola para siempre**. Invitar sigue exigiendo conexión (honesto, no fingido).
+- **Dedupe por fila (eventId,userId)**: la última intención manda. Dos cambios de
+  rol dejan el último; una baja posterior al rol deja solo la baja; un rol
+  posterior a una baja **no resucita** al colaborador (intención vieja/fuera de
+  orden); solo un `upsert` explícito lo vuelve a agregar.
+- **Drenaje ordenado con dos políticas**: un fallo *reintentable* (red, 401, 5xx)
+  **detiene** y conserva la operación fallida y las de atrás para el próximo
+  intento; un fallo *permanente* (403/RLS, esquema, constraint) pasa a
+  **cuarentena** y el drenaje sigue, para no bloquear la cola por un registro
+  imposible. Se reutiliza `classifySyncError` (HITO 5) — sin duplicar criterios.
+- **Se drena al abrir el panel** (y en cada reload) antes de leer la plantilla,
+  de modo que la lectura refleje lo ya aplicado. Un fallo de drenaje no rompe la
+  lectura: la cola queda para el próximo intento.
+
+### Archivos
+
+- `src/lib/membersOutbox.ts` (nuevo): lógica pura + persistencia.
+  `normalizeMemberOp` (valida ids/kind/rol), `enqueueMemberOp` (coalescing por
+  fila con tope de cola), `serializeMemberOps`/`parseMemberOps` (versionado y
+  tolerante a filas rotas), `flushMemberOps` (cliente inyectado, reintentable vs
+  permanente), y los envoltorios `enqueueMemberOpPersistent`,
+  `pendingMemberOps(Count)`, `loadDeadMemberOps`/`saveDeadMemberOps`,
+  `clearMemberOps`.
+- `src/lib/membersClient.ts`: separa escrituras **remotas crudas**
+  (`addEventMemberRemote`, `setEventMemberRoleRemote`, `removeEventMemberRemote`)
+  de las **de la app**. `setEventMemberRole`/`removeEventMember` encolan si el
+  fallo es `offline` y devuelven `{queued:true}`; el resto de errores se
+  propagan. Nuevo `flushMembersOutbox()` que compone `flushMemberOps` con el
+  cliente Supabase y persiste pendientes y cuarentena.
+- `src/live/LiveMembersPanel.tsx`: rol y baja ya no se deshabilitan sin conexión;
+  `reload` drena la cola antes de leer; aviso "Sin conexión: el cambio se enviará
+  al reconectar" y contador "⏳ N cambios pendientes de envío". Invitar sigue
+  requiriendo conexión.
+- `__tests__/membersOutbox.test.ts` (nuevo, 26 casos) + `package.json`
+  (`test:logic`).
+
+### Pruebas
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npx jest __tests__/membersOutbox.test.ts` | **26/26** |
+| `npm run test:logic` | **316/316** (antes 290; +26) |
+| `npm run test:sync:pg` | **66/66** (regresión del camino de sincronización) |
+
+Los tests cubren: normalización (ids vacíos, kind desconocido, rol inválido,
+`remove` descarta rol, `queuedAt` por defecto); coalescing (último rol gana,
+upsert+role, role+remove, upsert+remove, **remove+role no resucita**,
+remove+upsert sí re-agrega, aislamiento por usuario/evento, tope de cola);
+(de)serialización (round-trip, filas inválidas descartadas, JSON corrupto,
+versión distinta); drenaje (éxito en orden, red detiene y conserva, RLS a
+cuarentena y sigue, 5xx detiene, cola vacía); y persistencia real contra el mock
+de AsyncStorage (encolar+dedupe, filtro por evento, resultado del drenaje
+persistido, cuarentena con tope, `clear`).
+
+### Control negativo
+
+- Cambiar el coalescing `remove`+`role` para que devuelva `role` (resucitar) →
+  **1 fallo** ("remove seguido de role NO resucita al colaborador"). Restaurado:
+  26/26.
+
+### Límites honestos
+
+- **Sin test de componente**: el repo no trae `@testing-library/react-native`.
+  El cableado de `run()`/`reload()` se valida con `tsc`; la lógica del outbox es
+  pura y está cubierta.
+- **El alta offline no existe por diseño** (ver arriba). Si se quisiera, haría
+  falta validar el `user_id` contra `auth.users` sin red, algo que el cliente no
+  puede hacer de forma segura.
+- **La cuarentena no tiene UI propia todavía**: se persiste y se recorta, pero el
+  panel no la muestra; un cambio permanente (p. ej. un 403 por haber perdido el
+  rol de owner) desaparece de la cola activa y queda en `members-outbox-dead`.
+  Siguiente paso natural: mostrarla y permitir reintentar/descartar (patrón del
+  HITO 27, ya aplicado a la cola de sync).
+- **Sin verificación contra Supabase real**: todo es lógica pura + mock de
+  AsyncStorage; la escritura real sigue pendiente de staging (ver pendientes).
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0013` a un Supabase de staging y reejecutar allí `test:rls:pg`,
+  `test:sync:pg` y un test HTTP real de `/members/invite`, `/ai/*`, aceptación y
+  escrituras de `event_members`.
+- UI de cuarentena para `members-outbox-dead` (mostrar/reintentar/descartar).
+- `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
+- Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
+  `error.code` al usuario.
+
+## HITO 36 — Cuarentena del outbox de colaboradores: COMPLETADO
+
+### Problema
+
+Hasta el HITO 35 un cambio de rol o una baja que fallaba de forma **permanente**
+(403/RLS, esquema, constraint) pasaba a `members-outbox-dead` y desaparecía de la
+vista: el panel solo contaba la cola activa (`pendingOps`). El organizador veía
+"0 pendientes" y creía que el cambio se había aplicado. Además se perdía el motivo
+real del rechazo y `flushMembersOutbox` **concatenaba** la cuarentena, así que
+reintentar y volver a fallar dejaba una fila duplicada por intento.
+
+### Decisión de diseño
+
+- Módulo puro + persistencia en `src/lib/membersDeadLetter.ts`, mismo patrón que
+  el HITO 27 para la cola de sincronización: reintentar devuelve la operación a la
+  cola activa; descartar exige claves explícitas.
+- **Identidad por fila** (`eventId:userId`), no por id de entrada: el outbox
+  deduplica por fila desde el HITO 35.
+- **Reintentar fija `queuedAt = now`** y limpia `reason`. No es cosmético: si
+  conservara la hora original, la entrada reintentada sería la más antigua y el
+  tope `MEMBERS_OUTBOX_MAX` la descartaría primero, justo después de que el
+  usuario pidiera reintentarla.
+- **Si la cola activa ya tiene una intención igual o más nueva** para la fila, la
+  entrada en cuarentena se omite (`skipped`) y **se conserva**: no se borra sola,
+  el descarte es explícito.
+- **Motivo visible** (`MemberOp.reason`, opcional y aditivo, sin cambiar la
+  versión del snapshot): el drenaje guarda `failure.kind` y la UI lo traduce
+  ("Sin permiso (RLS)", "Esquema desactualizado", …). Ataca el punto 10 del
+  diagnóstico (errores ocultos detrás de un `offline` genérico) sin abrir permisos.
+- **Fusión por fila al encolar cuarentena** (`mergeDeadMemberOps`): la intención
+  más nueva gana y se respeta `MEMBERS_OUTBOX_DEAD_MAX`; corrige la duplicación
+  por reintento heredada del HITO 35.
+- Reintentar desde el panel **drena de inmediato** (reutiliza `reload()`, que ya
+  llama a `flushMembersOutbox`), así que si vuelve a fallar reaparece con su
+  motivo en vez de esperar a la próxima apertura.
+
+### Archivos
+
+- `src/lib/membersDeadLetter.ts` (nuevo): `requeueDeadMemberOps`,
+  `discardDeadMemberOps`, `mergeDeadMemberOps`, `filterMemberOpsByEvent`,
+  `describeMemberOp`, `describeMemberOpReason`, `trimActive`, y los envoltorios
+  `listDeadMemberOps`, `deadMemberOpsCount`, `requeueDeadMemberOpsPersistent`,
+  `discardDeadMemberOpsPersistent`.
+- `src/lib/membersOutbox.ts`: `MemberOp.reason` opcional (validado contra
+  `SyncErrorKind`, descartado si es desconocido, limpiado al coalescer una
+  intención nueva); `flushMemberOps` adjunta `failure.kind` al pasar a cuarentena.
+- `src/lib/membersClient.ts`: `flushMembersOutbox` fusiona por fila en vez de
+  concatenar; re-exporta la API de cuarentena.
+- `src/live/LiveMembersPanel.tsx`: bloque "🧯 N cambios en cuarentena · revisar"
+  con motivo por fila, Reintentar/Descartar por entrada y "Reintentar todo" (solo
+  si hay más de una). Visible también para un colaborador que intentó salir.
+- `__tests__/membersDeadLetter.test.ts` (nuevo, 23 casos);
+  `__tests__/membersOutbox.test.ts` ajustado al nuevo `reason`;
+  `package.json` (`test:logic`).
+
+### Pruebas
+
+| Comando | Resultado |
+|---------|-----------|
+| `npx tsc --noEmit` | exit 0 |
+| `npx jest __tests__/membersDeadLetter.test.ts` | **23/23** |
+| `npm run test:logic` | **339/339** (antes 316; +23) |
+| `npm run test:sync:pg` | **66/66** |
+
+Cubren: reintento total/parcial/clave inexistente; conflicto contra la cola
+(obsoleta se omite y se conserva; más nueva reemplaza); tope de cola que descarta
+lo más antiguo y nunca lo reintentado; descarte explícito y su no-op; fusión por
+fila (la más nueva gana, el tope conserva lo nuevo); etiquetas y motivos; y el
+ciclo completo en AsyncStorage real: encolar → 403 → cuarentena con motivo →
+reintentar → aplicar → cuarentena vacía, más "reintentar y volver a fallar no
+duplica".
+
+### Control negativo
+
+- No refrescar `queuedAt` al reintentar → **3 fallos** (hora actual, tope de cola,
+  persistencia).
+- `mergeDeadMemberOps` con last-write-wins en vez de newest-wins → **1 fallo**
+  ("una entrada más vieja no pisa a la que ya estaba").
+Restaurado: 23/23.
+
+### Límites honestos
+
+- **Sin test de componente**: el repo no trae `@testing-library/react-native`. El
+  cableado del panel (estado, botones, orden requeue→reload) se valida con `tsc`;
+  la lógica está cubierta por tests puros y de persistencia.
+- **Sin verificación contra Supabase real**: el 403/42P01 se simulan con la forma
+  que produce PostgREST; el test de staging sigue pendiente (ver pendientes).
+- El motivo es un código (`SyncErrorKind`), no el mensaje crudo del servidor: se
+  evita exponer detalles internos y el texto queda traducible.
+- Reintentar **no** revalida permisos localmente; si el usuario perdió el rol de
+  owner, volverá a cuarentena con "Sin permiso (RLS)". Es lo correcto: el servidor
+  es la autoridad.
+
+### Pendientes (actualizados)
+
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Aplicar `0003..0013` a un Supabase de staging y reejecutar allí `test:rls:pg`,
+  `test:sync:pg` y un test HTTP real de `/members/invite`, `/ai/*`, aceptación y
+  escrituras de `event_members`.
+- `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
+- Cablear `useAIAgents` en una pantalla (hoy no hay consumidor) mostrando
+  `error.code` al usuario.
+
+
+---
+
+## HITO 37 — `providers.depends_on` no cruza de inquilino: COMPLETADO
+
+### Recuperación de esta sesión (para no repetir el error)
+
+El clon local era **shallow de `main`**, así que no mostraba la rama de trabajo.
+Antes de descubrirlo rehíce el HITO 1 en local (`0003` propio + suite psql). El
+`git push` fue rechazado por el remoto: la rama `openhands/eventops-sync-hardening`
+ya existía con los HITOs 1–36. Ese trabajo local quedó en la rama **local**
+`backup/hito1-local-facff99` (no pusheada) y **no se sobrescribió nada**. Se
+adoptó la rama remota y se continuó desde ella.
+
+Lección: en este repo, `git ls-remote --heads origin` (o `git fetch` de la rama)
+**antes** de escribir. `main` no refleja el estado real.
+
+### Problema
+
+`0003` valida que la fila cuelgue de un evento propio y `0005` cerró
+`timeline_nodes.provider_id`, pero `providers.depends_on` es un uuid libre sin
+guard. Verificado empíricamente: A podía crear y editar su provider apuntando al
+provider de B. Tres consecuencias reales:
+
+1. Referencia entre inquilinos, que cualquier join futuro sobre `depends_on`
+   convierte en fuga (mismo razonamiento que motivó `0005`).
+2. **Bloqueo del borrado de B**: `providers_depends_on_fkey` es NO ACTION.
+   Demostrado: con la referencia puesta, `delete from providers where id = <B>`
+   falla con "is still referenced from table providers".
+3. **Oráculo de UUID**: el error de FK confirma si un provider ajeno existe.
+
+### Decisión de diseño
+
+- **Política RESTRICTIVE, no permisiva.** El primer intento fue agregar la
+  condición a `providers_owner_insert/update` (el patrón de `0005`). El test
+  falló: `0010` agregó `providers_member_insert/update`, y las políticas
+  permisivas se combinan con **OR**, así que la condición quedaba evitable (un
+  manager podía colgar su provider del de otro inquilino). Una restrictiva se
+  combina con **AND** contra todas las permisivas y cubre también políticas
+  futuras. Ese fallo quedó como evidencia del modo de error.
+- **Helper `provider_in_my_tenant(uuid)` SECURITY DEFINER**: una política sobre
+  `providers` que consultara `providers` recursaría; el helper consulta como
+  dueño de la tabla y solo devuelve un booleano. Mismo patrón que
+  `is_event_owner`.
+- **`USING (true)` en UPDATE**: el dueño debe poder corregir una fila heredada con
+  `depends_on` inválido; lo que se exige es que el **resultado** sea válido.
+- **Alcance del tenancy, no del evento**: se permite depender de otro provider del
+  mismo inquilino; el requisito de seguridad es no cruzar de inquilino.
+
+### Archivos
+
+- `supabase/migrations/0014_provider_dependency_tenant_guard.sql` (nuevo):
+  helper + dos políticas restrictivas (`..._insert`, `..._update`), idempotente.
+- `supabase/tests/rls_isolation.mjs`: 4 casos nuevos y helper `denied()` que exige
+  **SQLSTATE 42501**, para que un error ajeno (FK, sintaxis) no cuente como
+  aislamiento verificado. Además `0014` se suma a la reaplicación de idempotencia.
+- `supabase/tests/rls_isolation.sql`: mismos 4 casos (2 denegaciones + 2 controles
+  positivos) en la suite psql.
+- `scripts/test-rls.sh`, `supabase/tests/lww_conflict.mjs`,
+  `supabase/tests/sync_two_users.mjs`: aplican `0014` (y la reaplican donde ya se
+  probaba la idempotencia de `0011`/`0012`).
+
+### Verificación ejecutada
+
+- **Rojo primero**: sin `0014`, `npm run test:rls` → `105 passed, 2 failed`, con
+  "expected denial, got success" en los dos casos nuevos.
+- **Verde**: `npm run test:rls` → **107 passed, 0 failed**; las denegaciones se
+  confirman por código `42501`.
+- `npm run test:rls:pg` → `RLS isolation suite: PASS` (clúster temporal, rol
+  `rls_tester` haciendo `SET ROLE`, nunca superusuario).
+- `npm run test:lww` → 28/28, incluida la reaplicación idempotente de `0011..0014`.
+- `npm run test:sync:pg` → 66/66.
+- `npx jest` → 30 suites, **388 tests** OK. `npx tsc --noEmit` → OK.
+
+### Control negativo
+
+- El propio paso en rojo (105/2) demuestra que los tests fallan sin el guard.
+- El caso permisivo descartado demuestra que la suite detecta una protección
+  evitable por otra política, no solo la ausencia total de protección.
+
+### Límites honestos
+
+- Todo se probó con **PGlite y PostgreSQL 17 local**, no contra un Supabase real:
+  los roles y `auth.uid()`/`auth.jwt()` se emulan con `bootstrap.sql` /
+  `bootstrap` del `.mjs`. La verificación en staging sigue pendiente (heredada).
+- Las filas heredadas con `depends_on` inválido **no se reparan**: la política solo
+  gobierna escrituras nuevas. Si en staging aparece alguna, hace falta una
+  migración de datos aparte.
+- `service_role` tiene BYPASSRLS por diseño (backend): el guard no aplica a
+  `functions/server.ts`, que es de confianza.
+- El borrado de un provider sigue siendo NO ACTION entre filas del mismo
+  inquilino; no se tocó esa semántica.
+
+### Pendientes (actualizados)
+
+- Aplicar `0003..0014` a un Supabase de staging y reejecutar allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` y un HTTP real de `/rsvp`, `/members/invite` y `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- `findUserIdByEmail` O(n): índice de directorio si el padrón crece.
+- Cablear `useAIAgents` en una pantalla (hoy no hay consumidor).
+- Revisar si queda algún otro uuid libre entre tablas (además de
+  `timeline_nodes.provider_id` y `providers.depends_on`, ya cubiertos):
+  `guests.table_id` es texto libre y podría referenciar mesas de otro inquilino.
+
+
+## HITO 38 — Asistente IA en la UI live: COMPLETADO
+
+### Problema
+
+`useAIAgents` y `lib/aiClient` estaban implementados y testeados (HITO 32),
+pero **sin ningún consumidor**: el copiloto era inalcanzable desde la app. El
+HITO 32 endureció el cliente (JWT obligatorio, 401/403/429/red/timeout, mock
+solo si se pide) pero nadie lo montaba en una pantalla.
+
+### Decisión de diseño
+
+- **Lógica de presentación pura** en `src/live/aiPanel.ts`
+  (`boundaryDisplay`/`scraperDisplay`/`rsvpChaseDisplay`): traduce
+  `AiResult<T>` a `{ tone, badge, title, lines }`. Sin React ni red, se testea en
+  CI; mismo patrón que `src/invites/landing.ts`.
+- **Badge IA/DEMO/ERROR derivado de `result.source`/`result.ok`**: un mock nunca
+  se muestra como dato real; un error muestra el texto humano por código
+  (`AI_ERROR_TEXT`), no un "offline" genérico.
+- **`LiveAIPanel.tsx` solo cablea**: tres acciones contra los endpoints ya
+  autenticados (`/ai/boundary`, `/ai/scraper`, `/ai/rsvp-chase`), `loading`
+  compartido (`ai.loading`) y el `eventId` real para `rsvp-chase` (botón
+  deshabilitado sin evento). Se monta en `DashboardLive` (solo LIVE).
+
+### Archivos
+
+- `src/live/aiPanel.ts` (nuevo): helpers puros + `AI_ERROR_TEXT` (10 códigos).
+- `src/live/LiveAIPanel.tsx` (nuevo): componente con `useAIAgents`.
+- `app/(organizer)/dashboard.tsx`: importa y monta `<LiveAIPanel />`.
+- `__tests__/aiPanel.test.ts` (nuevo, 16 tests): helpers (éxito servidor/mock,
+  multilínea, sin datos, error por código, exhaustividad de `AI_ERROR_TEXT`) +
+  contrato de cableado (el panel usa las tres acciones; el dashboard lo monta).
+- `package.json`: `test:logic` incluye `aiPanel.test.ts` (es la lista que corre CI).
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest` → 31 suites, **404 tests** (antes 388; +16).
+- `npm run test:logic` → 28 suites, 355 tests OK.
+- `npm run test:rls` → 107/107; `npm run test:lww` → 28/28;
+  `npm run test:sync:pg` → 66/66 (sin cambios: el HITO no toca SQL ni sync).
+
+### Control negativo
+
+- Los tests de `aiPanel` afirman explícitamente que `source:'mock'` produce badge
+  DEMO y tono mock, y que cada `AiErrorCode` mapea a un texto humano no vacío:
+  una regresión que volviera a "disfrazar" un mock de dato real, o un error de
+  "offline" genérico, rompería esos asserts.
+- El contrato estático falla si `LiveAIPanel` deja de llamar a
+  `boundary`/`scraper`/`rsvpChase`, o si el dashboard deja de montarlo.
+
+### Límites honestos
+
+- No se ejecutó contra un backend IA real ni un Supabase real: los endpoints
+  `/ai/*` se verifican por contrato (`requireUser`, `limiter(10)`) y el cliente
+  por sus tests puros. La verificación HTTP real sigue pendiente (heredada).
+- `/ai/rsvp-chase` es **solo del dueño** (404 para miembros): un colaborador ve
+  el 404 mapeado a `client`, no el conteo. Es una limitación del endpoint.
+- El panel vive en la vista LIVE; en modo mock no se monta (no hay `useLiveDB`).
+
+### Pendientes (actualizados)
+
+- Aplicar `0003..0014` a staging Supabase y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- `findUserIdByEmail` acotado a 20 páginas (20k): índice de directorio si el
+  padrón crece más.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- **`guests.table_id` NO es una referencia entre inquilinos**: es una etiqueta
+  libre de mesa (M1/M2/M3) sin tabla `tables` en el esquema; el "hueco" anotado
+  en el HITO 37 era un falso positivo (verificado contra `schema.sql`,
+  `migrations/` y `src/seating/tables.ts`).
+
+
+## HITO 39 — Pull periódico y al volver a primer plano: COMPLETADO
+
+### Problema
+
+La sincronización bidireccional dependía de que cambiara la red. `createSyncLoop`
+sincronizaba al montar (NetInfo emite el estado actual al suscribirse) y en cada
+reconexión, pero su temporizador de 60 s **solo drenaba la cola de reintentos**.
+Una sesión que permanecía online no volvía a hacer pull: los cambios hechos en
+otro dispositivo no llegaban hasta reiniciar la app o perder/recuperar red. No
+había `RefreshControl` ni otro disparador de `fullSync`.
+
+### Decisión de diseño
+
+- Se separan dos cadencias: el **drenaje** sigue a 60 s (barato, solo outbox) y
+  el **pull completo** corre cada `DEFAULT_SYNC_INTERVAL_MS` (5 min). Un
+  `synchronize()` cada minuto sería innecesario y gastaría batería/datos.
+- Se añade `watchAppState` inyectable (AppState en React Native): al volver del
+  segundo plano se sincroniza de inmediato, sin esperar al temporizador.
+- `online` se mantiene con el callback de NetInfo: ni el temporizador ni el
+  retorno a primer plano intentan sincronizar sin red (evita publicar `error`
+  por un fallo de red evitable).
+- Ambos caminos pasan por `syncNow()`, que ya deduplica con `createSingleFlight`
+  y comparte el ciclo con la reconexión; no se abre un segundo `synchronize()`.
+- `stop()` da de baja red, AppState y ambos temporizadores (sin fugas al
+  desmontar el último `SyncSemaphore`).
+
+### Archivos
+
+- `src/sync/syncLoop.ts`: `DEFAULT_SYNC_INTERVAL_MS`, `syncIntervalMs`,
+  `watchAppState`, `online`, temporizador de pull y limpieza en `stop()`.
+- `src/sync/SyncSemaphore.tsx`: cablea `watchAppState` con
+  `AppState.addEventListener('change', …)` y `sub.remove()`.
+- `__tests__/syncLoop.test.ts`: 4 tests nuevos (temporizador de pull, primer
+  plano, sin red, limpieza al liberar) y harness con `watchAppState`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest` → 31 suites, **408 tests** (antes 404; +4).
+- `npm run test:logic` → 28 suites, 359 tests OK.
+- `npm run test:rls` → 107/107; `npm run test:lww` → 28/28;
+  `npm run test:sync:pg` → 66/66; `npm run test:sync:wm` → 49/49.
+- **`npm run test:rls:pg` → PASS en PostgreSQL 17 real** con el rol no
+  superusuario `rls_tester` (se instaló `postgresql` en la imagen para
+  ejecutarlo; no se usó superusuario para las aserciones de aislamiento).
+
+### Control negativo
+
+- El test "sin red no hay pull periódico ni al volver a primer plano" falla si
+  se elimina la comprobación `online` (el temporizador intentaría sincronizar).
+- El test "la última liberación apaga el pull y AppState" falla si `stop()` deja
+  de dar de baja el temporizador o la suscripción de AppState.
+- El test "volver a primer plano sincroniza" falla si `watchAppState` no se
+  cablea o si el callback ignora `active`.
+
+### Límites honestos
+
+- Sigue sin ejecutarse contra un Supabase real (sin credenciales): la evidencia
+  RLS es PostgreSQL local con `auth.uid()` emulado y el rol `rls_tester`.
+- La cadencia de 5 min es una constante; no se midió consumo real de batería en
+  dispositivo (Expo Go no incluye WatermelonDB).
+- El pull en segundo plano real (app cerrada) no está implementado: solo
+  temporizador en primer plano y retorno desde background.
+
+### Pendientes (actualizados)
+
+- Aplicar `0003..0014` a staging Supabase y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch/task real para pull con la app cerrada, si se requiere.
+
+
+## HITO 40 — Check-in por QR: estados terminales y escritura offline-first: COMPLETADO
+
+### Problema
+
+`src/providers/QrCheckin.tsx` era el único camino de check-in de proveedores y
+tenía dos defectos:
+
+1. **Iba directo a Supabase** (`select` + `update` sobre `providers`). En la
+   puerta del salón, sin Wi-Fi, el check-in fallaba; y el `update` no tocaba
+   `last_write_at`/`last_writer`, así que el cambio no llevaba sello LWW y otro
+   dispositivo podía pisarlo.
+2. Estaba **sin montar**: nadie lo renderizaba, así que la app no tenía
+   check-in por QR (solo el botón «›» de avance por id).
+
+Además, la lógica compartida `nextProviderStatus` trataba **cualquier** estado
+fuera del flujo como `pending`. El esquema remoto admite `late` y `cancelled`
+(`schema.sql`), de modo que avanzar un proveedor cancelado lo **resucitaba a
+`pending`**: el despacho cancelado volvía a la cola como si nada.
+
+### Decisión de diseño
+
+- `src/logistics/dispatch.ts` gana `TERMINAL_PROVIDER_STATUSES`
+  (`late`, `cancelled`), `isTerminalProviderStatus`, `isProviderStatus` y
+  `checkInKind(current) → 'advance' | 'done' | 'terminal' | 'unknown'`.
+  `nextProviderStatus` devuelve **el mismo valor** para terminal/desconocido:
+  nunca reinicia. Cambiar un estado terminal es una decisión humana explícita.
+- `src/logistics/checkin.ts` (nuevo, puro): `normalizeQrToken` (trim) y
+  `describeCheckIn(outcome) → { tone, text }` para `advance`/`done`/`terminal`/
+  `unknown`/`not_found`. Mismo patrón que `aiPanel.ts`: la UI solo cablea.
+- `repo.findProviderByQrToken(db, eventId, token)`: búsqueda **local** acotada al
+  evento (no amplía el alcance; un token de otro evento/inquilino da
+  `not_found`) e ignora soft deletes.
+- `repo.checkInProviderByQr(db, eventId, token, writer)`: escribe en
+  WatermelonDB vía `advanceProvider` (sella `last_write_at`/`last_writer`), así
+  que el `syncEngine` lo empuja después. Devuelve unión discriminada con
+  `reason: 'not_found' | 'terminal' | 'unknown'`.
+- `QrCheckin` se reescribe con `TextInput` + botón (no hay escáner de cámara en
+  el proyecto), usa el repositorio y se monta en el dashboard LIVE con el
+  `eventId` real. Sin `supabase.from` en la ruta de datos.
+
+### Archivos
+
+- `src/logistics/dispatch.ts`: estados terminales, `checkInKind`, contrato nuevo.
+- `src/logistics/checkin.ts` (nuevo): normalización + presentación pura.
+- `src/db/repository.ts`: `findProviderByQrToken`, `QrCheckInResult`,
+  `checkInProviderByQr`.
+- `src/providers/QrCheckin.tsx`: reescrito offline-first, prop `eventId`.
+- `app/(organizer)/dashboard.tsx`: monta `<QrCheckin eventId={eventId} />`.
+- `__tests__/dispatch.test.ts`: +3 tests (terminal, desconocido, `checkInKind`).
+- `__tests__/checkin.test.ts` (nuevo, 9): presentación pura + contrato de
+  cableado (sin `supabase.from`, montado con `eventId`).
+- `__tests__/checkin.wm.test.ts` (nuevo, 8): WatermelonDB real (LokiJS).
+- `package.json`: `test:logic` y `test:sync:wm` incluyen las suites nuevas.
+- `README.md`: la fila QR Check-in refleja el camino offline-first.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest` → 33 suites, **428 tests** (antes 408; +20).
+- `npm run test:logic` → 29 suites, **371** tests OK.
+- `npm run test:sync:wm` → 4 suites, **57** tests OK (antes 49; +8).
+- `npm run test:rls` → 107/107; `npm run test:lww` → 28/28;
+  `npm run test:sync:pg` → 66/66 (sin cambios: el HITO no toca SQL ni sync).
+
+### Control negativo
+
+- Se revirtió `nextProviderStatus` a la versión anterior (fuera de flujo →
+  `pending`) y la corrida dio **2 tests fallidos** (`late`/`cancelled` se
+  avanzaban y el `wm` los veía como `pending`); restaurado, 14/14. Es el bug que
+  este HITO cierra, no una aserción decorativa.
+- El contrato estático falla si `QrCheckin` vuelve a llamar `supabase.from(...)`
+  o si el dashboard deja de montarlo con `eventId`.
+
+### Límites honestos
+
+- No se ejecutó en dispositivo ni con Supabase real: la evidencia es
+  WatermelonDB/LokiJS real + gates. El escaneo con cámara no está implementado;
+  el token se teclea/pega (no hay `expo-camera` en las dependencias).
+- `checkInProviderByQr` no es atómico frente a dos check-ins simultáneos del
+  mismo token: el `busy` de la UI evita el doble toque en un dispositivo, pero
+  dos dispositivos podrían avanzar dos pasos. El LWW no lo impide (ambos son
+  escrituras válidas); queda anotado.
+- El modo mock no muestra check-in (el demo usa el botón «›»).
+
+### Pendientes (actualizados)
+
+- Aplicar `0003..0014` a staging Supabase y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Escáner de cámara (`expo-camera`) para el QR, si se quiere evitar teclear.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch real para pull con la app cerrada, si se requiere.
+
+## HITO 41 — La bitácora de auditoría se ve (offline) y viaja por pull: COMPLETADO
+
+### Problema
+
+La auditoría existía a medias. `0008` engancha un trigger en las cinco tablas y
+`0003`/`0010` dejan leer la bitácora al propietario y a los colaboradores, pero
+el producto no la mostraba:
+
+1. `src/audit/AuditList.tsx` consultaba **Supabase directo**
+   (`supabase.from('audit_logs')...`). Sin Wi-Fi no mostraba nada y ni siquiera
+   estaba montado: era código muerto.
+2. `audit_logs` no existía en el espejo local (`watermelonSchema`), así que el
+   pull no la traía y no había forma offline de leerla.
+3. Empujarla no es una opción: no hay política de INSERT/UPDATE/DELETE (solo la
+   escribe el trigger `SECURITY DEFINER`). Un intento de push haría fallar el
+   sync completo por RLS.
+
+### Decisión de diseño
+
+- **Pull-only explícito**: `src/sync/tableScope.ts` declara
+  `PULL_ONLY_TABLES = ['audit_logs']` y `pushableChanges()` filtra lo que el
+  motor puede empujar. `syncEngine` ya no itera los cambios crudos de
+  Watermelon: si un bug futuro escribiera una fila local de auditoría, se
+  descarta en vez de tumbar todo el push. La tabla se suma a `SYNC_TABLES`, así
+  que el pull la trae (Watermelon exige cambios para toda tabla del esquema).
+- **Reloj de pull sin mutar la bitácora**: `0015` agrega
+  `updated_at timestamptz not null default now()` (el pull pagina por esa
+  columna desde `0007`) y un índice `(event_id, updated_at)`. No agrega
+  `is_deleted` ni `last_write_at` ni políticas de escritura: sigue append-only.
+  El backfill copia `created_at` a las filas históricas; sin eso la migración
+  las fecharía "ahora" y un dispositivo nuevo perdería la historia previa.
+- **`diff` jsonb → texto JSON**: WatermelonDB solo tiene columnas
+  string/number/boolean. `mapping.ts` gana `JSON_COLUMNS` y convierte en ambos
+  sentidos. `created_at` es nullable en Postgres y Watermelon exige number: se
+  normaliza a `updated_at` antes de escribir el registro local.
+- **UI offline**: `AuditList` observa el repositorio local
+  (`observeAuditLogs`, orden por reloj descendente, tope 200) y el dashboard
+  live la monta bajo «AUDITORÍA». El formato (`src/audit/format.ts`) es puro y
+  testeable. El RLS decide qué eventos ve cada rol; la UI no filtra por usuario.
+
+### Archivos
+
+- `supabase/migrations/0015_audit_logs_pull.sql` (nuevo).
+- `src/sync/tableScope.ts` (nuevo): alcance pull-only + `pushableChanges`.
+- `src/audit/format.ts` (nuevo): presentación pura de la bitácora.
+- `src/audit/AuditList.tsx`: reescrito contra el espejo local (sin Supabase).
+- `src/sync/syncEngine.ts`: el push usa `pushableChanges`.
+- `src/sync/mapping.ts`: `audit_logs` + `JSON_COLUMNS` + normalización de fechas.
+- `src/db/watermelonSchema.ts` / `src/db/migrations.ts`: esquema v5 con
+  `audit_logs` (y migración v4→v5).
+- `src/db/models.ts` / `src/db/database.ts`: `AuditLogModel` registrado.
+- `src/db/repository.ts`: `observeAuditLogs(db, eventId, limit)`.
+- `app/(organizer)/dashboard.tsx`: monta `<AuditList eventId={eventId} />`.
+- `scripts/test-rls.sh` y `supabase/tests/{rls_isolation,lww_conflict,sync_two_users}.mjs`:
+  aplican `0015` (y la suite de idempotencia ahora llega a 0015).
+- `supabase/tests/rls_isolation.{mjs,sql}`: backfill de 0015 + reloj de pull +
+  staff lee la bitácora de su evento y no puede escribirla.
+- `__tests__/audit.test.ts` (nuevo, 16) y `__tests__/audit.wm.test.ts`
+  (nuevo, 5, WatermelonDB real). `__tests__/storage.test.ts` separa tablas
+  escribibles de pull-only (v5).
+- `package.json`: `test:logic` y `test:sync:wm` incluyen las suites nuevas.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest` → 35 suites, **451 tests** (antes 428).
+- `npm run test:logic` → 389; `npm run test:sync:wm` → 62 (antes 57).
+- `npm run test:rls` → **109** (antes 107); `npm run test:lww` → 28;
+  `npm run test:sync:pg` → 66.
+- **`npm run test:rls:pg` → PASS sobre PostgreSQL 17.12 real** (clúster temporal,
+  rol `rls_tester` no superusuario). Es la primera vez que la suite corre contra
+  un servidor PostgreSQL de verdad: antes solo existía PGlite. Cierra el
+  pendiente de «aplicar las migraciones a un Postgres real»; queda Supabase
+  staging y el HTTP real.
+
+### Control negativo
+
+- Se quitó el backfill de `0015` (`update ... set updated_at = created_at`) y
+  `test:rls` dio **1 fallo**: «HITO 41: 0015 backfills updated_at from
+  created_at». Restaurado, 109/109.
+- Se vació `PULL_ONLY_TABLES` → **4 tests fallidos** (`audit.test` +
+  `storage.test`: la bitácora volvía a considerarse escribible). Restaurado,
+  28/28 en esas suites.
+- Se vació `JSON_COLUMNS` → **2 tests fallidos** (el `diff` quedaba como objeto
+  y Watermelon no puede guardarlo). Restaurado, 21/21.
+
+### Límites honestos
+
+- No se ejecutó contra Supabase real: la evidencia es PGlite + PostgreSQL 17
+  local + WatermelonDB/LokiJS real. El pull de `audit_logs` a través de
+  PostgREST (tope de filas, RLS con JWT) no se probó por HTTP.
+- La bitácora crece sin límite: el pull es incremental (por `updated_at`) y la
+  UI muestra las últimas 50, pero no hay retención ni compactación.
+- `audit_logs` no se pagina distinto de las demás tablas; con miles de filas
+  nuevas por pull el costo es una página de 500 por vez (ya paginado desde
+  HITO 23).
+- El `diff` se muestra solo como datos guardados: la UI lista acción/entidad/
+  autor, no un diff visual campo por campo.
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`
+  (PostgreSQL 17 local ya validó el SQL).
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Escáner de cámara (`expo-camera`) para el QR.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch real para pull con la app cerrada.
+
+## HITO 42 — El push respeta las FK: orden padre → hijo determinista: COMPLETADO
+
+### Problema
+
+`syncEngine.pushChanges` iteraba los cambios locales con
+`Object.entries(changes)`, es decir, en el orden en que WatermelonDB arma el
+objeto de cambios: el orden de las colecciones registradas en la `Database`.
+Ese orden no es un contrato de la librería. Si un hijo (`guests`, `providers`,
+`budget_items`, `timeline_nodes`) se empuja antes que su padre (`events`),
+PostgREST responde `23503` (violación de FK) y `synchronize()` aborta completo.
+Como WatermelonDB solo marca los cambios como sincronizados cuando el push
+termina bien, el ciclo siguiente repite exactamente el mismo orden: el alta
+offline de un evento con hijos **nunca sube** (livelock silencioso, clasificado
+como `conflict` reintentable en la UI).
+
+Hoy el orden de `modelClasses` en `src/db/database.ts` deja `events` primero,
+así que el bug no se dispara en la práctica: la corrección no depende de ese
+detalle accidental.
+
+### Decisión de diseño
+
+- **Grafo de dependencias explícito** (`src/sync/pushOrder.ts`):
+  `events` (raíz) → `providers` / `guests` / `budget_items` → `timeline_nodes`
+  (referencia evento y proveedor). El rango es la profundidad topológica; un
+  ciclo lanza error en vez de producir un orden arbitrario. Una tabla
+  desconocida queda al final.
+- **`orderedPushableChanges`**: reutiliza `pushableChanges` (filtra `audit_logs`
+  pull-only y tablas ajenas) y ordena el resultado. Una sola fuente de verdad.
+- **Push extraído del motor** (`src/sync/pushAll.ts`): `pushAllChanges` hace el
+  push completo — orden padre → hijo, upsert por lote (HITO 24), soft delete por
+  ids (HITO 25) y encolado de fallos reintentables — con cliente inyectable.
+  `syncEngine` queda como adaptador fino sobre Supabase + `enqueueFailed`. Antes
+  la orquestación estaba atada al singleton `database` + `supabase`, y el test
+  de integración tenía que copiar el código en vez de ejecutarlo.
+- **Drenaje ordenado** (`retryDrain`): la cola de reintentos se procesa también
+  padre → hijo (estable: FIFO dentro de cada tabla). Si un evento y su invitado
+  quedaron encolados juntos, el invitado no gasta intentos contra una FK que
+  todavía no existe.
+
+### Archivos
+
+- `src/sync/pushOrder.ts` (nuevo): `TABLE_DEPENDENCIES`, `computePushRanks`,
+  `TABLE_PUSH_RANK`, `orderTablesForPush`, `orderedPushableChanges`,
+  `orderRecordsForDrain`, `writableSyncTables`.
+- `src/sync/pushAll.ts` (nuevo): `pushAllChanges` + `PushAllClient`,
+  `PendingRetry`, `ChangeSet`.
+- `src/sync/syncEngine.ts`: el `pushChanges` delega en `pushAllChanges`
+  (imports de `pushBatch`/`pushableChanges` eliminados).
+- `src/sync/retryDrain.ts`: ordena `store.due(now)` con `orderRecordsForDrain`.
+- `__tests__/pushOrder.test.ts` (nuevo, 10): orden, estabilidad, tabla
+  desconocida, ciclo, grafo vs columnas FK, filtro pull-only, orden del drenaje.
+- `__tests__/pushAll.test.ts` (nuevo, 8): orden con entrada desordenada,
+  `audit_logs` fuera, `owner_id`, encolado por lote, RLS sin encolar,
+  soft delete y tamaño de lote.
+- `__tests__/pushAll.wm.test.ts` (nuevo, 2): WatermelonDB real (LokiJS) + cliente
+  falso que aplica las FK; alta de evento + proveedor + invitado + ítem + nodo
+  en un solo sync y control negativo con el hijo primero.
+- `__tests__/retryDrain.test.ts`: +1 (padre antes que hijo en el drenaje).
+- `__tests__/audit.test.ts`: el contrato de cableado apunta a
+  `pushAllChanges`/`orderedPushableChanges`/`pushableChanges`.
+- `package.json`: `test:logic` y `test:sync:wm` incluyen las suites nuevas.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest` → 38 suites, **471 tests** (antes 35/451; +3 suites, +20 tests).
+- `npm run test:logic` → 32 suites, **407** tests (antes 389).
+- `npm run test:sync:wm` → 6 suites, **64** tests (antes 62).
+- `npm run test:rls` → 109/109; `npm run test:lww` → 28/28;
+  `npm run test:sync:pg` → 66/66 (sin cambios: el HITO no toca SQL).
+
+### Control negativo
+
+- Se reemplazó `orderedPushableChanges(changes)` por
+  `Object.entries(changes)` en `pushAllChanges` y la corrida dio **3 tests
+  fallidos** (el orden padre → hijo en `pushAll.test`, el alta con hijos sobre
+  WatermelonDB real y el control de FK). Restaurado, 10/10 en esas suites.
+- `pushAll.wm.test.ts` incluye el control explícito: iterar el objeto con el
+  hijo primero devuelve `23503`; `pushAllChanges` sobre el mismo objeto ordena
+  `events` → `guests` y ambos entran.
+
+### Límites honestos
+
+- No se ejecutó contra Supabase/PostgREST real: la FK se simula con un cliente
+  que rechaza hijos sin padre (`23503`). El orden que produce PostgREST al
+  insertar varias filas en un `upsert` no se probó por HTTP.
+- El orden cubre las FK declaradas en `TABLE_DEPENDENCIES`; una FK nueva que no
+  se declare acá no se ordena. El test de contrato obliga a que cada tabla
+  sincronizada tenga entrada en el grafo y a que cada dependencia exista como
+  columna `<padre>_id`, pero no puede leer el DDL remoto.
+- `providers.depends_on` es una auto-referencia: dentro de un mismo lote entra
+  bien (la FK se chequea al final de la sentencia), pero si un proveedor depende
+  de otro que cae en un lote posterior (>500 filas) podría fallar y reintentarse;
+  no se reordena dentro de la tabla.
+- `npm run test:rls:pg` no se re-ejecutó en esta sesión (el HITO no modifica
+  SQL; el clúster temporal de HITO 41 sigue siendo la evidencia de PostgreSQL
+  real).
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Escáner de cámara (`expo-camera`) para el QR.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch real para pull con la app cerrada.
+
+---
+
+## HITO 43 — `providers.depends_on`: orden intra-tabla en push y drenaje: COMPLETADO
+
+### Estado del entorno (ejecución HITO 43)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `4f1c52a`
+  (HITOS 1–42 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (18 s).
+- PostgreSQL nativo no fue necesario: el hito no toca SQL (sin migración nueva).
+  Las suites PGlite (`test:rls`, `test:lww`) se reejecutaron igual → PASS.
+
+### Problema
+
+El HITO 42 ordena el push **entre** tablas (padre → hijo) pero no **dentro** de
+una tabla. `providers.depends_on` es una FK auto-referenciada: un proveedor
+puede depender de otro proveedor de la misma tabla. Postgres valida la FK al
+final de la sentencia, así que dentro de un mismo lote entra bien; pero si el
+padre cae en un lote posterior (más de `PUSH_BATCH_SIZE` = 500 filas) el hijo
+falla con `23503`, el lote se encola y el push aborta. Lo mismo aplicaba al
+drenaje de reintentos: `orderRecordsForDrain` solo ordenaba por tabla, así que
+un `providers` hijo encolado antes que su padre gastaba intentos contra una FK
+inexistente. Era el límite declarado en "Límites honestos" del HITO 42.
+
+### Decisión de diseño
+
+- **`TABLE_SELF_REFERENCES`** (`src/sync/pushOrder.ts`): declara la
+  auto-referencia por tabla. Hoy solo `providers: 'depends_on'`. Un test
+  contrasta que la columna exista en `TABLE_COLUMNS`.
+- **`orderSelfReferencedRows(rows, parentColumn)`**: orden topológico intra-tabla
+  por DFS. Estable (los independientes conservan su orden de entrada), un padre
+  ausente del conjunto no reordena nada (ya está sincronizado) y un ciclo —dato
+  del usuario, no error de programación— **no se lanza**: se corta en la
+  repetición y se emiten todas las filas una vez, para no bloquear el push.
+- **`orderRowsForPush(table, rows)`**: aplica el orden intra-tabla solo cuando la
+  tabla tiene auto-referencia; el resto se devuelve tal cual.
+- **`pushAllChanges`**: ordena `created + updated` con `orderRowsForPush` antes de
+  `pushRowsBatched`, así el orden sobrevive al troceado en lotes.
+- **`orderRecordsForDrain`**: agrupa por tabla (preservando el FIFO entre tablas)
+  y, dentro de una tabla con auto-referencia, ordena por `payload.depends_on`.
+  Los `soft-delete` (payload `{ id }`, sin `depends_on`) no se reordenan.
+
+### Archivos
+
+- `src/sync/pushOrder.ts`: `TABLE_SELF_REFERENCES`, `orderSelfReferencedRows`,
+  `orderRowsForPush`, `orderDrainGroup` y `orderRecordsForDrain` reescrito con
+  agrupación por tabla + orden intra-tabla.
+- `src/sync/pushAll.ts`: `orderRowsForPush(table, [...created, ...updated])`
+  antes del upsert por lote.
+- `__tests__/pushOrder.test.ts` (+7): auto-referencia declarada, padre antes que
+  hijo, estabilidad, padre ausente, ciclo sin lanzar, `orderRowsForPush` aplica
+  solo a `providers`, drenaje de `providers` por `depends_on`.
+- `__tests__/pushAll.test.ts` (+1): con `batchSize: 1` y un cliente que aplica la
+  FK entre requests, el hijo creado primero sube después del padre
+  (`pushedIds = [p1, p2, p3]`).
+- `__tests__/pushAll.wm.test.ts` (+2, WatermelonDB real): control negativo con
+  `child._raw` primero → `23503`; `pushAllChanges` lo reordena y sube
+  `[parent, child]`; más un `synchronize()` completo con `batchSize: 1`.
+- `__tests__/retryDrain.test.ts` (+1): el drenaje reintenta `p1` antes que `p2`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest` → 38 suites, **482 tests** (antes 471; +11).
+- `npm run test:logic` → 32 suites, **416** tests (antes 407; +9).
+- `npm run test:sync:wm` → 6 suites, **66** tests (antes 64; +2).
+- `npm run test:rls` → 109/109; `npm run test:lww` → 28/28 (sin cambios: el hito
+  no toca SQL).
+
+### Control negativo
+
+- Se reemplazó el cuerpo de `orderRowsForPush` por `return [...rows]` y la corrida
+  dio **2 tests fallidos** en `pushOrder/pushAll/retryDrain` y **2 fallidos** en
+  `pushAll.wm` (los cuatro nuevos escenarios). Restaurado, todo verde.
+
+### Límites honestos
+
+- No se ejecutó contra Supabase/PostgREST real: la FK de `depends_on` se simula
+  con un cliente que rechaza hijos sin padre. El orden que produce PostgREST al
+  insertar varias filas en un `upsert` no se probó por HTTP.
+- El orden intra-tabla cubre solo las auto-referencias declaradas en
+  `TABLE_SELF_REFERENCES` (hoy `providers.depends_on`). Una auto-referencia nueva
+  debe declararse acá; un test de contrato obliga a que la columna exista, pero
+  no puede leer el DDL remoto.
+- Un ciclo real de `depends_on` no se rechaza: se emite en un orden determinista
+  y, si Postgres lo rechaza, el lote se reintenta hasta la cuarentena (no hay
+  validación de ciclos en la UI).
+- `npm run test:rls:pg` no se re-ejecutó en esta sesión (el hito no modifica SQL).
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Escáner de cámara (`expo-camera`) para el QR.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch real para pull con la app cerrada.
+
+---
+
+## HITO 44 — Aislamiento de datos locales al cambiar de usuario: COMPLETADO
+
+### Entorno
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `b768c3a`
+  (HITOS 1–43 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Este hito no toca SQL: `test:rls` y `test:lww` se corrieron igual (sin cambios)
+  → 109/109 y 28/28. `test:rls:pg` no se reejecutó.
+
+### Problema
+
+RLS protege el servidor, pero el almacenamiento local vive en el dispositivo.
+Si el usuario A cerraba sesión y B entraba en el mismo teléfono, B heredaba la
+base WatermelonDB de A, la cola de reintentos, el outbox de colaboradores, la
+caché de plantillas y la invitación pendiente de A. Podía leerlos sin conexión y
+hasta empujar operaciones de A bajo la sesión de B (el push usa el JWT actual).
+La auditoría de seguridad se detenía en el servidor y no cubría el dispositivo.
+
+### Decisión de diseño
+
+- `src/db/localTenant.ts` con una función pura `decideTenantTransition(prev, next)`:
+  - `next` vacío (sesión cerrada) → `keep` (offline-first: el mismo usuario
+    conserva su caché y sus cambios sin subir al volver a entrar).
+  - sin `prev` conocido → `adopt` (primer login del dispositivo, no borra).
+  - `prev === next` (normalizado) → `keep`.
+  - `prev !== next` → `wipe` (purga el rastro del inquilino anterior).
+- `wipeLocalTenantData` borra las claves exactas de inquilino
+  (`retry-queue`, `retry-dead-letter`, `members-outbox`, `members-outbox-dead`,
+  `pending-invite`) y todas las de prefijo `@eventops/members-cache/`, y luego
+  resetea WatermelonDB con `database.write(() => database.unsafeResetDatabase())`.
+  Las claves se exportan desde sus módulos para no duplicar literales.
+- `applyTenantTransition` lee el usuario guardado (`@eventops/last-user-id`),
+  decide, purga si corresponde y recién al final persiste el nuevo usuario.
+- `AuthProvider` ejecuta la transición **antes** de `setSession`, en
+  `getSession()` y en `onAuthStateChange`. Si la purga falla, **no** expone la
+  sesión nueva (fail closed): mejor negar el login que mostrar datos ajenos.
+
+### Archivos
+
+- `src/db/localTenant.ts` (nuevo): decisión pura, purga inyectable, transición y
+  dependencias de producción (AsyncStorage + base real).
+- `src/auth/AuthProvider.tsx`: `adoptSession` corre la transición antes de
+  `setSession`; fail closed ante error.
+- `src/sync/RetryQueue.ts`: `RETRY_QUEUE_KEY` / `RETRY_DEAD_KEY` exportadas.
+- `__tests__/localTenant.test.ts` (+15): tabla de decisión, adopt/keep/wipe,
+  claves ajenas intactas, integración con el mock oficial de AsyncStorage.
+- `__tests__/localTenant.wm.test.ts` (+3, WatermelonDB real): un usuario
+  distinto vacía `events`/`guests`; el mismo los conserva; cerrar sesión no borra
+  y el siguiente usuario distinto sí.
+- `package.json`: ambas suites registradas en `test:logic` y `test:sync:wm`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest` → 40 suites, **500 tests** (antes 482; +18).
+- `npm run test:logic` → 33 suites, **431** tests (antes 416; +15).
+- `npm run test:sync:wm` → 7 suites, **69** tests (antes 66; +3).
+- `npm run test:rls` → 109/109; `npm run test:lww` → 28/28 (sin cambios).
+
+### Control negativo
+
+- Se reemplazó `return 'wipe'` por `return 'keep'` en `decideTenantTransition`:
+  la corrida dio **6 tests fallidos** (3 de lógica + 3 de WatermelonDB).
+  Restaurado, 18/18 verde y `tsc` OK.
+
+### Límites honestos
+
+- No se verificó en un dev build nativo: `unsafeResetDatabase` se probó con
+  WatermelonDB real sobre LokiJS (mismo código de base, adaptador distinto).
+  Falta confirmarlo en dispositivo con el adaptador SQLite.
+- Cerrar sesión no borra (decisión offline-first). El rastro se purga recién
+  cuando entra un usuario **distinto**. En un dispositivo compartido, entre el
+  logout y el próximo login los datos siguen en disco; la UI los oculta (guard de
+  auth) pero no están cifrados en reposo. Cifrado local queda fuera de alcance.
+- Si A cierra sesión con cambios sin subir y luego entra B, esos cambios de A se
+  pierden (no se pueden empujar como B). No hay aviso de "pendientes" en el
+  logout todavía.
+- El `last-user-id` se persiste best-effort: si AsyncStorage falla, el próximo
+  login se trata como `adopt` (conserva) en vez de `wipe`.
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB),
+  incluido el reset local del HITO 44 con SQLite.
+- Escáner de cámara (`expo-camera`) para el QR.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch real para pull con la app cerrada.
+- Aviso/bloqueo de logout con cambios sin subir; cifrado local en reposo.
+
+---
+
+## HITO 45 — Cierre de sesión con cambios sin subir: aviso y confirmación: COMPLETADO
+
+### Problema
+
+El HITO 44 purga el almacenamiento local cuando entra un usuario **distinto**
+en el mismo dispositivo. Cerrar sesión, por sí solo, no borra nada (decisión
+offline-first). Pero la app **no tenía botón de cerrar sesión**: el usuario no
+podía salir desde la UI y, cuando se agregara, nada impedía que saliera con
+cambios pendientes y que la siguiente persona borrara ese trabajo al iniciar
+sesión. Además el usuario cree que lo que ve está guardado en el servidor
+cuando en realidad solo está en el teléfono.
+
+### Decisión de diseño
+
+- `src/auth/logoutGuard.ts` (puro, dependencias inyectadas):
+  - `summarizeUnsynced(input)` normaliza cuatro fuentes: cola de reintentos,
+    cuarentena de sync, outbox de colaboradores y cuarentena de colaboradores.
+    Separa `pending` (activo, el próximo drenaje lo enviaría) de `quarantined`
+    (requiere decisión manual) y arma líneas humanas en orden estable.
+  - `decideLogout(summary, confirmed)`: sin trabajo pendiente → `proceed`;
+    con trabajo y sin confirmar → `warn`; con trabajo confirmado → `proceed`.
+  - `signOutWithGuard(deps, {confirmed})` recolecta, decide y solo entonces
+    llama a `signOut`. Un `throw` o un `{ error }` de Supabase devuelve
+    `sign-out-failed` con el error: nunca se finge que la sesión se cerró.
+  - `collectUnsyncedWork(readers)` protege cada fuente por separado. Si una
+    lectura falla, marca `readFailed`: el logout **pide confirmación** en vez de
+    asumir que no hay nada que perder (fail closed). Las fuentes que sí
+    respondieron se conservan.
+- `src/auth/LogoutButton.tsx`: botón «Cerrar sesión». Al pulsarlo recolecta; si
+  hay trabajo sin subir muestra el resumen y dos acciones explícitas
+  («Cerrar sesión igual» / «Cancelar»). Muestra el error si el `signOut` falla.
+- `app/(organizer)/dashboard.tsx`: renderiza `<LogoutButton />` en la vista live
+  (después de auditoría) y en la pantalla «Sin eventos», para que se pueda salir
+  aunque todavía no haya un evento.
+
+### Archivos
+
+- `src/auth/logoutGuard.ts` (nuevo): resumen, decisión, guard y cableado real
+  (`defaultLogoutDeps` importa `supabase` de forma diferida).
+- `src/auth/LogoutButton.tsx` (nuevo): UI con confirmación.
+- `app/(organizer)/dashboard.tsx`: import + dos puntos de montaje.
+- `__tests__/logoutGuard.test.ts` (+22): normalización, totales, singular/plural,
+  tabla de decisión, guard (bloqueo sin confirmar, salida confirmada, throw,
+  `{error}`), integración con AsyncStorage real del mock oficial (cola +
+  outbox + cuarentenas), lector que falla → `readFailed`, y contrato estático
+  (el guard es la única vía de `signOut`; el dashboard monta el botón).
+- `package.json`: suite registrada en `test:logic`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest __tests__/logoutGuard.test.ts` → 22/22.
+- `npm run test:logic` → 34 suites, **453** tests (antes 431; +22).
+- `npx jest --forceExit` → 41 suites, **522** tests (antes 500; +22), 0 fallos.
+
+### Control negativo
+
+- Se reemplazó el cuerpo de `decideLogout` por `return 'proceed'` (ignora
+  pendientes y confirmación): **3 tests fallidos** (tabla de decisión + los dos
+  escenarios de bloqueo del guard). Restaurado, 22/22 verde.
+
+### Límites honestos
+
+- No se verificó en dispositivo/dev build: el botón se monta en React Native
+  real pero esta imagen no ejecuta la app. Los tests cubren la lógica pura, la
+  integración con las colas reales sobre AsyncStorage y el contrato estático.
+- Cerrar sesión **no** borra nada (coherente con el HITO 44). El aviso protege
+  del caso destructivo (otra persona entra después y dispara el `wipe`), pero
+  entre el logout y el próximo login los datos siguen en disco sin cifrar.
+- No se intenta un «flush» final antes de salir: si hay red, el semáforo ya
+  drena; el guard no fuerza un `synchronize()` extra. Queda como mejora.
+- La confirmación es un aviso, no un bloqueo duro: el usuario puede salir
+  igual. Se prioriza no secuestrar la sesión de alguien que necesita salir.
+- No hay test de render del componente (no hay `@testing-library/react-native`
+  en el proyecto); el cableado se verifica por contrato estático, como el resto
+  de paneles de la UI.
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB),
+  incluido el reset local del HITO 44 con SQLite y el nuevo botón de logout.
+- Escáner de cámara (`expo-camera`) para el QR.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch real para pull con la app cerrada.
+- Cifrado local en reposo; intento de drenaje final antes de cerrar sesión.
+
+---
+
+## HITO 46 — Drenaje final antes de cerrar sesión: COMPLETADO
+
+### Estado del entorno (ejecución HITO 46)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `10a2300`
+  (HITOS 1–45 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Este hito no toca SQL: `test:rls:pg` no se reejecutó (sin migración nueva).
+  Sí corrieron `test:rls` (PGlite, 109) y `test:lww` (28) como control.
+
+### Problema
+
+El HITO 45 avisa si hay trabajo sin subir, pero no intenta enviarlo. Si la red
+volvió justo antes de salir (o el pull periódico aún no había corrido), el
+usuario veía el aviso y podía aceptar el cierre perdiendo cambios que ya se
+podían enviar. Faltaba un último intento best-effort.
+
+### Decisión de diseño
+
+- `src/sync/finalFlush.ts` (nuevo): `finalFlush()` hace dos pasos, cada uno
+  protegido por separado:
+  1. `flushMembersOutbox()` drena el outbox de colaboradores.
+  2. `getSharedLoop().syncNow()` drena la cola de reintentos y hace push/pull
+     completo (deduplicado por el `singleFlight` del bucle vivo).
+  Devuelve `{ ok, memberOpsRemaining, syncState, errors }`; nunca lanza.
+- `src/sync/sharedLoop.ts` (nuevo): se extrajo el singleton del bucle de
+  sincronización desde `SyncSemaphore.tsx` (que ahora lo importa). Así el
+  drenaje final no arrastra React y reutiliza la misma instancia (sin
+  `synchronize()` concurrentes).
+- `src/auth/logoutGuard.ts`:
+  - `LogoutDeps.flush?()` opcional; `LogoutOptions.flushTimeoutMs`.
+  - `signOutWithGuard` mide primero; solo intenta drenar si hay trabajo activo
+    (`pending > 0`) o si una lectura falló. La cuarentena no se drena: requiere
+    decisión manual.
+  - Tras el intento (éxito, fallo o timeout) **vuelve a medir**. Si quedó
+    limpio, el logout es silencioso; si no, avisa como antes.
+  - `withTimeout` (8 s por defecto) evita que un drenaje colgado secuestre el
+    cierre. Un fallo/timeout se trata como best-effort fallido, no como error
+    fatal.
+  - `defaultLogoutDeps` cablea `flush` con import diferido de `finalFlush`
+    (no carga RN/WatermelonDB en tests de lógica pura ni si no hay pendientes).
+- `LogoutButton` no cambia: ya usa `defaultLogoutDeps()`.
+
+### Archivos
+
+- `src/sync/finalFlush.ts` (nuevo).
+- `src/sync/sharedLoop.ts` (nuevo; código movido de `SyncSemaphore.tsx`).
+- `src/sync/SyncSemaphore.tsx`: importa `getSharedLoop`; sin cambios de UI.
+- `src/auth/logoutGuard.ts`: dep `flush`, timeout, re-medición, cableado.
+- `__tests__/logoutGuard.test.ts` (+8): 7 escenarios del drenaje final
+  (sin pendientes, drena y queda limpio, fallo, timeout, solo cuarentena,
+  lectura fallida recuperada, confirmado con fallo) + contrato estático del
+  cableado real.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest __tests__/logoutGuard.test.ts` → 30/30.
+- `npm run test:logic` → 34 suites, **461** tests (antes 453; +8).
+- `npx jest --forceExit` → 41 suites, **530** tests (antes 522; +8), 0 fallos.
+- `npm run test:rls` (PGlite) → **109** pasan; `npm run test:lww` → **28**.
+
+### Control negativo
+
+- Se eliminó la re-medición posterior al drenaje: el test «con pendientes drena
+  y, si queda limpio, no pide confirmación» **falla** (queda `blocked`).
+  Restaurado, 30/30 verde.
+
+### Límites honestos
+
+- No se verificó en dispositivo/dev build: el timeout y el drenaje real usan
+  red y WatermelonDB, que esta imagen no ejecuta. La lógica del guard y el
+  cableado se cubren con tests; `finalFlush` se valida por contrato estático.
+- El drenaje es best-effort: si tarda más de 8 s, el guard avisa y el usuario
+  decide. La promesa que quedó en vuelo puede seguir corriendo tras el
+  `signOut`; sus escrituras fallarán por sesión y la cola se conservará.
+- No se drena la cuarentena automáticamente (por diseño: requiere decisión).
+- Sigue sin haber cifrado local en reposo.
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (Expo Go no incluye WatermelonDB).
+- Escáner de cámara (`expo-camera`) para el QR.
+- Evaluar abrir `/ai/rsvp-chase` a `manager`/`staff` (hoy owner-only).
+- Background fetch real para pull con la app cerrada.
+- Cifrado local en reposo.
+- Mostrar en la UI que el cierre hizo un intento de drenaje (hoy es silencioso
+  por diseño si logra vaciar).
+
+---
+
+## HITO 47 — Autorización de `/ai/rsvp-chase` por pertenencia al evento: COMPLETADO
+
+### Estado del entorno (ejecución HITO 47)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `487ac0d`
+  (HITOS 1–46 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Este hito no toca SQL: no hay migración nueva; `test:rls:pg` (PostgreSQL real)
+  no se reejecutó. Sí corrieron `test:rls` (PGlite, 109), `test:lww` (28),
+  `test:sync:pg` (66) y `test:sync:wm` (69) como control.
+
+### Problema
+
+`POST /ai/rsvp-chase` construía un cliente con `SUPABASE_SERVICE_ROLE_KEY` y
+contaba invitados pendientes para el `eventId` que mandara el cliente. El
+middleware `requireUser` solo verificaba que el JWT fuera válido, **no** que el
+evento perteneciera al usuario. El service_role salta RLS, así que cualquier
+usuario autenticado podía leer el conteo de RSVP pendientes de un evento ajeno
+(fuga de metadatos entre inquilinos). Contradecía el aislamiento que garantiza
+la base.
+
+### Decisión de diseño
+
+- El endpoint deja de usar service_role. Cuenta con el **JWT del llamador**
+  (`createUserClient(token)` = anon + `Authorization: Bearer`), así RLS decide
+  qué ve: el dueño y los colaboradores (`manager`/`staff`, políticas de la
+  migración 0010) sí ven el evento; el resto no.
+- Autorización explícita antes de contar:
+  `events.select('id').eq('id', eventId).maybeSingle()`. Sin fila visible →
+  **403**. Un error de RLS → 500 (no se finge `0`).
+- `service_role` queda solo donde corresponde: el RSVP público `POST /rsvp`
+  (capability por `invite_slug`, acotado al slug exacto).
+- Para probar todo esto sin un Supabase real, la lógica de rutas se extrajo de
+  `functions/server.ts` a `functions/app.ts` (`createApp(deps)`) con costuras
+  inyectables (`getUser`, `createUserClient`, `createServiceClient`, `llm`,
+  `fetchImpl`). `server.ts` queda como bootstrap (valida env y hace `listen`). No
+  se reconstruyó el backend: se movió el mismo código a una factory.
+
+### Archivos
+
+- `functions/app.ts` (nuevo): `createApp(deps)` con todas las rutas;
+  `/ai/rsvp-chase` autorizado por pertenencia y contado bajo RLS.
+- `functions/server.ts`: bootstrap delgado (misma validación de env + listen).
+- `__tests__/serverAuth.test.ts` (nuevo, +10): 401 sin/mal JWT, 400 eventId
+  inválido, 403 evento ajeno (y service_role sin crear), 200 dueño/colaborador
+  (conteo por cliente del usuario, `used=['events','guests']`), 500 ante error
+  de RLS, y regresiones (`/ai/boundary` exige JWT; `/rsvp` público usa
+  service_role acotado al slug; slug inválido no toca la base).
+- `package.json`: `serverAuth.test.ts` registrado en `test:logic`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest __tests__/serverAuth.test.ts` → 10/10.
+- `npm run test:logic` → 35 suites, **471** tests (antes 461; +10).
+- `npx jest --forceExit` → 42 suites, **540** tests (antes 530; +10), 0 fallos.
+- `npm run test:rls` → 109; `test:lww` → 28; `test:sync:pg` → 66; `test:sync:wm` → 69.
+
+### Control negativo
+
+- Se reemplazó `if (!event) …403` por `if (!event && false) …403`: falla
+  exactamente el test «evento no visible (ajeno) devuelve 403…» (9/10 verdes).
+  Restaurado, 10/10.
+
+### Límites honestos
+
+- El test usa costuras inyectadas: prueba la **lógica de autorización** y el
+  cableado HTTP del endpoint, no un Supabase real con RLS. La garantía de RLS en
+  sí la cubren `test:rls`/`test:sync:pg` (PGlite) y `test:rls:pg` (PostgreSQL,
+  no reejecutado aquí). Falta la verificación conjunta contra un Supabase
+  staging.
+- No se probó en dispositivo; `/ai/*` es backend Node.
+- La comprobación de visibilidad cuesta un request extra por llamada; aceptable
+  para un endpoint de operador invocado a mano.
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build.
+- Escáner de cámara (`expo-camera`) para el QR.
+- Background fetch real para pull con la app cerrada.
+- Cifrado local en reposo.
+- Mostrar en la UI que el cierre hizo un intento de drenaje.
+
+
+## HITO 48 — El cierre de sesión informa qué pasó con el trabajo pendiente: COMPLETADO
+
+### Estado del entorno (ejecución HITO 48)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `606a44b`
+  (HITOS 1–47 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (1421 paquetes, 18 s).
+- Este hito no toca SQL: sin migración nueva; `test:rls`/`test:rls:pg`/`test:lww`/`test:sync:*`
+  no se reejecutaron (no cambió nada de base). Sí corrieron `npx jest` y `npm run test:logic`.
+
+### Problema
+
+El HITO 46 hacía un drenaje final best-effort antes de cerrar sesión, pero su
+resultado era invisible. Si lograba subir todo, el logout era silencioso; si no,
+el usuario confirmaba y salía **sin saber** que sus cambios seguían solo en el
+teléfono. La lista de pendientes del HITO 47 ya lo marcaba: «Mostrar en la UI que
+el cierre hizo un intento de drenaje». Sin ese aviso, el usuario cree que su
+trabajo quedó en el servidor cuando puede estar sin sincronizar.
+
+### Decisión de diseño
+
+- Nuevo módulo puro `src/auth/logoutReport.ts`: `buildLogoutReport(before, after)`
+  describe el intento (¿se intentó?, ¿quedó vacío?, pendientes antes/después,
+  cuarentena, lectura fallida) con `tone: 'ok' | 'warn'` y líneas humanas en
+  singular/plural. Regla estricta: solo es `ok` si la cola quedó vacía **y** se
+  pudo leer; un drenaje que deja la cola ilegible es `warn`, nunca éxito fingido.
+- Persistencia consume-once en AsyncStorage (`@eventops/last-logout-report`):
+  `save`/`load`/`consume`/`clear`, parse defensivo (JSON corrupto, tipos raros y
+  mensajes > 300 chars no rompen la pantalla) y descarte por antigüedad (24 h).
+- `signOutWithGuard` (HITO 45/46) calcula el reporte cuando hubo drenaje y lo
+  entrega a un `onDrainReport` inyectable **solo después** de que `signOut`
+  tuvo éxito. Un cierre cancelado o fallido no deja un aviso engañoso. Un fallo
+  al persistir el aviso no impide salir (best-effort).
+- `defaultLogoutDeps` cablea `onDrainReport → saveLogoutReport`.
+- `app/(auth)/login.tsx` —la pantalla que se ve tras salir— consume el reporte
+  una vez y muestra un banner (`Último cierre` / `Último cierre con pendientes`)
+  con las líneas y un botón «Entendido» para descartarlo.
+
+### Archivos
+
+- `src/auth/logoutReport.ts` (nuevo): reporte puro + almacén consume-once.
+- `src/auth/logoutGuard.ts`: `onDrainReport` en `LogoutDeps`, `report` en cada
+  `LogoutOutcome`, publicación tras un `signOut` exitoso, wiring en
+  `defaultLogoutDeps`.
+- `app/(auth)/login.tsx`: banner del último cierre (una sola vez).
+- `__tests__/logoutReport.test.ts` (nuevo, 16): reporte (ok/advertencia/lectura
+  fallida/cuarentena/normalización), persistencia (roundtrip, consume-once,
+  vencimiento, JSON corrupto, clear), parse defensivo y contrato de cableado.
+- `__tests__/logoutGuard.test.ts` (+6): publica reporte `ok` al vaciar; `warn`
+  si queda trabajo y se confirma; **no** publica en cierre cancelado, sin
+  pendientes, ni en `signOut` fallido; un fallo al persistir no bloquea la salida.
+- `package.json`: `logoutReport.test.ts` registrado en `test:logic`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest __tests__/logoutReport.test.ts __tests__/logoutGuard.test.ts` → 52/52.
+- `npm run test:logic` → 36 suites, **493** tests (antes 35/471; +22).
+- `npx jest` → 43 suites, **562** tests (antes 42/540), 0 fallos.
+
+### Control negativo
+
+- Publicar el reporte también en el camino cancelado: falla exactamente
+  «un cierre cancelado no deja un aviso engañoso» (1/36 en rojo). Restaurado.
+- Quitar el `clear` de `consumeLogoutReport`: falla «consumir lo entrega una sola
+  vez». Restaurado; 16/16 y 52/52 verdes.
+
+### Límites honestos
+
+- No se probó en dispositivo: la lógica y el contrato de la UI están testeados,
+  pero el banner se ve en Expo Go/dev build, no en este entorno.
+- El reporte sobrevive 24 h; si el usuario no abre la app en ese plazo, se
+  descarta en silencio (decisión deliberada para no mostrar avisos obsoletos).
+- La verificación de RLS/sync contra Supabase staging sigue pendiente (heredada).
+
+### Pendientes (actualizados)
+
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build.
+- Escáner de cámara (`expo-camera`) para el QR y background fetch real (nativos).
+- Cifrado local en reposo.
+
+
+## HITO 49 — La sesión de Supabase sobrevive al cierre de la app: COMPLETADO
+
+### Estado del entorno (ejecución HITO 49)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `669dc49`
+  (HITOS 1–48 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (1421
+  paquetes, 18 s).
+- Este hito no toca SQL: sin migración nueva. `test:rls`, `test:lww`,
+  `test:rls:pg` y `test:sync:*` no se reejecutaron (no cambió nada de base).
+  Sí corrieron `npx jest`, `npm run test:logic` y `npx tsc --noEmit`.
+
+### Problema (verificado, no supuesto)
+
+`src/lib/supabase.ts` creaba el cliente con `persistSession: true` pero **sin
+`auth.storage`**. GoTrue entonces usa `localStorage` y, si no existe, cae a
+`memoryLocalStorageAdapter`. React Native no tiene `localStorage`, así que la
+sesión vivía solo en memoria:
+
+- Al matar/reabrir la app, el usuario aparecía deslogueado aunque su token
+  siguiera vigente.
+- Sin sesión no hay sincronización: abrir el evento sin red tras reiniciar era
+  imposible (el corazón del offline-first).
+- Cualquier pull en segundo plano (pendiente del roadmap) no tendría credenciales.
+
+Se comprobó con la librería real (`@supabase/supabase-js` 2.116.0): sembrar el
+almacén y crear un cliente **sin** `storage` deja `getSession()` en `null`;
+crearlo **con** el adaptador recupera `user.id` y `access_token` sin red.
+
+### Decisión de diseño
+
+- Nuevo `src/lib/authStorage.ts`: adaptador `getItem/setItem/removeItem` sobre
+  AsyncStorage con prefijo `@eventops/auth/`, de modo que el espacio de GoTrue
+  se pueda auditar/limpiar sin tocar el resto de claves.
+- **Fail closed y best-effort**: una lectura fallida devuelve `null` (se pide
+  login otra vez, nunca se inventa sesión); escritura/borrado fallidos avisan y
+  no tumban el arranque (la sesión dura lo que dure el proceso).
+- Los avisos de error **no incluyen el valor almacenado** (lleva tokens); solo
+  la operación y el mensaje.
+- Un único punto de configuración `supabaseAuthOptions()` (`storage`,
+  `persistSession`, `autoRefreshToken`, `detectSessionInUrl: false`) para que el
+  cliente real y los tests no puedan divergir.
+- Fuera de `TENANT_STORAGE_KEYS` a propósito: la sesión es del dispositivo y la
+  reescribe el propio `signIn`/`signOut`; borrarla durante la purga de inquilino
+  (HITO 44) destruiría la sesión nueva recién establecida.
+
+### Archivos
+
+- `src/lib/authStorage.ts` (nuevo): prefijo, adaptador defensivo y opciones de
+  auth; comentario con el motivo de cada decisión.
+- `src/lib/supabase.ts`: `auth: supabaseAuthOptions()`.
+- `__tests__/authStorage.test.ts` (nuevo, 13): prefijo, round-trip, tolerancia a
+  fallos, no fuga de tokens en logs, contrato de cableado estático y **prueba de
+  integración con `createClient` real** (recuperación tras “reinicio”, control
+  negativo sin `storage`, aislamiento por prefijo).
+- `package.json`: `authStorage.test.ts` registrado en `test:logic`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest __tests__/authStorage.test.ts` → 13/13.
+- `npm run test:logic` → 37 suites, **506** tests (antes 36/493; +13).
+- `npx jest --forceExit` → 44 suites, **575** tests (antes 43/562; +13), 0 fallos.
+
+### Control negativo
+
+- `authStorageKey` devolviendo la clave sin prefijo: fallan exactamente las 4
+  pruebas de prefijo/aislamiento (9/13 quedan verdes). Restaurado, 13/13.
+
+### Límites honestos
+
+- No se probó en dispositivo ni en un Supabase real: la integración usa
+  `createClient` real con almacén en memoria y una sesión sembrada; valida
+  serialización, recuperación y claves, no el flujo de red de `signIn`.
+- Los tokens quedan en AsyncStorage **sin cifrar** (sandbox del SO). Mejor que
+  perderlos, pero el cifrado en reposo sigue pendiente; `expo-secure-store` con
+  troceado por el límite de tamaño sería el siguiente paso.
+- El pull en segundo plano con la app cerrada no está implementado todavía;
+  este hito solo lo desbloquea (sesión disponible en un arranque headless).
+
+### Pendientes (actualizados)
+
+- Pull en segundo plano real (`expo-background-fetch` + `expo-task-manager`):
+  ahora viable porque la sesión persiste al reiniciar.
+- Cifrado en reposo de la sesión (SecureStore troceado) y de la base local.
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build.
+- Escáner de cámara (`expo-camera`) para el QR.
+
+
+## HITO 50 — La sesión persistida queda CIFRADA en reposo: COMPLETADO
+
+### Estado del entorno (ejecución HITO 50)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `8c56b79`
+  (HITOS 1–49 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (1421
+  paquetes, 19 s). Se repitió tras actualizar el lockfile → OK.
+- Este hito no toca SQL: sin migración nueva. `test:rls`, `test:lww`,
+  `test:rls:pg` y `test:sync:*` no se reejecutaron (no cambió nada de base).
+- PostgreSQL nativo no fue necesario.
+
+### Problema (verificado, no supuesto)
+
+HITO 49 dio persistencia, pero `src/lib/authStorage.ts` guardaba el token en
+AsyncStorage **en claro** (sandbox del SO; accesible vía backups de Android,
+`adb`, root o un dispositivo desbloqueado). La sesión incluye `access_token` y
+`refresh_token`: con eso se suplanta al usuario ante Supabase/PostgREST.
+
+Dos restricciones reales de `expo-secure-store` (12.8.1) obligaron el diseño, y
+se comprobaron contra la librería instalada:
+
+- **Claves**: solo `[A-Za-z0-9._-]`; las claves de GoTrue llevan `@` y `/`.
+- **Valor**: límite de 2048 bytes por entrada; una sesión real lo supera.
+
+### Decisión de diseño
+
+- `src/lib/secureSessionStorage.ts` (nuevo):
+  - `secureKeyFor`: codificación determinista y sin colisiones (4 hex por code
+    unit) a un alfabeto válido para SecureStore.
+  - `chunkString`: trocea por bytes UTF-8 (no por unidades UTF-16) sin partir
+    code points; cada trozo ≤ 1800 bytes (margen bajo el límite).
+  - Protocolo de escritura: trozos primero, **índice al final** (`v1:<n>`). Si
+    el proceso muere a mitad, no hay índice → la lectura **falla cerrada**
+    (pide login) en vez de devolver un JSON truncado que rompería GoTrue.
+  - Lectura: índice inválido, fuera de rango o trozo faltante → `null`.
+  - Borrado: índice **primero**; un borrado a medias deja trozos huérfanos
+    inalcanzables, nunca una sesión parcial reconstruible.
+  - Reescribir una sesión más corta borra los trozos huérfanos.
+  - **Migración HITO 49**: si no hay sesión cifrada, se lee la copia en claro,
+    se cifra y se borra del AsyncStorage. Si cifrar falla, la sesión sigue
+    usable y el original no se borra (best-effort, se reintenta al arrancar).
+- `createSessionStore`: cifrado si el dispositivo lo ofrece; si no (web/Expo Go
+  sin módulo), cae a AsyncStorage **avisando** que queda SIN cifrar (no oculta
+  el downgrade).
+- `resolveSecureStore`: `require` perezoso con `try/catch`; un import estático
+  rompería Jest y el bundle web.
+- `authStorage.ts`: `supabaseAuthOptions()` sin argumento usa el store cifrado;
+  un `store` explícito se respeta (tests y plataformas sin SecureStore).
+- Los avisos **nunca** incluyen el valor (lleva tokens).
+- `app.json`: plugin `expo-secure-store` (reglas de backup de Android).
+
+### Archivos
+
+- `src/lib/secureSessionStorage.ts` (nuevo).
+- `src/lib/authStorage.ts`: cableado al store cifrado.
+- `__tests__/secureSession.test.ts` (nuevo, 24): troceado UTF-8, alfabeto de
+  claves, límite por entrada, commit al final, fail-closed (trozo faltante,
+  índice corrupto/fuera de rango, índice no escrito), limpieza de huérfanos,
+  orden de borrado, migración (éxito y fallo de cifrado), fallback avisado,
+  ausencia de fugas de token en logs, `resolveSecureStore` seguro y **prueba de
+  integración con `createClient` real** recuperando la sesión cifrada.
+- `package.json`: `expo-secure-store ~12.8.1`; `secureSession.test.ts` en
+  `test:logic`. `package-lock.json` regenerado (poda de transitivas RN 0.89
+  obsoletas + entrada nueva).
+- `app.json`: plugin `expo-secure-store`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest __tests__/secureSession.test.ts` → 24/24.
+- `npm run test:logic` → 38 suites, **530** tests (antes 37/506; +24).
+- `npx jest --forceExit` → 45 suites, **599** tests (antes 44/575; +24), 0 fallos.
+- `npx expo config --type public` → parsea OK con el plugin.
+- `npm ci` desde el lockfile nuevo → OK.
+
+### Control negativo
+
+- Sustituir el `return null` de fail-closed por un trozo vacío (`continue`):
+  falla exactamente «falla cerrada si falta un trozo (nunca devuelve una sesión
+  parcial)» (1/24 en rojo; 23 verdes). Restaurado; 24/24.
+
+### Límites honestos
+
+- **No se probó en dispositivo**: SecureStore es cifrado del SO (Keychain /
+  Android Keystore); lo que se prueba acá es el protocolo (claves, troceado,
+  integridad, migración, selección de backend), no la criptografía nativa.
+  En Jest el store cifrado es un doble en memoria.
+- El plugin de `app.json` no se prebuild/compiló en este entorno; solo se validó
+  que la config parsea.
+- El fallback sin SecureStore (web) sigue guardando en claro por necesidad;
+  ahora lo dice explícitamente en el log.
+- La base local de WatermelonDB sigue sin cifrar (SQLCipher es otro trabajo).
+- La verificación de RLS/sync contra Supabase staging sigue pendiente (heredada).
+
+### Pendientes (actualizados)
+
+- Cifrado en reposo de la base local (SQLCipher o campo a campo).
+- Pull en segundo plano real (`expo-background-fetch` + `expo-task-manager`).
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (ahora también del plugin SecureStore).
+- Escáner de cámara (`expo-camera`) para el QR.
+
+
+## HITO 51 — Pull en segundo plano real: COMPLETADO
+
+### Estado del entorno (ejecución HITO 51)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Rama recuperada desde origin: `openhands/eventops-sync-hardening` @ `ba84fa5`
+  (HITOS 1–50 ya commiteados). Se continuó sobre ella; no se creó otra rama.
+- Se detectó que una ejecución previa de esta sesión había partido de `main`
+  (sin el trabajo remoto). Ese intento se descartó: **no se empujó** y no
+  sobrescribió nada. El trabajo válido es el de esta rama.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+  Baseline antes de tocar código: `test:logic` 38 suites / 530 tests, 0 fallos.
+- Este hito sí agrega dependencias nativas (ver abajo).
+
+### Problema (verificado, no supuesto)
+
+El pull periódico (HITO 39) y el “al volver a primer plano” viven dentro del
+proceso React (`syncLoop` + `AppState`). Si el usuario **cierra** la app, no hay
+ninguna sincronización hasta que la reabra: los cambios hechos en otro
+dispositivo no llegan, y la cola de reintentos no se drena. El offline-first
+quedaba cojo justo en el caso “dejé el teléfono en el bolsillo”.
+
+### Decisión de diseño
+
+- `src/sync/backgroundPull.ts` (nuevo):
+  - **Núcleo puro** `decideBackgroundPull(ctx)`: orden de decisión
+    concurrencia → sesión → cadencia → red. Devuelve `due` o un motivo explícito
+    (`already-running` / `no-session` / `too-soon` / `offline`).
+  - **Runner** `createBackgroundPullRunner(deps)` con dependencias inyectadas
+    (`now`, `hasSession`, `isOnline`, `loadLastRunMs`, `saveLastRunMs`, `sync`).
+    Garantías: no lanza nunca; dos invocaciones concurrentes no duplican el sync;
+    **solo un `status === 'ok'` marca la última corrida** (un fallo debe poder
+    reintentar en la próxima ventana); un fallo al persistir no invalida el sync;
+    una lectura de sesión rota se trata como “sin sesión”.
+  - **Registro** `registerBackgroundPull({ native? })`: define y registra la
+    tarea con `minimumInterval = 15 min`, `stopOnTerminate: false`,
+    `startOnBoot: true`. Idempotente por proceso; nunca lanza; si no hay módulos
+    nativos (web / Expo Go) devuelve `unavailable` sin romper.
+  - **Cableado real** `createDefaultBackgroundPullRunner`: sesión de Supabase,
+    NetInfo, AsyncStorage (`@eventops/background-pull/last-run`) y `fullSync()`
+    (que ya deduplica llamadas concurrentes con `singleFlight`).
+  - `require` perezoso de `expo-task-manager`/`expo-background-fetch` para no
+    romper Jest/web. El executor de la tarea **nunca rechaza** (una promesa
+    rechazada en background puede tumbar el arranque headless).
+- `app/_layout.tsx`: registra la tarea a nivel de módulo (también en arranque
+  headless), salvo en modo mocks.
+- `app.json`: `ios.infoPlist.UIBackgroundModes = ["fetch"]` y permiso Android
+  `RECEIVE_BOOT_COMPLETED` (necesario para `startOnBoot`).
+- `package.json`: deps `expo-background-fetch ~11.8.0`, `expo-task-manager
+  ~11.7.0`; `backgroundPull.test.ts` en `test:logic`.
+- `package-lock.json` regenerado por la instalación.
+
+### Archivos
+
+- `src/sync/backgroundPull.ts` (nuevo).
+- `app/_layout.tsx`, `app.json`, `package.json`, `package-lock.json`.
+- `__tests__/backgroundPull.test.ts` (nuevo, 26): decisión (7), runner (10),
+  registro nativo (5 incl. idempotencia, error del SO y executor que no rechaza),
+  contrato estático (4: prefijo de clave, layout, deps y app.json).
+
+### Verificación ejecutada
+
+- `npx jest __tests__/backgroundPull.test.ts` → 26/26.
+- `npm run test:logic` → 39 suites, **556** tests (antes 38/530; +26), 0 fallos.
+- `npx tsc --noEmit` → OK.
+- `npx expo config --type public` → parsea OK (incluye el bloque ios nuevo).
+- `npm run test:rls` (PGlite, regresión de que nada de SQL se rompió) →
+  **109/109**.
+
+### Control negativo
+
+- Cambiar `if (status === 'ok')` por `if (status.length > 0)` (marcar corrida
+  también cuando el sync falla): falla exactamente «un sync fallido NO marca la
+  corrida: la próxima ventana reintenta» (25/26). Restaurado; 26/26.
+
+### Límites honestos
+
+- **No se probó en dispositivo.** El SO decide cuándo ejecuta (o si ejecuta) la
+  tarea; `minimumInterval` es un mínimo, no una garantía. Lo testeado es el
+  contrato de registro, la decisión y la resiliencia del runner, con módulos
+  nativos inyectados; el scheduling real (WorkManager/JobScheduler) no corre en
+  este entorno.
+- Los módulos nativos requieren un **dev build/prebuild** (`expo-background-fetch`
+  y `expo-task-manager` no existen en Expo Go); en ese caso el registro devuelve
+  `unavailable` y la app sigue funcionando con el pull en primer plano.
+- `startOnBoot` en Android está sujeto a optimizaciones de batería del OEM.
+- No hay reintento inmediato: si el sync falla, se espera a la próxima ventana
+  del SO (≥15 min), no a un backoff propio.
+
+### Pendientes (actualizados)
+
+- Cifrado en reposo de la base local (SQLCipher o campo a campo).
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (ahora también del background fetch y
+  del plugin SecureStore).
+- Escáner de cámara (`expo-camera`) para el QR.
+
+## HITO 52 — Escáner QR de cámara para el check-in: COMPLETADO
+
+### Estado del entorno (ejecución HITO 52)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- Esta sesión arrancó desde `main` (`9687a8e`) sin el trabajo remoto y produjo
+  un commit local de RLS que **duplicaba** el HITO 1 ya hecho. Se detectó al
+  pushear (la rama remota iba 54 commits adelante). Ese commit **no se empujó**;
+  quedó guardado en la rama local `local/rls-duplicate-2026-12-23` y la rama de
+  trabajo se recreó en el tip real (`0390191`). No se reescribió ni se perdió
+  nada del trabajo remoto.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- PostgreSQL 17 nativo disponible: se corrieron **también** las suites que este
+  entorno suele saltar.
+- Baseline antes de tocar código: `test:logic` 39 suites / **556** tests;
+  `test:rls` (PGlite) **109/109**; `test:rls:pg` **PASS**; `test:sync:pg`
+  **66/66**; `tsc --noEmit` OK.
+
+### Problema (verificado, no supuesto)
+
+`QrCheckin` solo aceptaba el token tecleado a mano. En la puerta del evento eso
+es lento y propenso a errores: el operario debe transcribir `QR-<uuid>`. El
+pendiente “escáner de cámara” llevaba abierto desde el HITO 40.
+
+### Decisión de diseño
+
+- `src/logistics/qrPayload.ts` (nuevo, puro, sin RN ni red):
+  - `extractQrToken(raw)`: acepta token pelado, `eventops://checkin/<token>`,
+    URL con `/checkin|qr|p/<token>` o `?token|qr|code=`, y JSON
+    `{token|qr_token|code|id}` (incluido JSON anidado como string). Recorta,
+    decodifica percent-encoding, rechaza payloads >512 chars y tokens fuera de
+    un charset conservador (sin espacios ni controles). **Nunca lanza**: un QR
+    roto se descarta.
+  - `createScanGate({cooldownMs, now})`: la cámara emite varios frames por
+    segundo; la compuerta ignora el mismo token dentro del cooldown (1.5 s) y
+    deja pasar uno distinto de inmediato (el operario escanea al siguiente).
+- `src/providers/QrScannerView.tsx` (nuevo): `expo-camera` se carga con
+  `require` perezoso; en web, Jest o un build sin el módulo compilado muestra
+  “Cámara no disponible” y el ingreso manual sigue funcionando. Pide permiso,
+  escanea **solo QR**, valida con `extractQrToken`, filtra con la compuerta y
+  deja de emitir mientras `active=false` (check-in en curso).
+- `src/providers/QrCheckin.tsx`: botón “Escanear QR” que monta/desmonta la
+  cámara; el escaneo llena el campo y dispara el mismo camino offline-first
+  (`repo.checkInProviderByQr` → WatermelonDB → sync). Se agregó `busyRef` para
+  que dos escaneos en el mismo frame no adelanten dos estados.
+- `app.json`: plugin `expo-camera` con `cameraPermission` propio,
+  `microphonePermission: false` y `recordAudioAndroid: false` (no se pide
+  micrófono ni RECORD_AUDIO).
+- `package.json`: dep `expo-camera ~14.1.3` (versión que resuelve `expo install`
+  para SDK 50); tests nuevos en `test:logic`.
+
+### Archivos
+
+- `src/logistics/qrPayload.ts` (nuevo).
+- `src/providers/QrScannerView.tsx` (nuevo).
+- `src/providers/QrCheckin.tsx`.
+- `app.json`, `package.json`, `package-lock.json`.
+- `__tests__/qrPayload.test.ts` (nuevo, 16), `__tests__/qrScanner.test.ts`
+  (nuevo, 10).
+
+### Verificación ejecutada
+
+- `npx jest __tests__/qrPayload.test.ts __tests__/qrScanner.test.ts` → **26/26**.
+- `npm run test:logic` → 41 suites, **582** tests (antes 39/556; +26), 0 fallos.
+- `npx tsc --noEmit` → OK.
+- `npx expo config --type public` → parsea OK; incluye `cameraPermission`.
+- `npm run test:rls` (PGlite) → **109/109** (sin cambios de SQL, regresión).
+- `npm run test:rls:pg` (PostgreSQL 17 real) → **PASS**; `npm run test:sync:pg`
+  → **66/66** (baseline de esta ejecución, antes del cambio).
+
+### Control negativo
+
+- Anular la compuerta (`if (false) return false`) hace fallar exactamente
+  «acepta el primer valor y rechaza el mismo dentro del cooldown» (15/16).
+  Restaurado; 16/16.
+
+### Límites honestos
+
+- **No se probó con cámara real**: este entorno no tiene dispositivo ni cámara.
+  Lo verificado es el parseo del payload, la compuerta anti-duplicado, el
+  contrato del componente (módulo perezoso, solo QR, permiso, `active`) y la
+  configuración declarada. El escaneo físico requiere dev build/prebuild.
+- `expo-camera` no existe en Expo Go para SDK 50 con módulos nuevos: sin dev
+  build, el botón muestra el aviso y queda el ingreso manual.
+- No se validó el QR contra el `qr_token` remoto en este hito: la búsqueda
+  sigue siendo local (`findProviderByQrToken`) y el resultado se sincroniza
+  después, igual que el ingreso manual.
+
+### Pendientes (actualizados)
+
+- Cifrado en reposo de la base local (SQLCipher o campo a campo) — el pendiente
+  de seguridad de mayor peso; requiere decidir alcance (modelo/repositorio vs
+  adaptador) porque los campos cifrados también viajan por el sync.
+- Supabase staging: aplicar `0003..0015` y correr allí `test:rls:pg`,
+  `test:sync:pg`, `test:lww` + HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+- Verificación en dispositivo/dev build (background fetch, SecureStore y ahora
+  la cámara).
+
+## HITO 53 — Preflight de rama y línea base verde verificada: COMPLETADO
+
+### Problema
+
+Tercera sesión que arranca en `main` (`9687a8e`), que está congelado 54 commits
+atrás del trabajo real. Esta ejecución repitió el HITO 1 (RLS) desde cero:
+migración `0003`, stub local de Supabase, 54 verificaciones con `SET ROLE` +
+claims y un runner que levanta PostgreSQL efímero. Todo eso **ya existía** en
+`openhands/eventops-sync-hardening` (HITO 1 del historial, hoy 109 checks en
+PGlite + suite real en PG 17). El commit duplicado **no se empujó**: quedó en la
+rama local `local/rls-duplicate-2026-12-23-hito1` y la rama de trabajo se recreó
+en el tip real (`dbb3e6c`). Nada del trabajo remoto se reescribió ni se perdió.
+
+La causa no es desconocer el estado (está escrito en este archivo y en memoria):
+es que `git clone` deja HEAD en `main` y el trabajo se empieza antes de mirar.
+
+### Decisión
+
+Convertir el aviso en un chequeo ejecutable en vez de otra nota: `preflight`
+compara el HEAD local con `origin/openhands/eventops-sync-hardening` y **bloquea**
+si el clon está atrás/divergido o si se está parado en `main`/`master`.
+
+### Archivos
+
+- `scripts/preflight-branch.mjs` (nuevo): función pura `decide()` + CLI.
+  Sin dependencias, no escribe nada; ante falta de red, de repo git o de rama
+  remota sale 0 con aviso (nunca bloquea por un entorno raro).
+- `package.json`: script `preflight`.
+
+### Verificación ejecutada
+
+- `node scripts/preflight-branch.mjs --self-test` → **9/9** (tabla de decisión:
+  main/master bloquean, rama alineada/adelantada/divergida, sin red, sin remoto,
+  sin repo, rama propia basada en el tip).
+- `npm run preflight` sobre la rama real → `OK: HEAD coincide con
+  origin/openhands/eventops-sync-hardening (dbb3e6c)`.
+- Línea base del entorno recuperado (todo ejecutado, PostgreSQL 17 nativo):
+  - `npx tsc --noEmit` → OK.
+  - `npm run test:logic` → **41 suites / 582 tests**, 0 fallos.
+  - `npm run test:rls` (PGlite) → **109/109**.
+  - `npm run test:rls:pg` (PG 17 real, rol no superusuario) → **PASS**.
+  - `npm run test:lww` → **28/28**.
+  - `npm run test:sync:pg` → **66 passed, 0 failed**.
+
+### Control negativo
+
+Sobre la rama duplicada, el mismo comando bloquea:
+`[preflight] BLOCK: HEAD (1fc9494) no contiene a origin/openhands/...
+(dbb3e6c)` y sale 1. Es decir, con este chequeo el HITO 1 de esta sesión no se
+habría escrito.
+
+### Límites honestos
+
+- El preflight no evita el clon shallow ni cambia la rama por sí solo: detecta y
+  explica. La corrección sigue siendo `git fetch` + recrear la rama en el tip.
+- Solo compara contra `openhands/eventops-sync-hardening`; si algún día el
+  trabajo se mueve de rama, hay que actualizar `WORK_BRANCH` (una constante).
+- Los gates se corrieron con PostgreSQL 17 local; no se validó Supabase staging
+  (sin credenciales) ni dispositivo/dev build (sin hardware).
+
+### Pendientes (actualizados, en orden)
+
+1. **Cifrado en reposo de la base local** (SQLCipher o campo a campo) — el
+   pendiente de seguridad de mayor peso; requiere decidir alcance
+   (modelo/repositorio vs adaptador) porque los campos cifrados viajan por sync.
+2. Supabase staging: aplicar `0003..0015`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+3. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara).
+
+## HITO 54 — Cifrado en reposo de la base local (campo a campo): COMPLETADO
+
+### Estado del entorno (ejecución HITO 54)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- El clon volvió a arrancar en `main` (`9687a8e`), 54 commits atrás. Se hizo
+  `git fetch origin refs/heads/openhands/eventops-sync-hardening` y se continuó
+  desde `c7bc10a` (HITO 53); `npm run preflight` → `OK: HEAD coincide` con la
+  rama remota. **No se duplicó trabajo ni se reescribió nada** (el preflight del
+  HITO 53 es justamente el que evita esa repetición).
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK.
+- Línea base antes de tocar código: `tsc --noEmit` OK, `test:logic` 41/582,
+  `test:rls` 109/109, `test:lww` 28/28. Este sandbox **no** trae PostgreSQL, así
+  que `test:rls:pg` y `test:sync:pg` no se ejecutaron (no se afirma nada de PG).
+
+### Problema (verificado, no supuesto)
+
+El pendiente de seguridad de mayor peso desde el HITO 20: WatermelonDB guarda
+la base local (SQLite en nativo, IndexedDB en web) **en claro**. Un backup del
+SO, `adb backup`, un teléfono sin bloqueo o un `root` leen nombres, teléfonos,
+dietas y venues sin fricción; RLS no protege nada de eso porque es el servidor.
+
+`SQLCipher` no es una opción con este stack: el adaptador SQLite de WatermelonDB
+no acepta clave ni expone apertura del archivo, y envolver el archivo tampoco
+sirve porque el adaptador es quien lo abre.
+
+### Decisión
+
+Cifrar en el borde de la capa de datos, no en la UI: **AES-256-GCM por columna**
+con sobre `enc1.<iv_b64url>.<ct_b64url>` (ct incluye el tag de 16 bytes), llave
+de 32 bytes en SecureStore y AAD = `<tabla>.<columna>`.
+
+- `src/db/fieldCrypto.ts` (nuevo, puro: sin RN ni WatermelonDB):
+  `createFieldCipher`, `seal/openColumnValue`, `sealRow/openRow`,
+  `SENSITIVE_COLUMNS`, registro del cifrador activo. Base64url y UTF-8 propios
+  (Hermes no garantiza `TextEncoder`/`atob`).
+- `src/db/encryptedField.ts` (nuevo): decorador que devuelve el descriptor como
+  `@field` (Babel legacy). Lee con `this.asModel._getRaw` y **abre**, escribe con
+  `_setRaw` y **sella**: el repositorio y la UI no cambian una línea. Si un dato
+  no se puede abrir (llave ausente/ajena), devuelve vacío y avisa una vez —
+  nunca muestra el sobre.
+- `src/db/keyStore.ts` (nuevo): llave hex en SecureStore (misma codificación de
+  clave que la sesión del HITO 50). Primer arranque → se genera con CSPRNG
+  (`expo-crypto.getRandomBytes`, fallback WebCrypto). Llave corrupta → `error`,
+  **no se rota** (rotar en silencio vuelve ilegible todo lo cifrado). Sin
+  SecureStore (web/Expo Go) → `unavailable` y se sigue en claro, avisando.
+- `src/db/sealExisting.ts` (nuevo): sellado único por instalación de las filas
+  que quedaron en claro en versiones anteriores (bandera
+  `@eventops/db-sealed-v1`; si alguna falla, no marca y reintenta).
+- `src/sync/mapping.ts`: los dos bordes. `remoteToLocal` **sella** lo que se
+  guarda; `localToRemote` **abre** lo que se sube (Postgres sigue en texto plano
+  y lo protege RLS). Un solo punto por sentido, así el push por lotes
+  (`pushBatch.toRemoteRows`) y `db/sync.ts` quedan cubiertos sin cambios.
+- `src/sync/syncErrors.ts`: causa nueva `crypto` (no reintentable) para "hay
+  datos cifrados y no se pueden abrir"; antes caía en `unknown` reintentable.
+- `app/_layout.tsx`: instala el cifrado al cargar el bundle y dispara el sellado
+  de lo viejo; `syncEngine.runSync` **espera** la decisión antes de sincronizar
+  (si no, el primer pull escribiría en claro).
+
+Columnas cifradas: `guests.full_name`, `guests.phone`, `guests.dietary`,
+`guests.invite_slug` (es una capacidad), `providers.phone`, `events.venue`,
+`audit_logs.diff` (contiene valores viejos). Quedan en claro a propósito:
+`providers.qr_token` (se busca por igualdad en el check-in; cifrarlo con un
+esquema no determinista rompe `findProviderByQrToken`), nombres de evento y de
+proveedor, títulos de timeline y conceptos de presupuesto (baja sensibilidad y
+se muestran/ordenan en listas).
+
+### Archivos
+
+- `src/db/fieldCrypto.ts`, `src/db/encryptedField.ts`, `src/db/keyStore.ts`,
+  `src/db/sealExisting.ts` (nuevos).
+- `src/db/models.ts` (7 columnas pasan a `@encryptedField`), `src/sync/mapping.ts`,
+  `src/sync/syncErrors.ts`, `src/sync/syncEngine.ts`, `src/lib/membersDeadLetter.ts`
+  (etiqueta de la causa nueva), `app/_layout.tsx`.
+- `package.json`/`package-lock.json`: dep `@noble/ciphers` (JS puro, auditada, sin
+  módulo nativo) y `expo-crypto` (CSPRNG del sistema). Tests nuevos en
+  `test:logic` y `test:sync:wm`.
+- `__tests__/fieldCrypto.test.ts` (nuevo, 27) y `__tests__/fieldEncryption.wm.test.ts`
+  (nuevo, 8); `__tests__/syncErrors.test.ts` +1.
+
+### Verificación ejecutada
+
+- `npx jest __tests__/fieldCrypto.test.ts` → **27/27**. Incluye contraste byte a
+  byte con `node:crypto` en ambos sentidos (el sobre es GCM estándar: IV 12 B,
+  tag 16 B, AAD), alteración de un byte, IV ajeno, llave ajena, sobre movido de
+  tabla/columna, sobres malformados y ausencia de llave.
+- `npx jest __tests__/fieldEncryption.wm.test.ts --forceExit` → **8/8** con
+  WatermelonDB real: `_raw` sellado (un `JSON.stringify(_raw)` no contiene el
+  teléfono ni el nombre), lectura por propiedad en claro, pull sellado, push en
+  claro por el camino real (`toRemoteRows`), llave ajena → UI vacía + push
+  `crypto`, sin llave → claro, `qr_token` sigue buscable, sellado de filas viejas
+  con reloj LWW y `created_at` intactos.
+- `npm run test:logic` → **42 suites / 610 tests**, 0 fallos (antes 41/582).
+- `npm run test:sync:wm` → **8 suites / 77 tests**, 0 fallos (antes 7/69).
+- `npm run test:rls` → **109/109**; `npm run test:lww` → **28/28** (sin cambios de
+  SQL, regresión de que el esquema sigue aplicándose).
+- `npx tsc --noEmit` → OK; `npx tsc -p tsconfig.sync-test.json` → OK;
+  `npx expo config --type public` → parsea OK.
+
+### Control negativo
+
+1. Anular el sellado (`sealColumnValue` → `return value`): fallan **7 de 8** tests
+   de `fieldEncryption.wm` (at rest, pull, push, llave ajena, check-in, sellado
+   viejo, `remoteToLocal`). Restaurado; 8/8.
+2. Quitar la apertura en `localToRemote` (`const plain = row`): fallan
+   exactamente los 2 tests del borde de push (texto plano y fallo cerrado).
+   Restaurado; 8/8.
+
+### Límites honestos
+
+- **No se probó en dispositivo.** La llave se guarda en SecureStore y el cifrado
+  usa `expo-crypto`; ambos requieren dev build (Expo Go no incluye el módulo).
+  Lo verificado es el contrato del cifrador, del decorador, del sellado y de los
+  bordes de sync con WatermelonDB real y un SecureStore inyectado; el Keychain
+  físico no corre en este entorno.
+- El AAD ata el sobre a **tabla y columna**, no a la fila: mover el teléfono
+  cifrado de un invitado a otro invitado de la misma tabla no se detecta. Se
+  prefirió esto a atar al `id` porque el `id` no siempre existe en el instante
+  del sellado y una re-clave implícita volvería ilegibles filas válidas.
+- En **web** y **Expo Go** no hay SecureStore: no hay cifrado y se avisa. La
+  llave es **por dispositivo**, no por usuario; el aislamiento entre inquilinos
+  sigue siendo el del HITO 44 (purga al cambiar de usuario).
+- Perder la llave (desinstalar sin backup del Keystore, restaurar en otro equipo)
+  vuelve ilegibles los datos locales: es el precio del cifrado. El servidor
+  conserva la verdad y un pull completo los recupera; se falla cerrado mientras
+  tanto (no se sube basura).
+- La **cola de reintentos** (`@eventops/retry-queue`) y el outbox de miembros
+  siguen guardando payloads en AsyncStorage **en claro**: un push fallido deja
+  PII ahí. Es el siguiente agujero de la misma familia.
+- El sellado inicial recorre las tablas con `update()`, así que esas filas se
+  vuelven a empujar una vez (valores idénticos, `last_write_at` intacto).
+
+### Pendientes (actualizados, en orden)
+
+1. Cifrar también los payloads de la cola de reintentos / outbox (sellado al
+   encolar en `pushAll.ts` y apertura en `retryDrain`), con el mismo esquema y
+   compatibilidad con colas ya existentes en claro.
+2. Supabase staging: aplicar `0003..0015`, correr allí `test:rls:pg`,
+   `test:sync:pg`, `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+3. Verificación en dispositivo/dev build (background fetch, SecureStore,
+   cámara y ahora el cifrado en reposo).
+
+## HITO 55 — La cola de salida queda CIFRADA en reposo: COMPLETADO
+
+### Estado del entorno (ejecución HITO 55)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+  No hubo bloqueo de preparación, así que no se informó `ENVIRONMENT_BLOCKED`.
+- El clon arrancó en `main` (`9687a8e`); `git fetch` de
+  `refs/heads/openhands/eventops-sync-hardening` → se continuó sobre `192d4c5`
+  (HITO 54). Rama de trabajo: `openhands/eventops-sync-hardening`. No se creó
+  otra rama ni se reescribió trabajo previo.
+- `node_modules` no existía: una sola instalación acotada,
+  `timeout 300s npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps`
+  → `EXIT=0`.
+- Línea base (según cierre del HITO 54 y re-verificada en las suites tocadas):
+  `test:logic` 42/610, `test:sync:wm` 8/77, `test:rls` 109/109, `test:lww`
+  28/28, `tsc --noEmit` OK. Este sandbox **no** trae PostgreSQL: `test:rls:pg` y
+  `test:sync:pg` no se ejecutaron y no se afirma nada de PG.
+- Alcance de la ejecución: **un solo hito principal** (el pendiente #1 del
+  HITO 54, primera mitad: la cola de reintentos). El outbox de miembros se
+  difiere con motivo (ver «Límites honestos»).
+
+### Problema (verificado contra el código real)
+
+`src/sync/RetryQueue.ts` leía y escribía la cola con
+`JSON.parse/stringify` directo sobre AsyncStorage. Un push que falla por red
+encola la **fila completa** (`RetryRecord.payload`) para reintentarla después:
+nombre, teléfono, dieta y `invite_slug` de los invitados, `providers.phone`,
+`events.venue` y `audit_logs.diff`. El HITO 54 selló esas columnas dentro de
+WatermelonDB, pero al pasar por `localToRemote` van en claro y **quedaban en
+claro en el disco**: el cifrado de la base no cubría la cola. La cuarentena
+(`@eventops/retry-dead-letter`) guardaba el mismo payload con la misma suerte.
+
+### Decisión
+
+Sellar el **payload entero** (no columna a columna) en el borde de
+AsyncStorage, con el mismo esquema del HITO 54 (AES-256-GCM, `enc1.*`, llave por
+dispositivo). La cola no necesita ser consultable: basta con abrirla al drenar.
+
+- `src/sync/queueCrypto.ts` (nuevo, sin RN ni WatermelonDB):
+  `sealPayload(table, payload)` reemplaza el payload por el marcador de una sola
+  clave `{ __eventops_sealed: 'enc1.…' }`; `openPayload(table, payload)` lo
+  devuelve y, si no puede abrirlo, devuelve `{ payload, locked: true, error }`
+  conservando el texto cifrado (nunca devuelve el sobre como si fuera el dato).
+  AAD = `aadFor(table, 'payload')`: un payload de `guests` no se abre como
+  `events`. Idempotente (un payload ya sellado no se vuelve a sellar) y
+  identidad sin llave instalada (mocks/web/Expo Go), igual que el resto.
+- `src/sync/RetryQueue.ts`: **solo** `readList`/`writeList` cambian. Se sella al
+  escribir y se abre al leer, así que dedupe, orden padre→hijo, drenaje,
+  cuarentena y UI siguen viendo el payload en claro, sin modificarse. El flag
+  `payloadLocked` es derivado y no se persiste. El lector ahora también rechaza
+  un JSON que no sea un array (antes se devolvía tal cual).
+- `src/sync/retryDrain.ts`: `RetryRecord.payloadLocked` y contador
+  `result.locked`. Un registro bloqueado **no se intenta**: reintentarlo
+  gastaría los 16 intentos para volver a fallar y, peor, subiría un sobre al
+  servidor. Va a cuarentena con un `FieldCryptoError('NO_KEY')` visible y el
+  texto cifrado intacto.
+- `src/sync/sharedLoop.ts`: `console.warn` específico cuando `locked > 0`
+  («payload cifrado ilegible»), separado del aviso de dead-letter y del estado
+  genérico `offline` (hallazgo #10 del diagnóstico).
+- `src/sync/SyncSemaphore.tsx`: la fila de cuarentena agrega «· cifrado
+  ilegible» cuando corresponde. Ya no mostraba el payload, así que el marcador
+  nunca se renderiza como dato.
+- `package.json`: `test:logic` incluye `__tests__/queueAtRest.test.ts` (CI ya
+  corre `npm run test:logic`).
+
+### Compatibilidad
+
+Una cola escrita antes de este hito es JSON plano: el lector la distingue por
+forma (el sobre es el marcador de una sola clave) y la devuelve intacta. La
+primera escritura posterior la migra; no hay migración explícita ni pérdida.
+
+### Archivos
+
+- `src/sync/queueCrypto.ts` (nuevo).
+- `src/sync/RetryQueue.ts`, `src/sync/retryDrain.ts`, `src/sync/sharedLoop.ts`,
+  `src/sync/SyncSemaphore.tsx` + `__tests__/queueAtRest.test.ts` (nuevo, 16) +
+  `package.json`.
+
+### Verificación ejecutada
+
+- `npx jest __tests__/queueAtRest.test.ts` → **16/16**. Con el valor real de
+  AsyncStorage: la PII no aparece en la cola ni en la cuarentena (`enc1.`
+  presente); ida y vuelta por disco y drenaje sube texto plano; cola heredada
+  legible y re-sellada al escribir; `soft-delete` con `{ id }` sigue drenando el
+  id correcto; llave ajena → no se sube nada, `locked: 1`, cuarentena cifrada y
+  reencolable al volver la llave; sin llave → `payloadLocked`; AAD de tabla.
+- `npm run test:logic` → **43 suites / 626 tests**, 0 fallos (antes 42/610).
+- `npm run test:sync:wm` → **8 suites / 77 tests**, 0 fallos (sin cambios).
+- `npm run test:rls` → **109/109**; `npm run test:lww` → **28/28** (no hay SQL
+  nuevo; regresión de que las migraciones siguen aplicándose).
+- `npx tsc --noEmit` → OK; `npx tsc -p tsconfig.sync-test.json` → OK.
+
+### Controles negativos
+
+1. `sealPayload` → `return payload`: fallan **9 de 16** (sobre, AAD, PII en
+   cola, cuarentena, re-sellado, soft-delete, llave ajena, sin llave,
+   reencolado). Restaurado; 16/16.
+2. Ignorar `payloadLocked` en el drenaje (`if (false && …)`): fallan
+   exactamente los **3** tests de fallo cerrado. Restaurado; 16/16.
+
+### Límites honestos
+
+- **El outbox de miembros (`@eventops/members-outbox`) sigue en claro a
+  propósito.** Sus entradas son `eventId`, `userId` (UUID), rol y momento de
+  encolado: identificadores, no PII directa, y a diferencia de la cola son la
+  ÚNICA copia de la intención del usuario. `parseMemberOps` devuelve `[]` ante
+  datos ilegibles, así que sellarlo haría que un fallo de descifrado pareciera
+  «no hay nada pendiente» y la siguiente escritura borraría las intenciones
+  cifradas. Hacerlo bien exige preservar el blob cifrado en cuarentena y
+  exponerlo en la UI: es un hito propio, no un cambio de borde.
+- Sigue sin probarse en dispositivo: sin SecureStore real no hay llave y la cola
+  va en claro (se avisa). Lo verificado es el contrato con el AsyncStorage real
+  y un cifrador inyectado.
+- El AAD ata el payload a la **tabla**, no a la fila ni al usuario: mover el
+  payload de un invitado a otro invitado de la misma tabla no se detecta.
+- La metadata (`table`, `op`, ids de entrada) queda visible; no es PII. Un
+  atacante con acceso al disco ve cuántos cambios hay y de qué tabla.
+- Si se pierde la llave, los payloads en cuarentena son ilegibles: se conservan
+  (no se descartan) y se pueden reencolar cuando la llave vuelva; el servidor
+  sigue siendo la verdad para lo ya subido.
+
+### Pendientes (actualizados, en orden)
+
+1. Outbox de miembros cifrado **sin** pérdida de intenciones: blob cifrado en
+   cuarentena + estado «bloqueado» visible en el panel (ver arriba).
+2. Supabase staging: aplicar `0003..0015`, correr allí `test:rls:pg`,
+   `test:sync:pg`, `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`.
+3. Verificación en dispositivo/dev build (background fetch, SecureStore,
+   cámara y cifrado en reposo de base + cola).
+
+
+## HITO 56 — Outbox de colaboradores cifrado y recuperable: IMPLEMENTADO
+
+### Problema verificado
+
+Después del HITO 55, la cola general de sincronización ya protegía el payload completo, pero el outbox offline de colaboradores seguía guardando en AsyncStorage el snapshot con eventId, userId, rol, operación, tiempo y motivo de cuarentena en JSON plano. La lectura anterior trataba un snapshot inválido como una lista vacía. Aplicar ese comportamiento a un blob cifrado sin llave habría permitido borrar silenciosamente la única copia de una intención pendiente al guardar una cola vacía.
+
+### Decisión
+
+Cerrar el hueco usando el mismo cifrador AES-256-GCM y el helper de cola existente, sin crear una segunda implementación criptográfica.
+
+- Se cifran los snapshots completos de la cola activa y de la cuarentena con el contexto AAD event_members.payload.
+- Se detecta y conserva la compatibilidad con snapshots heredados en JSON plano. Cuando la clave local está activa, la siguiente escritura los migra al sobre cifrado.
+- Una clave ausente, equivocada, un sobre alterado o un snapshot corrupto no se convierten en cero operaciones. La lectura devuelve error controlado; el estado de UI expone locked/corrupt y el conteo queda null.
+- Antes de escribir se lee y valida el contenido previo. Si está bloqueado, corrupto o falla la lectura, no se reemplaza.
+- Antes del drenaje remoto se exige que tanto el outbox activo como la cuarentena sean legibles. Se impide subir operaciones cuando alguna cola local no puede abrirse.
+- Los rechazos permanentes se persisten primero en cuarentena y luego se actualiza la cola activa, reduciendo el riesgo de perder la única copia de un cambio.
+- El panel muestra estado de cifrado disponible/no disponible, aviso de cola heredada, contador pendiente y advertencias separadas para outbox y cuarentena bloqueados.
+
+### Archivos
+
+- src/lib/membersOutbox.ts: snapshots cifrados, estado de almacenamiento, error tipado y escrituras protegidas contra sobrescritura.
+- src/lib/membersClient.ts: guard de legibilidad antes de cualquier drenaje y persistencia de cuarentena antes de actualizar la cola activa.
+- src/live/LiveMembersPanel.tsx: estados y avisos visibles para datos bloqueados, legacy y entornos sin clave.
+- __tests__/membersOutbox.test.ts: pruebas de cifrado de ambas colas, lectura/reescritura legacy, ausencia de clave, clave ajena, cuarentena bloqueada y blob corrupto.
+
+### Verificación
+
+- Se agregaron seis escenarios de regresión al test de outbox.
+- Los snapshots cifrados no exponen eventId/userId en el JSON de AsyncStorage; con la clave correcta se recuperan sin alterar operaciones ni motivos.
+- Una clave ausente/ajena o un blob corrupto se reporta como no disponible y las escrituras conservan exactamente el contenido almacenado.
+- La cuarentena bloqueada detiene el guard de drenaje aunque la cola activa sea legible.
+- La verificación de CI de este hito se registra en el PR cuando finalice la ejecución correspondiente.
+
+### Refuerzo de conectividad posterior a la revisión estática
+
+La revisión previa a probar Android encontró que `SyncSemaphore` escuchaba NetInfo, pero el drenaje compartido solo procesaba la cola general de sincronización. El outbox `event_members` se drenaba al abrir o recargar su panel, no al recuperar conectividad. Se integró `flushMembersOutbox()` al `sharedLoop`: ahora se intenta al arrancar, al reconectar y en el ciclo periódico, después de comprobar el cifrado local. Se omite sin sesión autenticada para no convertir un cierre de sesión en un rechazo RLS permanente. El panel espera `storageReady`/`storageError` de `LiveProvider` antes de leer la cola, evitando una falsa advertencia de clave ausente mientras SecureStore inicializa.
+
+### Límites honestos
+
+- Si el entorno no ha inicializado un FieldCipher (por ejemplo, tests, web o Expo Go), el helper existente funciona en modo identidad: se conserva compatibilidad, pero los datos nuevos permanecen en claro. El panel lo advierte; no se afirma que esos entornos cifren.
+- Si se pierde la clave original, el contenido autenticado no puede descifrarse con otra clave. Se conserva el blob para recuperación posterior con la clave original; no se puede reconstruir a partir del ciphertext.
+- La recuperación de SecureStore/keystore y el ciclo de restauración de clave todavía requieren prueba en un Android físico/dev build.
+- No se aplicaron cambios de esquema ni migraciones remotas de Supabase.
+

@@ -29,7 +29,3 @@ export function openWhatsApp(phone: string, text: string) {
 export function openTelegram(phone: string, text: string) {
   return Linking.openURL(`tg://msg?to=${encodeURIComponent(phone)}&text=${encodeURIComponent(text)}`);
 }
-
-export function inviteSlug(fullName: string) {
-  return fullName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-');
-}

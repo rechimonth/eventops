@@ -12,14 +12,27 @@
         "expo-contacts",
         { "contactsPermission": "Lee tus contactos para seleccionar invitados." }
       ],
-      "sentry-expo"
+      "@morrowdigital/watermelondb-expo-plugin",
+      "sentry-expo",
+      "expo-secure-store",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Escanea el QR del proveedor para el check-in del evento.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ]
     ],
+    "ios": {
+      "infoPlist": {
+        "UIBackgroundModes": ["fetch"]
+      }
+    },
     "android": {
       "package": "com.eventops.app",
-      "permissions": ["READ_CONTACTS"]
+      "permissions": ["READ_CONTACTS", "RECEIVE_BOOT_COMPLETED"]
     },
-    "extra": {
-      "eas": { "projectId": "00000000-0000-0000-0000-000000000000" }
-    }
+    "extra": {}
   }
 }

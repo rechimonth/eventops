@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useMemo, useState } from 'react';
 import { MOCK_GUESTS, MOCK_PROVIDERS, MOCK_GANTT, MOCK_BUDGET, MockGuest, MockProvider } from './mockData';
 import type { TNode } from '../logistics/gantt';
+import { nextProviderStatus } from '../logistics/dispatch';
 
 // FASE 8: MockProvider — inyección de dependencias.
 // Si EXPO_PUBLIC_USE_MOCKS === 'true', las pantallas leen de aquí y NUNCA
@@ -18,8 +19,6 @@ interface MockDB {
 
 const Ctx = createContext<MockDB | null>(null);
 
-const FLOW = ['pending', 'confirmed', 'in_transit', 'at_door', 'load_in', 'live', 'load_out', 'done'];
-
 export function MockProvider({ children }: { children: React.ReactNode }) {
   const [guests, setGuests] = useState<MockGuest[]>(MOCK_GUESTS);
   const [providers, setProviders] = useState<MockProvider[]>(MOCK_PROVIDERS);
@@ -36,8 +35,7 @@ export function MockProvider({ children }: { children: React.ReactNode }) {
     advanceProvider: (providerId) =>
       setProviders((ps) => ps.map((p) => {
         if (p.id !== providerId) return p;
-        const next = FLOW[Math.min(FLOW.indexOf(p.status) + 1, FLOW.length - 1)];
-        return { ...p, status: next };
+        return { ...p, status: nextProviderStatus(p.status) };
       })),
   }), [guests, providers]);
 

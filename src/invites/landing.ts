@@ -15,7 +15,7 @@ export function escapeHtml(s: string) {
 function safeHttpsUrl(u: string) {
   try {
     const p = new URL(u);
-    return p.protocol === 'https:' ? u : '#';
+    return p.protocol === 'https:' ? p.href : '#';
   } catch {
     return '#';
   }
@@ -31,11 +31,22 @@ export function landingHtml(opts: {
   const dressCode = escapeHtml(raw.dressCode);
   const cbu = escapeHtml(raw.cbu);
   const alias = escapeHtml(raw.alias);
-  const slug = escapeHtml(raw.slug);
-  const mapsUrl = safeHttpsUrl(raw.mapsUrl);
-  const rsvpEndpoint = safeHttpsUrl(raw.rsvpEndpoint);
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(raw.dateISO)) throw new RangeError('dateISO inválida (ISO 8601)');
-  const dateISO = raw.dateISO;
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(raw.slug)) {
+    throw new RangeError('slug inválido');
+  }
+  const mapsUrl = escapeHtml(safeHttpsUrl(raw.mapsUrl));
+  // Los valores interpolados dentro de JavaScript se serializan como literales
+  // JSON, no como texto HTML: HTML entities no protegen el contexto <script>.
+  const rsvpEndpointLiteral = JSON.stringify(safeHttpsUrl(raw.rsvpEndpoint));
+  const slugLiteral = JSON.stringify(raw.slug);
+  const parsedDate = new Date(raw.dateISO);
+  if (
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(raw.dateISO) ||
+    Number.isNaN(parsedDate.getTime())
+  ) {
+    throw new RangeError('dateISO inválida (ISO 8601)');
+  }
+  const dateLiteral = JSON.stringify(parsedDate.toISOString());
   return `<!doctype html><html lang="es"><head><meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>${couple} — Te invitamos</title>
@@ -53,12 +64,12 @@ export function landingHtml(opts: {
 <button class="btn" style="background:#888" onclick="rsvp('declined')">No puedo 😢</button>
 <p><input id="diet" placeholder="Alergias / dieta (ej. celíaco)" style="padding:8px;width:80%"/></p>
 <h3>Álbum compartido</h3><input type="file" accept="image/*" onchange="up(this)"/></div>
-<script>const T=new Date("${dateISO}").getTime();
+<script>const T=new Date(${dateLiteral}).getTime();
 setInterval(()=>{const d=T-Date.now();if(d<0){cd.textContent="¡Hoy es el día!";return}
 const h=Math.floor(d/36e5),m=Math.floor(d%36e5/6e4),s=Math.floor(d%6e4/1e3);
 cd.textContent=Math.floor(h/24)+"d "+(h%24)+"h "+m+"m "+s+"s"},1000);
-async function rsvp(st){const r=await fetch("${rsvpEndpoint}",{method:"POST",headers:{"Content-Type":"application/json"},
-body:JSON.stringify({slug:"${slug}",status:st,dietary:document.getElementById("diet").value})});alert(r.ok?"¡Gracias!":"No se pudo confirmar, reintenta")}
+async function rsvp(st){const r=await fetch(${rsvpEndpointLiteral},{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify({slug:${slugLiteral},status:st,dietary:document.getElementById("diet").value})});alert(r.ok?"¡Gracias!":"No se pudo confirmar, reintenta")}
 async function up(i){alert("Foto lista para subir: "+i.files[0].name+" (conectar Supabase Storage)")}</script>
 </body></html>`;
 }

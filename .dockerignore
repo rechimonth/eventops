@@ -1,0 +1,13 @@
+.git
+.github
+.openhands
+node_modules
+dist
+.expo
+coverage
+.env
+.env.*
+!.env.example
+*.log
+*.keystore
+*.jks

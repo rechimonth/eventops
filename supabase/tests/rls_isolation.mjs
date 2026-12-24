@@ -1,0 +1,1061 @@
+// RLS isolation tests for EventOps (HITO 1).
+//
+// Runs real PostgreSQL (PGlite, WASM) with real roles and JWT claims:
+//   * anon          -> unauthenticated client
+//   * authenticated -> mobile client carrying a Supabase JWT (sub = user id)
+//   * service_role  -> backend only, BYPASSRLS (POST /rsvp path)
+//
+// The test applies schema.sql + migrations in order, seeds two independent
+// owners, then asserts cross-tenant reads/writes are blocked by RLS. It never
+// uses a superuser to prove isolation: every assertion runs under SET ROLE.
+//
+// Usage: npm run test:rls   (or: node supabase/tests/rls_isolation.mjs)
+
+import { PGlite } from '@electric-sql/pglite';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const repoRoot = join(here, '..', '..');
+const readSql = (rel) => readFileSync(join(repoRoot, rel), 'utf8');
+
+let passed = 0;
+let failed = 0;
+
+function ok(condition, name) {
+  if (condition) {
+    passed += 1;
+    console.log(`ok ${passed} - ${name}`);
+  } else {
+    failed += 1;
+    console.error(`not ok - ${name}`);
+  }
+}
+
+async function rejects(fn, name) {
+  try {
+    await fn();
+    failed += 1;
+    console.error(`not ok - ${name} (expected rejection, got success)`);
+  } catch {
+    passed += 1;
+    console.log(`ok ${passed} - ${name}`);
+  }
+}
+
+async function noAccess(fn, name) {
+  try {
+    const rows = await fn();
+    ok(rows.length === 0, `${name} (no rows)`);
+  } catch {
+    ok(true, `${name} (rejected)`);
+  }
+}
+
+// Denegación de RLS comprobada por código: un error ajeno (FK, sintaxis) no
+// debe contar como "aislamiento verificado".
+async function denied(fn, name) {
+  try {
+    await fn();
+    ok(false, `${name} (expected denial, got success)`);
+  } catch (e) {
+    ok(e?.code === '42501', `${name} (42501, got ${e?.code ?? e?.message})`);
+  }
+}
+
+const sameSet = (actual, expected) => {
+  const a = [...actual].sort().join('|');
+  const b = [...expected].sort().join('|');
+  return a === b;
+};
+
+const db = new PGlite();
+await db.waitReady;
+
+// Supabase-compatible auth emulation: auth.uid() reads the JWT claims GUC.
+await db.exec(`
+  do $$
+  begin
+    if not exists (select 1 from pg_roles where rolname = 'anon') then
+      create role anon nologin noinherit;
+    end if;
+    if not exists (select 1 from pg_roles where rolname = 'authenticated') then
+      create role authenticated nologin noinherit;
+    end if;
+    if not exists (select 1 from pg_roles where rolname = 'service_role') then
+      create role service_role nologin noinherit bypassrls;
+    end if;
+  end $$;
+
+  create schema if not exists auth;
+
+  create or replace function auth.uid()
+  returns uuid
+  language sql
+  stable
+  as $$
+    select (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')::uuid
+  $$;
+
+  -- HITO 33: replica de auth.jwt() de Supabase (claims completos del JWT).
+  create or replace function auth.jwt()
+  returns jsonb
+  language sql
+  stable
+  as $$
+    select coalesce(
+      nullif(current_setting('request.jwt.claim', true), ''),
+      nullif(current_setting('request.jwt.claims', true), ''),
+      '{}'
+    )::jsonb
+  $$;
+
+  grant usage on schema public to anon, authenticated, service_role;
+  grant usage on schema auth to anon, authenticated, service_role;
+  grant execute on function auth.uid() to anon, authenticated, service_role;
+  grant execute on function auth.jwt() to anon, authenticated, service_role;
+`);
+
+// Apply the project schema and every migration in order.
+await db.exec(readSql('supabase/schema.sql'));
+await db.exec(readSql('supabase/migrations/0002_soft_delete_lww.sql'));
+await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
+await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
+await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
+await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
+await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
+await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
+
+// HITO 18: filas previas a 0009 con slug nulo y con slug corto, para probar el
+// backfill de la migración (no solo el DEFAULT).
+const legacyOwner = randomUUID();
+const legacyEvent = randomUUID();
+const legacyNullGuest = randomUUID();
+const legacyShortGuest = randomUUID();
+await db.query(
+  `insert into public.events (id, owner_id, name, event_date) values ($1, $2, 'Legacy', now())`,
+  [legacyEvent, legacyOwner],
+);
+await db.query(
+  `insert into public.guests (id, event_id, full_name, invite_slug) values
+     ($1, $3, 'Legacy null', null),
+     ($2, $3, 'Legacy short', 'ana')`,
+  [legacyNullGuest, legacyShortGuest, legacyEvent],
+);
+await db.exec(readSql('supabase/migrations/0009_invite_slug_capability.sql'));
+
+// HITO 20: colaboradores por evento.
+await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
+
+// HITO 22: LWW aplicado en la base.
+await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
+await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
+
+// HITO 33: invitaciones para personas sin cuenta.
+await db.exec(readSql('supabase/migrations/0013_event_invitations.sql'));
+await db.exec(readSql('supabase/migrations/0014_provider_dependency_tenant_guard.sql'));
+
+// HITO 41: fila de auditoría anterior a 0015 (sin reloj de pull) para probar el
+// backfill: si la migración la fechara "ahora", un dispositivo nuevo perdería
+// toda la historia previa.
+const legacyAudit = randomUUID();
+await db.query(
+  `insert into public.audit_logs (id, event_id, actor, action, entity, entity_id, created_at)
+   values ($1, $2, 'legacy', 'INSERT', 'guests', 'g-legacy', '2020-01-02T03:04:05Z')`,
+  [legacyAudit, legacyEvent],
+);
+// HITO 41: la bitácora de auditoría se trae por pull (updated_at).
+await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
+await db.exec(readSql('supabase/migrations/0016_mercadopago_webhook_events.sql'));
+await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
+
+// HITO 63: simulate the legacy percentage-based database and verify 0018
+// converts 21 -> 0.21 and 10.5 -> 0.105 before enforcing fractional rates.
+await db.exec("alter table public.budget_items drop constraint if exists budget_items_tax_rate_fraction_check");
+await db.exec("alter table public.budget_items drop constraint if exists budget_items_tax_rate_check");
+await db.exec(
+  "alter table public.budget_items alter column tax_rate type numeric(7,2) using round(tax_rate * 100, 2)",
+);
+await db.exec("alter table public.budget_items alter column tax_rate set default 21.00");
+const taxEventId = randomUUID();
+const taxOwnerId = randomUUID();
+const tax21Id = randomUUID();
+const tax105Id = randomUUID();
+await db.query(
+  "insert into public.events(id, owner_id, name, event_date) values ($1, $2, 'VAT legacy test', now())",
+  [taxEventId, taxOwnerId],
+);
+await db.query(
+  `insert into public.budget_items(id, event_id, concept, amount, tax_rate)
+   values ($1, $3, 'VAT 21', 1000, 21), ($2, $3, 'VAT 10.5', 1000, 10.5)`,
+  [tax21Id, tax105Id, taxEventId],
+);
+await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
+await db.exec(readSql('supabase/migrations/0019_redact_audit_capabilities.sql'));
+  await db.exec(readSql('supabase/migrations/0020_backend_reliability.sql'));
+  await db.exec(readSql('supabase/migrations/0021_public_invitation_read.sql'));
+await db.exec(readSql('supabase/migrations/0020_backend_reliability.sql'));
+await db.exec(readSql('supabase/migrations/0021_public_invitation_read.sql'));
+const migratedTax21 = (await db.query(
+  'select tax_rate::text as value from public.budget_items where id = $1',
+  [tax21Id],
+)).rows[0].value;
+const migratedTax105 = (await db.query(
+  'select tax_rate::text as value from public.budget_items where id = $1',
+  [tax105Id],
+)).rows[0].value;
+ok(Number(migratedTax21) === 0.21, 'HITO 63: 0018 converts 21% to 0.21');
+ok(Number(migratedTax105) === 0.105, 'HITO 63: 0018 converts 10.5% to 0.105');
+
+const backfilled = (
+  await db.query(
+    `select extract(epoch from updated_at)::bigint as u, extract(epoch from created_at)::bigint as c
+       from public.audit_logs where id = $1`,
+    [legacyAudit],
+  )
+).rows;
+ok(backfilled[0].u === backfilled[0].c, 'HITO 41: 0015 backfills updated_at from created_at');
+
+async function as(role, userId, fn, email) {
+  await db.exec('reset role');
+  const claims = userId
+    ? JSON.stringify(email ? { sub: userId, role, email } : { sub: userId, role })
+    : '';
+  await db.query("select set_config('request.jwt.claims', $1, false)", [claims]);
+  await db.exec(`set role ${role}`);
+  try {
+    return await fn();
+  } finally {
+    await db.exec('reset role');
+    await db.query("select set_config('request.jwt.claims', '', false)");
+  }
+}
+
+const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
+
+const invitationReadPrivileges = (await db.query(
+  "select has_function_privilege('anon', 'public.guest_invitation_by_slug(text)', 'EXECUTE') as anon_exec, has_function_privilege('authenticated', 'public.guest_invitation_by_slug(text)', 'EXECUTE') as authenticated_exec, has_function_privilege('service_role', 'public.guest_invitation_by_slug(text)', 'EXECUTE') as service_exec"
+)).rows[0];
+ok(invitationReadPrivileges.anon_exec === false, 'HITO 66: anon cannot execute public invitation read RPC directly');
+ok(invitationReadPrivileges.authenticated_exec === false, 'HITO 66: authenticated cannot execute public invitation read RPC directly');
+ok(invitationReadPrivileges.service_exec === true, 'HITO 66: backend service_role can execute public invitation read RPC');
+
+
+const rateLimitPrivileges = (await db.query(
+  "select has_function_privilege('anon', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as anon_exec, has_function_privilege('authenticated', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as authenticated_exec, has_function_privilege('service_role', 'public.consume_api_rate_limit(text,integer,integer)', 'EXECUTE') as service_exec"
+)).rows[0];
+ok(rateLimitPrivileges.anon_exec === false, 'HITO 65: anon cannot execute shared rate limiter');
+ok(rateLimitPrivileges.authenticated_exec === false, 'HITO 65: authenticated cannot execute shared rate limiter');
+ok(rateLimitPrivileges.service_exec === true, 'HITO 65: service_role can execute shared rate limiter');
+
+const rateHash = 'a'.repeat(64);
+const firstRateHit = await as('service_role', null, () =>
+  rows('select * from public.consume_api_rate_limit($1, 2, 60)', [rateHash]));
+const secondRateHit = await as('service_role', null, () =>
+  rows('select * from public.consume_api_rate_limit($1, 2, 60)', [rateHash]));
+const thirdRateHit = await as('service_role', null, () =>
+  rows('select * from public.consume_api_rate_limit($1, 2, 60)', [rateHash]));
+ok(firstRateHit[0]?.allowed === true && Number(firstRateHit[0]?.remaining) === 1, 'HITO 65: shared limiter allows first request');
+ok(secondRateHit[0]?.allowed === true && Number(secondRateHit[0]?.remaining) === 0, 'HITO 65: shared limiter allows request at configured limit');
+ok(thirdRateHit[0]?.allowed === false && Number(thirdRateHit[0]?.remaining) === 0, 'HITO 65: shared limiter rejects request over configured limit');
+const healthCheck = await as('service_role', null, () => rows('select public.backend_healthcheck() as ready'));
+ok(healthCheck[0]?.ready === true, 'HITO 65: backend health RPC confirms database connectivity');
+
+// ---- Fixtures: two independent owners -------------------------------------
+const A = randomUUID();
+const B = randomUUID();
+const evA1 = randomUUID();
+const evA2 = randomUUID();
+const evB1 = randomUUID();
+const gA1 = randomUUID();
+const gB1 = randomUUID();
+const pA1 = randomUUID();
+const pB1 = randomUUID();
+const bA1 = randomUUID();
+const bB1 = randomUUID();
+const tA1 = randomUUID();
+const tB1 = randomUUID();
+
+await db.query(
+  `insert into public.events (id, owner_id, name, event_date, venue) values
+     ($1, $2, 'A1', '2027-04-10T18:00:00Z', 'Salón A'), ($3, $2, 'A2', now(), null), ($4, $5, 'B1', now(), 'Salón B')`,
+  [evA1, A, evA2, evB1, B],
+);
+await db.query(
+  `insert into public.guests (id, event_id, full_name, invite_slug, phone, dietary, table_id, rsvp_status) values
+     ($1, $2, 'Guest A', 'slug-a-1', '+54 11 5555 0101', 'sin gluten', 'M2', 'confirmed'),
+     ($3, $4, 'Guest B', 'slug-b-1', '+54 11 5555 0202', 'vegetariano', 'M1', 'pending')`,
+  [gA1, evA1, gB1, evB1],
+);
+await db.query(
+  `insert into public.providers (id, event_id, category, name, qr_token) values
+     ($1, $2, 'catering', 'Prov A', 'qr-a-1'), ($3, $4, 'catering', 'Prov B', 'qr-b-1')`,
+  [pA1, evA1, pB1, evB1],
+);
+await db.query(
+  `insert into public.budget_items (id, event_id, concept, amount) values
+     ($1, $2, 'Budget A', 100), ($3, $4, 'Budget B', 200)`,
+  [bA1, evA1, bB1, evB1],
+);
+await db.query(
+  `insert into public.timeline_nodes (id, event_id, title, starts_at, ends_at) values
+     ($1, $2, 'Timeline A', now(), now() + interval '1 hour'),
+     ($3, $4, 'Timeline B', now(), now() + interval '1 hour')`,
+  [tA1, evA1, tB1, evB1],
+);
+
+
+const publicInvitation = await as('service_role', null, () =>
+  rows('select * from public.guest_invitation_by_slug($1)', ['slug-a-1']));
+ok(publicInvitation.length === 1, 'HITO 66: a valid capability resolves exactly one public invitation');
+ok(
+  publicInvitation[0]?.guest_name === 'Guest A' &&
+    publicInvitation[0]?.event_name === 'A1' &&
+    new Date(publicInvitation[0]?.event_date).toISOString() === '2027-04-10T18:00:00.000Z' &&
+    publicInvitation[0]?.venue === 'Salón A' &&
+    publicInvitation[0]?.table_id === 'M2' &&
+    publicInvitation[0]?.rsvp_status === 'confirmed',
+  'HITO 66: public invitation returns event, guest, table and RSVP display fields',
+);
+ok(
+  Object.keys(publicInvitation[0] ?? {}).sort().join('|') ===
+    ['event_date', 'event_name', 'guest_name', 'rsvp_status', 'table_id', 'venue'].sort().join('|'),
+  'HITO 66: public invitation returns only the six allowlisted columns',
+);
+ok(
+  (await as('service_role', null, () =>
+    rows('select * from public.guest_invitation_by_slug($1)', ['unknown-capability']))).length === 0,
+  'HITO 66: an unknown capability returns no invitation',
+);
+ok(
+  (await as('service_role', null, () =>
+    rows('select * from public.guest_invitation_by_slug($1)', ['../slug-a-1']))).length === 0,
+  'HITO 66: malformed capability is rejected by the database function',
+);
+
+const guestAudit = (await db.query(
+  "select diff from public.audit_logs where entity = 'guests' and entity_id = $1 and action = 'INSERT' order by created_at desc limit 1",
+  [gA1],
+)).rows[0]?.diff;
+ok(
+  guestAudit?.new &&
+    !('full_name' in guestAudit.new) &&
+    !('phone' in guestAudit.new) &&
+    !('dietary' in guestAudit.new) &&
+    !('invite_slug' in guestAudit.new),
+  'HITO 64: guest audit diffs redact PII and RSVP capability slugs',
+);
+const providerAudit = (await db.query(
+  "select diff from public.audit_logs where entity = 'providers' and entity_id = $1 and action = 'INSERT' order by created_at desc limit 1",
+  [pA1],
+)).rows[0]?.diff;
+ok(
+  providerAudit?.new && !('qr_token' in providerAudit.new) && !('phone' in providerAudit.new),
+  'HITO 64: provider audit diffs redact QR capabilities and phone numbers',
+);
+
+// Los clientes no pueden ejecutar DELETE físico: deben crear tombstones.
+// Comprobamos el ACL como administrador para no dejar una transacción de prueba
+// abortada por el error esperado; el test PostgreSQL real ejecuta el DELETE
+// bajo SET ROLE y captura insufficient_privilege dentro de un bloque PL/pgSQL.
+const deletePrivileges = (
+  await db.query(`
+    select
+      has_table_privilege('authenticated', 'public.guests', 'DELETE') as guests,
+      has_table_privilege('authenticated', 'public.events', 'DELETE') as events
+  `)
+).rows[0];
+ok(deletePrivileges.guests === false, 'HITO 62: authenticated has no physical DELETE privilege on guests');
+ok(deletePrivileges.events === false, 'HITO 62: authenticated has no physical DELETE privilege on events');
+
+// ---- Owner A: reads only its own rows -------------------------------------
+ok(
+  sameSet((await as('authenticated', A, () => rows('select id from public.events'))).map((r) => r.id), [evA1, evA2]),
+  'A only reads its own events',
+);
+ok(
+  sameSet((await as('authenticated', A, () => rows('select id from public.guests'))).map((r) => r.id), [gA1]),
+  'A only reads its own guests',
+);
+ok(
+  sameSet((await as('authenticated', A, () => rows('select id from public.providers'))).map((r) => r.id), [pA1]),
+  'A only reads its own providers',
+);
+ok(
+  sameSet((await as('authenticated', A, () => rows('select id from public.budget_items'))).map((r) => r.id), [bA1]),
+  'A only reads its own budget items',
+);
+ok(
+  sameSet((await as('authenticated', A, () => rows('select id from public.timeline_nodes'))).map((r) => r.id), [tA1]),
+  'A only reads its own timeline nodes',
+);
+
+// ---- Owner B: symmetric isolation -----------------------------------------
+ok(
+  sameSet((await as('authenticated', B, () => rows('select id from public.events'))).map((r) => r.id), [evB1]),
+  'B only reads its own events',
+);
+ok(
+  sameSet((await as('authenticated', B, () => rows('select id from public.guests'))).map((r) => r.id), [gB1]),
+  'B only reads its own guests',
+);
+ok(
+  (await as('authenticated', B, () => rows('update public.events set name = $1 where id = $2 returning id', ['x', evA1]))).length === 0,
+  'B cannot update an event owned by A',
+);
+
+// ---- A cannot mutate B's rows ---------------------------------------------
+ok(
+  (await as('authenticated', A, () => rows('update public.events set name = $1 where id = $2 returning id', ['hacked', evB1]))).length === 0,
+  'A cannot update an event owned by B',
+);
+ok(deletePrivileges.events === false, 'A cannot hard-delete events owned by B (privilege revoked)');
+ok(
+  (await as('authenticated', A, () => rows('update public.guests set full_name = $1 where id = $2 returning id', ['x', gB1]))).length === 0,
+  'A cannot update a guest owned by B',
+);
+ok(deletePrivileges.guests === false, 'A cannot hard-delete guests owned by B (privilege revoked)');
+ok(
+  (await db.query("select has_table_privilege('authenticated', 'public.timeline_nodes', 'DELETE') as allowed")).rows[0].allowed === false,
+  'A cannot hard-delete timeline nodes owned by B (privilege revoked)',
+);
+
+// ---- A cannot attach new/edited rows to B's event -------------------------
+await rejects(
+  () => as('authenticated', A, () => rows(`insert into public.guests (event_id, full_name) values ($1, 'intruder')`, [evB1])),
+  'A cannot insert a guest into B event',
+);
+await rejects(
+  () => as('authenticated', A, () => rows(`insert into public.providers (event_id, category, name, qr_token) values ($1, 'c', 'n', 'qr-intruder')`, [evB1])),
+  'A cannot insert a provider into B event',
+);
+await rejects(
+  () => as('authenticated', A, () => rows('update public.guests set event_id = $1 where id = $2', [evB1, gA1])),
+  'A cannot move its own guest to B event',
+);
+await rejects(
+  () => as('authenticated', A, () => rows('update public.budget_items set event_id = $1 where id = $2', [evB1, bA1])),
+  'A cannot move its own budget item to B event',
+);
+
+// ---- 0005: timeline_nodes.provider_id no cruza de inquilino ----------------
+await rejects(
+  () => as('authenticated', A, () => rows(
+    `insert into public.timeline_nodes (event_id, provider_id, title, starts_at, ends_at)
+     values ($1, $2, 'intruder', now(), now())`, [evA1, pB1])),
+  'A cannot attach a timeline node to B provider',
+);
+await rejects(
+  () => as('authenticated', A, () => rows(
+    'update public.timeline_nodes set provider_id = $1 where id = $2', [pB1, tA1])),
+  'A cannot move its own timeline node to B provider',
+);
+ok(
+  (await as('authenticated', A, () => rows(
+    'update public.timeline_nodes set provider_id = $1 where id = $2 returning id', [pA1, tA1]))).length === 1,
+  'A can attach its own provider to its own timeline node',
+);
+
+// ---- 0014: providers.depends_on no cruza de inquilino ----------------------
+// Sin guard, A deja una referencia al provider de B: fuga latente para
+// cualquier join, bloqueo del borrado de B (FK NO ACTION) y oráculo de UUID.
+await denied(
+  () => as('authenticated', A, () => rows(
+    `insert into public.providers (event_id, category, name, qr_token, depends_on)
+     values ($1, 'audio', 'dep', 'qr-dep-cross', $2)`, [evA1, pB1])),
+  'A cannot create a provider depending on B provider',
+);
+await denied(
+  () => as('authenticated', A, () => rows(
+    'update public.providers set depends_on = $1 where id = $2', [pB1, pA1])),
+  'A cannot move its own provider dependency to B provider',
+);
+ok(
+  (await as('authenticated', A, () => rows(
+    `insert into public.providers (event_id, category, name, qr_token, depends_on)
+     values ($1, 'audio', 'dep-own', 'qr-dep-own', $2) returning id`, [evA1, pA1]))).length === 1,
+  'A can depend on its own provider',
+);
+ok(
+  (await as('authenticated', A, () => rows(
+    `insert into public.providers (event_id, category, name, qr_token, depends_on)
+     values ($1, 'audio', 'dep-null', 'qr-dep-null', null) returning id`, [evA1]))).length === 1,
+  'A can create a provider without dependency',
+);
+await rejects(
+  () => as('authenticated', A, () => rows('update public.events set owner_id = $1 where id = $2', [B, evA2])),
+  'A cannot hand its own event to B',
+);
+
+// ---- The legitimate owner can operate -------------------------------------
+const inserted = await as('authenticated', A, () =>
+  rows(`insert into public.guests (event_id, full_name) values ($1, 'new guest') returning id`, [evA1]),
+);
+ok(inserted.length === 1, 'A can insert a guest into its own event');
+const newGuestId = inserted[0]?.id;
+ok(
+  (await as('authenticated', A, () => rows('update public.guests set full_name = $1 where id = $2 returning id', ['renamed', newGuestId]))).length === 1,
+  'A can update its own guest',
+);
+ok(
+  (await as('authenticated', A, () => rows('update public.guests set is_deleted = true where id = $1 returning id', [newGuestId]))).length === 1,
+  'A can soft-delete its own guest',
+);
+const autoEvent = await as('authenticated', A, () =>
+  rows(`insert into public.events (name, event_date) values ('auto', now()) returning id, owner_id`),
+);
+ok(autoEvent.length === 1 && autoEvent[0].owner_id === A, 'event insert defaults owner_id to auth.uid()');
+
+// ---- Unauthenticated (anon) has no access ---------------------------------
+await noAccess(() => as('anon', null, () => rows('select id from public.guests')), 'anon cannot read guests');
+await noAccess(() => as('anon', null, () => rows('select id from public.events')), 'anon cannot read events');
+await noAccess(() => as('anon', null, () => rows('select id from public.audit_logs')), 'anon cannot read audit logs');
+await rejects(
+  () => as('anon', null, () => rows(`insert into public.guests (event_id, full_name) values ($1, 'anon')`, [evA1])),
+  'anon cannot insert guests',
+);
+
+// ---- authenticated without JWT claims cannot operate ----------------------
+ok(
+  (await as('authenticated', null, () => rows('select id from public.events'))).length === 0,
+  'authenticated without claims reads no events',
+);
+await rejects(
+  () => as('authenticated', null, () => rows(`insert into public.events (name, event_date) values ('noauth', now())`)),
+  'authenticated without claims cannot insert events',
+);
+
+// ---- Audit logs: owner-only reads, trigger writes -------------------------
+const aEvents = (await as('authenticated', A, () => rows('select id from public.events'))).map((r) => r.id);
+const aAudit = await as('authenticated', A, () => rows('select event_id from public.audit_logs'));
+ok(
+  aAudit.length > 0 && aAudit.every((r) => aEvents.includes(r.event_id)),
+  'A only reads audit logs of its own events',
+);
+const bEvents = (await as('authenticated', B, () => rows('select id from public.events'))).map((r) => r.id);
+const bAudit = await as('authenticated', B, () => rows('select event_id from public.audit_logs'));
+ok(
+  bAudit.length > 0 && bAudit.every((r) => bEvents.includes(r.event_id)),
+  'B only reads audit logs of its own events',
+);
+await rejects(
+  () =>
+    as('authenticated', A, () =>
+      rows(
+        `insert into public.audit_logs (event_id, actor, action, entity, entity_id) values ($1, 'x', 'INSERT', 'x', '1')`,
+        [evA1],
+      ),
+    ),
+  'A cannot write audit logs directly',
+);
+const auditClock = (
+  await db.query('select count(*)::int as n from public.audit_logs where updated_at is null')
+).rows[0].n;
+ok(auditClock === 0, 'HITO 41: every audit row carries a pull clock (updated_at)');
+
+// ---- HITO 10: every entity is audited (INSERT/UPDATE/DELETE) --------------
+async function auditCount(entity, entityId, action) {
+  const r = await db.query(
+    `select count(*)::int as n from public.audit_logs
+     where entity = $1 and entity_id = $2 and action = $3`,
+    [entity, entityId, action],
+  );
+  return r.rows[0].n;
+}
+
+await as('authenticated', A, () => rows('update public.events set name = $1 where id = $2', ['A1 renombrado', evA1]));
+ok((await auditCount('events', evA1, 'UPDATE')) >= 1, 'HITO 10: events UPDATE is audited');
+
+await as('authenticated', A, () => rows('update public.guests set full_name = $1 where id = $2', ['Guest A editado', gA1]));
+ok((await auditCount('guests', gA1, 'UPDATE')) >= 1, 'HITO 10: guests UPDATE is audited');
+
+await as('authenticated', A, () => rows('update public.providers set status = $1 where id = $2', ['confirmed', pA1]));
+ok((await auditCount('providers', pA1, 'UPDATE')) >= 1, 'HITO 10: providers UPDATE is audited');
+
+await as('authenticated', A, () => rows('update public.budget_items set amount = $1 where id = $2', [150, bA1]));
+ok((await auditCount('budget_items', bA1, 'UPDATE')) >= 1, 'HITO 10: budget_items UPDATE is audited');
+
+await as('authenticated', A, () => rows('update public.timeline_nodes set title = $1 where id = $2', ['Timeline A editado', tA1]));
+ok((await auditCount('timeline_nodes', tA1, 'UPDATE')) >= 1, 'HITO 10: timeline_nodes UPDATE is audited');
+
+const tmpProv = randomUUID();
+await as('authenticated', A, () => rows(
+  'insert into public.providers (id, event_id, category, name, qr_token) values ($1,$2,$3,$4,$5)',
+  [tmpProv, evA1, 'music', 'Temp', 'qr-temp'],
+));
+ok((await auditCount('providers', tmpProv, 'INSERT')) === 1, 'HITO 10: provider INSERT is audited');
+await as('authenticated', A, () => rows('update public.providers set is_deleted = true where id = $1', [tmpProv]));
+ok((await auditCount('providers', tmpProv, 'UPDATE')) >= 1, 'HITO 10: provider tombstone UPDATE is audited');
+
+const actorRows = await db.query(
+  `select actor from public.audit_logs
+   where entity = 'providers' and entity_id = $1 and action = 'UPDATE'`,
+  [pA1],
+);
+ok(
+  actorRows.rows.length >= 1 && actorRows.rows.every((r) => r.actor === A),
+  'HITO 10: audit actor is the JWT sub',
+);
+
+// ---- service_role keeps full access for the backend RSVP path -------------
+const svcGuests = await as('service_role', null, () => rows('select id from public.guests'));
+ok(
+  svcGuests.some((r) => r.id === gA1) && svcGuests.some((r) => r.id === gB1),
+  'service_role bypasses RLS (backend /rsvp path)',
+);
+
+// ---- schema mirror completeness + idempotencia (HITO 2) -------------------
+const syncCols = await db.query(`
+  select table_name, column_name
+  from information_schema.columns
+  where table_schema = 'public'
+    and table_name in ('events', 'guests', 'providers', 'budget_items', 'timeline_nodes')
+    and column_name in ('is_deleted', 'last_write_at', 'last_writer')
+`);
+ok(
+  syncCols.rows.length === 15,
+  'all sync tables expose is_deleted/last_write_at/last_writer',
+);
+
+const ownerCol = await db.query(`
+  select 1 from information_schema.columns
+  where table_schema = 'public' and table_name = 'events' and column_name = 'owner_id'
+`);
+ok(ownerCol.rows.length === 1, 'events has owner_id for the local mirror');
+
+// ---- HITO 8: índices de cursor (cubren también tombstones) -----------------
+const cursorIdx = await db.query(`
+  select indexname from pg_indexes
+  where schemaname = 'public' and indexname in (
+    'idx_events_updated_at', 'idx_guests_updated_at', 'idx_providers_updated_at',
+    'idx_budget_items_updated_at', 'idx_timeline_nodes_updated_at')
+`);
+ok(
+  cursorIdx.rows.length === 5,
+  '0007 creates an updated_at cursor index for every sync table',
+);
+
+// ---- HITO 5: el servidor es dueño de updated_at (cursor monótono) ----------
+const skewId = randomUUID();
+await db.query(
+  `insert into public.events (id, owner_id, name, event_date, updated_at)
+   values ($1, $2, 'skew', now(), '2001-01-01T00:00:00Z')`,
+  [skewId, A],
+);
+const skewIns = await db.query('select updated_at from public.events where id = $1', [skewId]);
+ok(
+  new Date(skewIns.rows[0].updated_at).getTime() > Date.parse('2002-01-01T00:00:00Z'),
+  'insert ignores a client-supplied past updated_at',
+);
+
+await db.query(
+  `update public.events set name = 'skew2', updated_at = '2001-01-01T00:00:00Z' where id = $1`,
+  [skewId],
+);
+const skewUpd = await db.query('select updated_at from public.events where id = $1', [skewId]);
+ok(
+  new Date(skewUpd.rows[0].updated_at).getTime() > Date.parse('2002-01-01T00:00:00Z'),
+  'update ignores a client-supplied past updated_at',
+);
+
+// HITO 18: capability slug del RSVP público (0009).
+const legacySlugs = await rows(
+  'select invite_slug from public.guests where event_id = $1 order by full_name',
+  [legacyEvent],
+);
+ok(legacySlugs.length === 2, '0009 keeps both legacy guests');
+ok(
+  legacySlugs.every((r) => /^[0-9a-f]{32}$/.test(r.invite_slug)),
+  '0009 backfills null and short invite_slug with 128-bit hex',
+);
+ok(
+  new Set(legacySlugs.map((r) => r.invite_slug)).size === 2,
+  '0009 backfilled invite_slug values are unique',
+);
+
+const defaulted = await rows(
+  `insert into public.guests (event_id, full_name) values ($1, 'Default slug') returning invite_slug`,
+  [legacyEvent],
+);
+ok(
+  /^[0-9a-f]{32}$/.test(defaulted[0].invite_slug),
+  '0009 fills invite_slug by default when the insert omits it',
+);
+await rejects(
+  () =>
+    db.query(
+      `insert into public.guests (event_id, full_name, invite_slug) values ($1, 'Dup', 'slug-a-1')`,
+      [legacyEvent],
+    ),
+  '0009 rejects a duplicate invite_slug',
+);
+await rejects(
+  () =>
+    db.query(
+      `insert into public.guests (event_id, full_name, invite_slug) values ($1, 'Null', null)`,
+      [legacyEvent],
+    ),
+  '0009 rejects an explicit null invite_slug',
+);
+await rejects(
+  () =>
+    db.query(
+      `insert into public.guests (event_id, full_name, invite_slug) values ($1, 'Bad', 'bad slug')`,
+      [legacyEvent],
+    ),
+  '0009 rejects a non-URL-safe invite_slug',
+);
+
+// ---- HITO 20: colaboradores por evento -----------------------------------
+// C = manager de evA1; D = staff de evA1; E = manager de evB1.
+const C = randomUUID();
+const D = randomUUID();
+const E = randomUUID();
+const F = randomUUID();
+await db.query(
+  `insert into public.event_members (event_id, user_id, role) values
+     ($1, $2, 'manager'), ($1, $3, 'staff'), ($4, $5, 'manager')`,
+  [evA1, C, D, evB1, E],
+);
+
+// Lectura: un manager/staff ve el evento compartido y sus hijos, nada más.
+ok(
+  sameSet((await as('authenticated', C, () => rows('select id from public.events'))).map((r) => r.id), [evA1]),
+  'manager C only reads the event it collaborates on',
+);
+ok(
+  sameSet((await as('authenticated', C, () => rows('select id from public.guests where is_deleted = false'))).map((r) => r.id), [gA1]),
+  'manager C reads the guests of the shared event',
+);
+ok(
+  sameSet((await as('authenticated', D, () => rows('select id from public.events'))).map((r) => r.id), [evA1]),
+  'staff D reads the shared event',
+);
+ok(
+  sameSet((await as('authenticated', E, () => rows('select id from public.events'))).map((r) => r.id), [evB1]),
+  'manager E only reads its own shared event (B)',
+);
+ok(
+  (await as('authenticated', E, () => rows('select id from public.events where id = $1', [evA1]))).length === 0,
+  'manager E cannot read A\'s event',
+);
+
+// Escritura: manager sí, staff no.
+ok(
+  (await as('authenticated', C, () =>
+    rows('update public.guests set full_name = $1 where id = $2 returning id', ['Guest A (edited)', gA1]),
+  )).length === 1,
+  'manager C can update a guest of the shared event',
+);
+ok(
+  (await as('authenticated', D, () =>
+    rows('update public.guests set full_name = $1 where id = $2 returning id', ['staff hack', gA1]),
+  )).length === 0,
+  'staff D cannot update a guest of the shared event',
+);
+await rejects(
+  () =>
+    as('authenticated', D, () =>
+      rows(`insert into public.guests (event_id, full_name, invite_slug) values ($1, 'staff', 'staff-1')`, [evA1]),
+    ),
+  'staff D cannot insert guests in the shared event',
+);
+ok(deletePrivileges.guests === false, 'staff D cannot hard-delete guests (privilege revoked)');
+
+// El evento raíz sigue siendo exclusivo del propietario.
+ok(
+  (await as('authenticated', C, () =>
+    rows('update public.events set name = $1 where id = $2 returning id', ['manager hack', evA1]),
+  )).length === 0,
+  'manager C cannot edit the root event',
+);
+ok(deletePrivileges.events === false, 'manager C cannot hard-delete the root event (privilege revoked)');
+
+// Un colaborador no puede mover un registro a un evento donde no colabora.
+await rejects(
+  () =>
+    as('authenticated', C, () =>
+      rows('update public.guests set event_id = $1 where id = $2', [evA2, gA1]),
+    ),
+  'manager C cannot move a guest into an event it does not collaborate on',
+);
+
+// Gestión de la plantilla: solo el propietario.
+await rejects(
+  () =>
+    as('authenticated', C, () =>
+      rows(`insert into public.event_members (event_id, user_id, role) values ($1, $2, 'staff')`, [evA1, F]),
+    ),
+  'manager C cannot add members',
+);
+await rejects(
+  () =>
+    as('authenticated', C, () =>
+      rows(`insert into public.event_members (event_id, user_id, role) values ($1, $2, 'manager')`, [evA2, C]),
+    ),
+  'manager C cannot add itself to an event it does not own',
+);
+await rejects(
+  () =>
+    as('authenticated', A, () =>
+      rows(`insert into public.event_members (event_id, user_id, role) values ($1, $2, 'staff')`, [evA1, A]),
+    ),
+  'owner cannot insert itself as a member (owner is implicit)',
+);
+ok(
+  (await as('authenticated', A, () =>
+    rows(`insert into public.event_members (event_id, user_id, role) values ($1, $2, 'staff') returning role`, [evA1, F]),
+  ))[0]?.role === 'staff',
+  'owner A can add a member',
+);
+ok(
+  (await as('authenticated', A, () =>
+    rows(`update public.event_members set role = 'manager' where event_id = $1 and user_id = $2 returning role`, [evA1, F]),
+  ))[0]?.role === 'manager',
+  'owner A can change a member role',
+);
+ok(
+  (await as('authenticated', A, () =>
+    rows('delete from public.event_members where event_id = $1 and user_id = $2 returning user_id', [evA1, F]),
+  )).length === 1,
+  'owner A can remove a member',
+);
+
+// La plantilla es visible para los miembros del evento, no para terceros.
+ok(
+  sameSet((await as('authenticated', D, () => rows('select distinct event_id from public.event_members'))).map((r) => r.event_id), [evA1]),
+  'staff D sees the roster of its shared event only',
+);
+ok(
+  (await as('authenticated', E, () => rows('select event_id from public.event_members where event_id = $1', [evA1]))).length === 0,
+  'manager E cannot read A\'s roster',
+);
+
+// Auditoría: los colaboradores ven la de su evento.
+ok(
+  (await as('authenticated', C, () => rows('select id from public.audit_logs where event_id = $1', [evA1]))).length >= 1,
+  'manager C reads the audit trail of the shared event',
+);
+ok(
+  (await as('authenticated', C, () => rows('select id from public.audit_logs where event_id = $1', [evB1]))).length === 0,
+  'manager C cannot read another tenant\'s audit trail',
+);
+
+// anon sigue sin acceso a la plantilla.
+await rejects(
+  () => as('anon', null, () => rows('select * from public.event_members')),
+  'anon cannot read event_members',
+);
+
+// ===========================================================================
+// HITO 33: invitaciones para personas sin cuenta (0013)
+// ===========================================================================
+const inviteeU = randomUUID();
+const inviteeV = randomUUID();
+const U_EMAIL = 'u.invitee@example.com';
+const V_EMAIL = 'v.other@example.com';
+
+const rpcStatus = async (userId, email, token) => {
+  const out = await as('authenticated', userId, () =>
+    rows('select public.accept_event_invitation($1)::text as r', [token]), email);
+  return JSON.parse(out[0].r);
+};
+
+// El propietario crea una invitación para su propio evento.
+const createdInvites = await as('authenticated', A, () =>
+  rows(
+    `insert into public.event_invitations (event_id, email, role)
+     values ($1, $2, 'manager')
+     returning id, token, email, role`,
+    [evA1, U_EMAIL],
+  ),
+);
+ok(
+  createdInvites.length === 1 && /^[a-f0-9]{32}$/.test(createdInvites[0].token),
+  '0013: owner A creates an invitation with a 128-bit hex token',
+);
+const inviteU = createdInvites[0];
+
+ok(
+  (await as('authenticated', A, () => rows('select id from public.event_invitations where event_id = $1', [evA1]))).length === 1,
+  '0013: owner A reads the invitations of its own event',
+);
+ok(
+  (await as('authenticated', B, () => rows('select id from public.event_invitations'))).length === 0,
+  '0013: owner B cannot read another tenant\'s invitations',
+);
+await rejects(
+  () => as('authenticated', A, () => rows(
+    `insert into public.event_invitations (event_id, email, role)
+     values ($1, 'x@example.com', 'staff')`,
+    [evB1],
+  )),
+  '0013: owner A cannot create an invitation for an event of B',
+);
+await rejects(
+  () => as('authenticated', A, () => rows(
+    `insert into public.event_invitations (event_id, email, role, created_by)
+     values ($1, 'x@example.com', 'staff', $2)`,
+    [evA1, B],
+  )),
+  '0013: owner A cannot forge created_by',
+);
+
+// B crea su propia invitación; A no puede borrarla ni modificarla.
+const inviteB = (await as('authenticated', B, () =>
+  rows(
+    `insert into public.event_invitations (event_id, email, role)
+     values ($1, 'b.invitee@example.com', 'staff')
+     returning id, token`,
+    [evB1],
+  )))[0];
+ok(
+  (await as('authenticated', A, () =>
+    rows('delete from public.event_invitations where id = $1 returning id', [inviteB.id]))).length === 0,
+  '0013: owner A cannot revoke an invitation of B',
+);
+ok(
+  (await as('authenticated', A, () =>
+    rows('update public.event_invitations set role = $1 where id = $2 returning id', ['manager', inviteB.id]))).length === 0,
+  '0013: owner A cannot modify an invitation of B',
+);
+
+// El invitado no ve la tabla (no debe poder enumerar tokens).
+ok(
+  (await as('authenticated', inviteeU, () => rows('select id from public.event_invitations'), U_EMAIL)).length === 0,
+  '0013: the invitee cannot enumerate invitations',
+);
+await rejects(
+  () => as('authenticated', inviteeU, () => rows(
+    `insert into public.event_invitations (event_id, email, role)
+     values ($1, 'me@example.com', 'manager')`,
+    [evA1],
+  ), U_EMAIL),
+  '0013: a non-owner cannot create an invitation',
+);
+
+// Antes de aceptar, el invitado no tiene acceso al evento.
+ok(
+  (await as('authenticated', inviteeU, () => rows('select id from public.events'), U_EMAIL)).length === 0,
+  '0013: before accepting, the invitee cannot read the event',
+);
+
+// Aceptación correcta: email del JWT == email de la invitación.
+const accepted = await rpcStatus(inviteeU, U_EMAIL, inviteU.token);
+ok(
+  accepted.status === 'accepted' && accepted.role === 'manager' && accepted.event_id === evA1,
+  '0013: the invitee accepts and becomes manager of the event',
+);
+ok(
+  (await as('authenticated', inviteeU, () => rows('select id from public.events'), U_EMAIL)).length === 1,
+  '0013: after accepting, the invitee reads the event',
+);
+ok(
+  (await as('authenticated', inviteeU, () => rows('select id from public.events where id = $1', [evB1]), U_EMAIL)).length === 0,
+  '0013: the new member still cannot read another tenant',
+);
+ok(
+  (await as('authenticated', A, () =>
+    rows('select accepted_by from public.event_invitations where id = $1', [inviteU.id])))[0].accepted_by === inviteeU,
+  '0013: acceptance stamps accepted_by with the caller',
+);
+
+// Email distinto: no hay membresía.
+const wrongEmailInvite = (await as('authenticated', A, () =>
+  rows(
+    `insert into public.event_invitations (event_id, email, role)
+     values ($1, 'wanted@example.com', 'staff')
+     returning id, token`,
+    [evA1],
+  )))[0];
+const mismatch = await rpcStatus(inviteeV, V_EMAIL, wrongEmailInvite.token);
+ok(mismatch.status === 'email_mismatch', '0013: a different email cannot accept');
+ok(
+  (await as('authenticated', A, () =>
+    rows('select user_id from public.event_members where user_id = $1', [inviteeV]))).length === 0,
+  '0013: the mismatched email gets no membership',
+);
+
+// Token vencido.
+const expiredInvite = (await as('authenticated', A, () =>
+  rows(
+    `insert into public.event_invitations (event_id, email, role, expires_at)
+     values ($1, 'late@example.com', 'staff', now() - interval '1 hour')
+     returning id, token`,
+    [evA1],
+  )))[0];
+const late = randomUUID();
+const expired = await rpcStatus(late, 'late@example.com', expiredInvite.token);
+ok(expired.status === 'expired', '0013: an expired invitation is rejected');
+ok(
+  (await as('authenticated', A, () =>
+    rows('select user_id from public.event_members where user_id = $1', [late]))).length === 0,
+  '0013: an expired invitation grants no membership',
+);
+
+// Replay por otra persona.
+const replay = await rpcStatus(inviteeV, V_EMAIL, inviteU.token);
+ok(replay.status === 'already_used', '0013: an accepted token cannot be reused by someone else');
+ok(
+  (await as('authenticated', inviteeU, () => rows(
+    'select public.accept_event_invitation($1)::text as r', [inviteU.token]), U_EMAIL))
+    .length === 1,
+  '0013: replaying your own accepted token is safe (idempotent call)',
+);
+
+// Token inexistente.
+const unknown = await rpcStatus(inviteeV, V_EMAIL, 'f'.repeat(32));
+ok(unknown.status === 'not_found', '0013: an unknown token is not found');
+
+// El propietario no necesita aceptar su propia invitación.
+const ownerInvite = (await as('authenticated', A, () =>
+  rows(
+    `insert into public.event_invitations (event_id, email, role)
+     values ($1, 'owner-self@example.com', 'staff')
+     returning id, token`,
+    [evA1],
+  )))[0];
+const selfAccept = await rpcStatus(A, 'owner-self@example.com', ownerInvite.token);
+ok(selfAccept.status === 'already_owner', '0013: the owner is recognized and needs no membership');
+
+// anon no puede leer la tabla ni ejecutar la aceptación.
+await rejects(
+  () => as('anon', null, () => rows('select id from public.event_invitations')),
+  '0013: anon cannot read event_invitations',
+);
+await rejects(
+  () => as('anon', null, () => rows('select public.accept_event_invitation($1)', [inviteU.token])),
+  '0013: anon cannot execute the acceptance function',
+);
+
+let idempotent = true;
+try {
+  await db.exec(readSql('supabase/migrations/0002_soft_delete_lww.sql'));
+  await db.exec(readSql('supabase/migrations/0003_rls_owner_isolation.sql'));
+  await db.exec(readSql('supabase/migrations/0004_uniform_sync_columns.sql'));
+  await db.exec(readSql('supabase/migrations/0005_timeline_provider_tenant_guard.sql'));
+  await db.exec(readSql('supabase/migrations/0006_server_updated_at.sql'));
+  await db.exec(readSql('supabase/migrations/0007_cursor_indexes.sql'));
+  await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
+  await db.exec(readSql('supabase/migrations/0009_invite_slug_capability.sql'));
+  await db.exec(readSql('supabase/migrations/0010_event_members.sql'));
+  await db.exec(readSql('supabase/migrations/0011_lww_enforcement.sql'));
+  await db.exec(readSql('supabase/migrations/0012_rsvp_public_write.sql'));
+  await db.exec(readSql('supabase/migrations/0013_event_invitations.sql'));
+  await db.exec(readSql('supabase/migrations/0014_provider_dependency_tenant_guard.sql'));
+  await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
+  await db.exec(readSql('supabase/migrations/0016_mercadopago_webhook_events.sql'));
+  await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
+  await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
+  await db.exec(readSql('supabase/migrations/0019_redact_audit_capabilities.sql'));
+} catch {
+  idempotent = false;
+}
+ok(idempotent, '0002..0021 can be applied twice (idempotent)');
+
+await db.close();
+
+console.log(`\nRLS isolation: ${passed} passed, ${failed} failed`);
+if (failed > 0) process.exit(1);

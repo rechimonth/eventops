@@ -1,0 +1,702 @@
+-- Pruebas de aislamiento RLS con dos inquilinos.
+-- Se ejecuta como el rol NO superusuario `rls_tester`, que hace SET ROLE a
+-- `authenticated` / `anon` con claims JWT reales. RLS se aplica de verdad:
+-- current_user nunca es superusuario durante las aserciones.
+--
+-- Falla con RAISE EXCEPTION (y por tanto exit != 0) ante cualquier fuga.
+
+\set ON_ERROR_STOP on
+
+begin;
+
+-- ===========================================================================
+-- Inquilino A
+-- ===========================================================================
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"11111111-1111-1111-1111-111111111111","role":"authenticated"}';
+
+do $initial_checks$
+begin
+  if (select rolsuper from pg_roles where rolname = current_user) then
+    raise exception 'las pruebas no deben correr como superusuario (current_user=%)', current_user;
+  end if;
+end $initial_checks$;
+
+do $public_invitation_acl$
+declare
+  n integer;
+begin
+  if has_function_privilege('anon', 'public.guest_invitation_by_slug(text)', 'EXECUTE')
+     or has_function_privilege('authenticated', 'public.guest_invitation_by_slug(text)', 'EXECUTE')
+     or not has_function_privilege('service_role', 'public.guest_invitation_by_slug(text)', 'EXECUTE') then
+    raise exception 'guest_invitation_by_slug debe ser ejecutable solo por service_role';
+  end if;
+
+  begin
+    select count(*) into n
+      from public.guest_invitation_by_slug('public-read-smoke-0001');
+    raise exception 'authenticated ejecutó directamente guest_invitation_by_slug';
+  exception when insufficient_privilege then
+    raise notice 'authenticated: lectura pública directa denegada OK';
+  end;
+end $public_invitation_acl$;
+
+
+-- Lectura: A solo ve sus 2 eventos y sus filas hijas.
+do $audit$
+declare n int; payload jsonb;
+begin
+  select count(*) into n from public.events;
+  if n <> 2 then raise exception 'A: esperaba 2 eventos propios, vio %', n; end if;
+
+  select count(*) into n from public.events where id = 'b0000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'A: fuga del evento de B'; end if;
+
+  select count(*) into n from public.guests;
+  if n <> 1 then raise exception 'A: esperaba 1 guest propio, vio %', n; end if;
+
+  select count(*) into n from public.guests where id = 'b1000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'A: fuga del guest de B'; end if;
+
+  select count(*) into n from public.providers;
+  if n <> 1 then raise exception 'A: esperaba 1 provider propio, vio %', n; end if;
+
+  select count(*) into n from public.budget_items;
+  if n <> 1 then raise exception 'A: esperaba 1 budget_item propio, vio %', n; end if;
+
+  select count(*) into n from public.timeline_nodes;
+  if n <> 1 then raise exception 'A: esperaba 1 timeline_node propio, vio %', n; end if;
+
+  -- Auditoría: solo logs de eventos propios.
+  select count(*) into n from public.audit_logs where event_id = 'b0000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'A: fuga de audit_logs de B'; end if;
+
+  select count(*) into n from public.audit_logs;
+  if n < 1 then raise exception 'A: no ve sus propios audit_logs'; end if;
+
+  -- La bitácora es visible para miembros, por lo que no debe exponer
+  -- capabilities públicas ni PII de guests/providers.
+
+  select diff -> 'new' into payload
+    from public.audit_logs
+   where entity = 'guests'
+     and entity_id = 'a1000000-0000-0000-0000-000000000001'
+     and action = 'INSERT'
+   order by created_at desc limit 1;
+  if payload is null or payload ? 'invite_slug' or payload ? 'full_name'
+     or payload ? 'phone' or payload ? 'dietary' then
+    raise exception 'A: audit log expone PII o invite_slug de guests';
+  end if;
+
+  select diff -> 'new' into payload
+    from public.audit_logs
+   where entity = 'providers'
+     and entity_id = 'a2000000-0000-0000-0000-000000000001'
+     and action = 'INSERT'
+   order by created_at desc limit 1;
+  if payload is null or payload ? 'qr_token' or payload ? 'phone' then
+    raise exception 'A: audit log expone QR capability o teléfono de providers';
+  end if;
+
+  select count(*) into n
+  from public.audit_logs a
+  where a.event_id is not null
+    and not exists (
+      select 1 from public.events e
+      where e.id = a.event_id and e.owner_id = '11111111-1111-1111-1111-111111111111'
+    );
+  if n <> 0 then raise exception 'A: audit_logs de eventos ajenos visibles'; end if;
+
+  raise notice 'A: aislamiento de lectura OK';
+end $audit$;
+
+-- Escritura cruzada: 0 filas afectadas.
+do $$
+declare n int;
+begin
+  update public.guests set full_name = 'hacked' where id = 'b1000000-0000-0000-0000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 0 then raise exception 'A modificó un guest de B'; end if;
+  raise notice 'A: no puede actualizar guest de B OK';
+end $$;
+
+do $rls$
+begin
+  begin
+    delete from public.guests where id = 'b1000000-0000-0000-0000-000000000001';
+    raise exception 'A ejecutó DELETE físico sobre guests';
+  exception when insufficient_privilege then
+    raise notice 'A: DELETE físico denegado por privilegios OK';
+  end;
+end $rls$;
+
+-- Escritura legítima sobre lo propio + trigger de auditoría (HITO 10:
+-- todas las entidades, no solo guests).
+do $$
+declare gid uuid;
+declare pid uuid;
+declare bid uuid;
+declare tid uuid;
+declare n int;
+begin
+  update public.guests set dietary = 'vegan' where id = 'a1000000-0000-0000-0000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'A no pudo actualizar su propio guest'; end if;
+
+  insert into public.guests(event_id, full_name, rsvp_status)
+  values ('a0000000-0000-0000-0000-000000000001', 'A new guest', 'pending')
+  returning id into gid;
+
+  if not exists (select 1 from public.audit_logs
+                 where entity = 'guests' and entity_id = gid::text and action = 'INSERT'
+                   and actor = '11111111-1111-1111-1111-111111111111') then
+    raise exception 'A: el trigger de auditoría no escribió el INSERT de guests';
+  end if;
+
+  insert into public.providers(event_id, category, name, qr_token, status)
+  values ('a0000000-0000-0000-0000-000000000001', 'music', 'A band', 'qr-a-new', 'pending')
+  returning id into pid;
+  if not exists (select 1 from public.audit_logs
+                 where entity = 'providers' and entity_id = pid::text and action = 'INSERT') then
+    raise exception 'A: el trigger de auditoría no escribió el INSERT de providers';
+  end if;
+
+  insert into public.budget_items(event_id, concept, amount)
+  values ('a0000000-0000-0000-0000-000000000001', 'A extra', 50.00)
+  returning id into bid;
+  if not exists (select 1 from public.audit_logs
+                 where entity = 'budget_items' and entity_id = bid::text and action = 'INSERT') then
+    raise exception 'A: el trigger de auditoría no escribió el INSERT de budget_items';
+  end if;
+
+  insert into public.timeline_nodes(event_id, title, starts_at, ends_at)
+  values ('a0000000-0000-0000-0000-000000000001', 'A toast', now(), now())
+  returning id into tid;
+  if not exists (select 1 from public.audit_logs
+                 where entity = 'timeline_nodes' and entity_id = tid::text and action = 'INSERT') then
+    raise exception 'A: el trigger de auditoría no escribió el INSERT de timeline_nodes';
+  end if;
+
+  update public.events set name = 'A Boda editada'
+  where id = 'a0000000-0000-0000-0000-000000000001';
+  if not exists (select 1 from public.audit_logs
+                 where entity = 'events' and entity_id = 'a0000000-0000-0000-0000-000000000001'
+                   and action = 'UPDATE') then
+    raise exception 'A: el trigger de auditoría no escribió el UPDATE de events';
+  end if;
+
+  update public.providers set is_deleted = true where id = pid;
+  if not exists (select 1 from public.audit_logs
+                 where entity = 'providers' and entity_id = pid::text and action = 'UPDATE'
+                   and diff -> 'new' ->> 'is_deleted' = 'true') then
+    raise exception 'A: el trigger de auditoría no escribió el tombstone de providers';
+  end if;
+
+  raise notice 'A: escrituras propias + auditoría uniforme OK';
+end $$;
+
+-- Inserts cruzados a eventos de B: rechazados por RLS en cada tabla hija.
+do $$
+begin
+  begin
+    insert into public.guests(event_id, full_name, rsvp_status)
+    values ('b0000000-0000-0000-0000-000000000001', 'evil', 'pending');
+    raise exception 'A insertó guest en evento de B';
+  exception when insufficient_privilege then
+    raise notice 'A: guests insert en evento de B denegado OK';
+  end;
+
+  begin
+    insert into public.providers(event_id, category, name, qr_token, status)
+    values ('b0000000-0000-0000-0000-000000000001', 'catering', 'evil', 'evil-qr', 'pending');
+    raise exception 'A insertó provider en evento de B';
+  exception when insufficient_privilege then
+    raise notice 'A: providers insert en evento de B denegado OK';
+  end;
+
+  begin
+    insert into public.budget_items(event_id, concept, amount)
+    values ('b0000000-0000-0000-0000-000000000001', 'evil', 1.00);
+    raise exception 'A insertó budget_item en evento de B';
+  exception when insufficient_privilege then
+    raise notice 'A: budget_items insert en evento de B denegado OK';
+  end;
+
+  begin
+    insert into public.timeline_nodes(event_id, title, starts_at, ends_at)
+    values ('b0000000-0000-0000-0000-000000000001', 'evil', now(), now());
+    raise exception 'A insertó timeline_node en evento de B';
+  exception when insufficient_privilege then
+    raise notice 'A: timeline_nodes insert en evento de B denegado OK';
+  end;
+end $$;
+
+-- 0005: no se puede colgar un nodo propio de un provider de otro inquilino.
+do $$
+begin
+  begin
+    insert into public.timeline_nodes(event_id, provider_id, title, starts_at, ends_at)
+    values ('a0000000-0000-0000-0000-000000000001',
+            'b2000000-0000-0000-0000-000000000001', 'evil', now(), now());
+    raise exception 'A colgó un timeline_node del provider de B';
+  exception when insufficient_privilege then
+    raise notice 'A: no puede usar un provider de B en un timeline_node OK';
+  end;
+end $$;
+
+do $$
+begin
+  begin
+    update public.timeline_nodes
+       set provider_id = 'b2000000-0000-0000-0000-000000000001'
+     where id = 'a4000000-0000-0000-0000-000000000001';
+    raise exception 'A movió su timeline_node al provider de B';
+  exception when insufficient_privilege then
+    raise notice 'A: no puede mover un timeline_node al provider de B OK';
+  end;
+end $$;
+
+-- Control positivo: el proveedor propio sí se puede asociar (no sobre-restringir).
+do $$
+begin
+  begin
+    update public.timeline_nodes
+       set provider_id = 'a2000000-0000-0000-0000-000000000001'
+     where id = 'a4000000-0000-0000-0000-000000000001';
+    raise notice 'A: puede usar su propio provider en un timeline_node OK';
+  exception when insufficient_privilege then
+    raise exception 'A no pudo usar su propio provider: la política sobre-restringe';
+  end;
+end $$;
+
+-- Reasignar una fila propia a un evento ajeno: rechazado por WITH CHECK.
+do $$
+begin
+  begin
+    update public.guests set event_id = 'b0000000-0000-0000-0000-000000000001'
+    where id = 'a1000000-0000-0000-0000-000000000001';
+    raise exception 'A movió un guest a un evento de B';
+  exception when insufficient_privilege then
+    raise notice 'A: no puede reasignar guest a evento de B OK';
+  end;
+end $$;
+
+-- Crear un evento a nombre de B: rechazado.
+do $$
+begin
+  begin
+    insert into public.events(owner_id, name, event_date)
+    values ('22222222-2222-2222-2222-222222222222', 'spoof', now());
+    raise exception 'A creó un evento propiedad de B';
+  exception when insufficient_privilege then
+    raise notice 'A: no puede crear evento a nombre de B OK';
+  end;
+end $$;
+
+-- Transferir su propio evento a B: rechazado por WITH CHECK.
+do $$
+begin
+  begin
+    update public.events set owner_id = '22222222-2222-2222-2222-222222222222'
+    where id = 'a0000000-0000-0000-0000-000000000001';
+    raise exception 'A transfirió un evento a B';
+  exception when insufficient_privilege then
+    raise notice 'A: no puede transferir propiedad del evento OK';
+  end;
+end $$;
+
+-- El cliente no escribe audit_logs directamente.
+do $$
+begin
+  begin
+    insert into public.audit_logs(event_id, actor, action, entity, entity_id)
+    values ('a0000000-0000-0000-0000-000000000001', 'A', 'x', 'x', 'x');
+    raise exception 'A escribió audit_logs directamente';
+  exception when insufficient_privilege then
+    raise notice 'A: no puede escribir audit_logs OK';
+  end;
+end $$;
+
+-- ===========================================================================
+-- Inquilino B (simétrico)
+-- ===========================================================================
+reset role;
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"22222222-2222-2222-2222-222222222222","role":"authenticated"}';
+
+do $$
+declare n int;
+begin
+  select count(*) into n from public.events;
+  if n <> 1 then raise exception 'B: esperaba 1 evento propio, vio %', n; end if;
+
+  select count(*) into n from public.guests;
+  if n <> 1 then raise exception 'B: esperaba 1 guest propio, vio %', n; end if;
+
+  select count(*) into n from public.events where id = 'a0000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'B: fuga del evento de A'; end if;
+
+  select count(*) into n from public.audit_logs where event_id = 'a0000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'B: fuga de audit_logs de A'; end if;
+
+  raise notice 'B: aislamiento de lectura OK';
+end $$;
+
+do $$
+declare n int;
+begin
+  update public.guests set full_name = 'hacked' where id = 'a1000000-0000-0000-0000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 0 then raise exception 'B modificó un guest de A'; end if;
+  raise notice 'B: no puede actualizar guest de A OK';
+end $$;
+
+do $$
+declare n int;
+begin
+  insert into public.guests(event_id, full_name, rsvp_status)
+  values ('b0000000-0000-0000-0000-000000000001', 'B new guest', 'pending');
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'B no pudo insertar en su propio evento'; end if;
+  raise notice 'B: escritura propia OK';
+end $$;
+
+do $$
+begin
+  begin
+    insert into public.guests(event_id, full_name, rsvp_status)
+    values ('a0000000-0000-0000-0000-000000000001', 'evil', 'pending');
+    raise exception 'B insertó guest en evento de A';
+  exception when insufficient_privilege then
+    raise notice 'B: guests insert en evento de A denegado OK';
+  end;
+end $$;
+
+-- ===========================================================================
+-- HITO 20: colaboradores por evento
+-- ===========================================================================
+
+-- El propietario A gestiona la plantilla del evento.
+reset role;
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"11111111-1111-1111-1111-111111111111","role":"authenticated"}';
+
+do $$
+declare n int;
+begin
+  insert into public.event_members(event_id, user_id, role)
+  values ('a0000000-0000-0000-0000-000000000001',
+          '66666666-6666-6666-6666-666666666666', 'staff');
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'A owner: no pudo añadir miembro'; end if;
+
+  update public.event_members set role = 'manager'
+   where event_id = 'a0000000-0000-0000-0000-000000000001'
+     and user_id = '66666666-6666-6666-6666-666666666666';
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'A owner: no pudo cambiar el rol del miembro'; end if;
+
+  delete from public.event_members
+   where event_id = 'a0000000-0000-0000-0000-000000000001'
+     and user_id = '66666666-6666-6666-6666-666666666666';
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'A owner: no pudo quitar al miembro'; end if;
+
+  raise notice 'A owner: gestión de la plantilla OK';
+end $$;
+
+do $$
+begin
+  begin
+    insert into public.event_members(event_id, user_id, role)
+    values ('a0000000-0000-0000-0000-000000000001',
+            '11111111-1111-1111-1111-111111111111', 'staff');
+    raise exception 'A owner pudo insertarse como miembro';
+  exception when insufficient_privilege then
+    raise notice 'A owner: no puede insertarse como miembro OK';
+  end;
+end $$;
+
+-- Manager C: lee y escribe datos operativos del evento compartido, pero no el
+-- evento raíz ni la plantilla.
+reset role;
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"33333333-3333-3333-3333-333333333333","role":"authenticated"}';
+
+do $$
+declare n int;
+begin
+  select count(*) into n from public.events;
+  if n <> 1 then raise exception 'C manager: esperaba 1 evento, vio %', n; end if;
+
+  select count(*) into n from public.events where id = 'a0000000-0000-0000-0000-000000000002';
+  if n <> 0 then raise exception 'C manager: fuga de A Corporativo'; end if;
+
+  select count(*) into n from public.events where id = 'b0000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'C manager: fuga del evento de B'; end if;
+
+  select count(*) into n from public.guests
+   where event_id = 'a0000000-0000-0000-0000-000000000001';
+  if n < 1 then raise exception 'C manager: no ve guests del evento compartido'; end if;
+
+  update public.guests set full_name = 'C edit'
+   where id = 'a1000000-0000-0000-0000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'C manager: no pudo editar un guest'; end if;
+
+  update public.events set name = 'C hack'
+   where id = 'a0000000-0000-0000-0000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 0 then raise exception 'C manager: editó el evento raíz'; end if;
+
+  select count(*) into n from public.audit_logs
+   where event_id = 'b0000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'C manager: fuga de auditoría de B'; end if;
+
+  raise notice 'C manager: lectura/escritura operativa OK';
+end $$;
+
+do $$
+begin
+  begin
+    insert into public.event_members(event_id, user_id, role)
+    values ('a0000000-0000-0000-0000-000000000001',
+            '77777777-7777-7777-7777-777777777777', 'staff');
+    raise exception 'C manager pudo añadir un miembro';
+  exception when insufficient_privilege then
+    raise notice 'C manager: no puede añadir miembros OK';
+  end;
+
+  begin
+    insert into public.timeline_nodes(event_id, provider_id, title, starts_at, ends_at)
+    values ('a0000000-0000-0000-0000-000000000001',
+            'b2000000-0000-0000-0000-000000000001', 'C evil', now(), now());
+    raise exception 'C manager colgó un timeline_node del provider de B';
+  exception when insufficient_privilege then
+    raise notice 'C manager: no puede usar el provider de B OK';
+  end;
+end $$;
+
+-- Staff D: solo lectura.
+reset role;
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"44444444-4444-4444-4444-444444444444","role":"authenticated"}';
+
+do $$
+declare n int;
+begin
+  select count(*) into n from public.events;
+  if n <> 1 then raise exception 'D staff: esperaba 1 evento, vio %', n; end if;
+
+  update public.guests set full_name = 'D hack'
+   where id = 'a1000000-0000-0000-0000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 0 then raise exception 'D staff: pudo editar un guest'; end if;
+
+  begin
+    insert into public.guests(event_id, full_name, rsvp_status)
+    values ('a0000000-0000-0000-0000-000000000001', 'D new', 'pending');
+    raise exception 'D staff pudo insertar un guest';
+  exception when insufficient_privilege then
+    raise notice 'D staff: insert de guest denegado OK';
+  end;
+
+  select count(*) into n from public.event_members;
+  if n < 2 then raise exception 'D staff: no ve la plantilla (% filas)', n; end if;
+
+  -- HITO 41: la bitácora de su evento sí se lee; escribirla sigue prohibido.
+  select count(*) into n from public.audit_logs
+   where event_id = 'a0000000-0000-0000-0000-000000000001';
+  if n < 1 then raise exception 'D staff: no ve la auditoría de su evento'; end if;
+
+  select count(*) into n from public.audit_logs where updated_at is null;
+  if n <> 0 then raise exception 'D staff: auditoría sin reloj de pull (%)', n; end if;
+
+  begin
+    insert into public.audit_logs(event_id, actor, action, entity, entity_id)
+    values ('a0000000-0000-0000-0000-000000000001', 'D', 'INSERT', 'guests', 'x');
+    raise exception 'D staff pudo escribir audit_logs';
+  exception when insufficient_privilege then
+    raise notice 'D staff: escritura de audit_logs denegada OK';
+  end;
+
+  raise notice 'D staff: solo lectura OK';
+end $$;
+
+-- Manager E (evento de B) no ve nada de A.
+reset role;
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"55555555-5555-5555-5555-555555555555","role":"authenticated"}';
+
+do $$
+declare n int;
+begin
+  select count(*) into n from public.events;
+  if n <> 1 then raise exception 'E manager: esperaba 1 evento, vio %', n; end if;
+
+  select count(*) into n from public.events where id = 'a0000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'E manager: fuga de A Boda'; end if;
+
+  select count(*) into n from public.event_members
+   where event_id = 'a0000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'E manager: fuga de la plantilla de A'; end if;
+
+  raise notice 'E manager: aislamiento entre eventos compartidos OK';
+end $$;
+
+-- ===========================================================================
+-- Sin autenticación (anon)
+-- ===========================================================================
+reset role;
+set local role anon;
+set local request.jwt.claims = '{"role":"anon"}';
+
+do $$
+begin
+  begin
+    perform count(*) from public.events;
+    raise exception 'anon pudo leer events';
+  exception when insufficient_privilege then
+    raise notice 'anon: lectura de events denegada OK';
+  end;
+
+  begin
+    perform count(*) from public.guests;
+    raise exception 'anon pudo leer guests';
+  exception when insufficient_privilege then
+    raise notice 'anon: lectura de guests denegada OK';
+  end;
+
+  begin
+    perform count(*) from public.event_members;
+    raise exception 'anon pudo leer event_members';
+  exception when insufficient_privilege then
+    raise notice 'anon: lectura de event_members denegada OK';
+  end;
+
+  begin
+    insert into public.guests(event_id, full_name, rsvp_status)
+    values ('a0000000-0000-0000-0000-000000000001', 'anon', 'pending');
+    raise exception 'anon pudo insertar guests';
+  exception when insufficient_privilege then
+    raise notice 'anon: insert de guests denegado OK';
+  end;
+
+  begin
+    update public.guests set full_name = 'anon' where id = 'a1000000-0000-0000-0000-000000000001';
+    raise exception 'anon pudo actualizar guests';
+  exception when insufficient_privilege then
+    raise notice 'anon: update de guests denegado OK';
+  end;
+end $$;
+
+-- ===========================================================================
+-- HITO 33: invitaciones para personas sin cuenta (0013)
+-- ===========================================================================
+-- A crea una invitación con token fijo para su propio evento.
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"11111111-1111-1111-1111-111111111111","role":"authenticated","email":"owner.a@example.com"}';
+
+insert into public.event_invitations (event_id, email, role, token)
+values ('a0000000-0000-0000-0000-000000000001', 'native.invitee@example.com', 'manager',
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+
+do $$
+declare n int;
+begin
+  select count(*) into n from public.event_invitations;
+  if n <> 1 then raise exception 'A: esperaba 1 invitación propia, vio %', n; end if;
+end $$;
+
+-- B no ve las invitaciones de A.
+set local request.jwt.claims = '{"sub":"22222222-2222-2222-2222-222222222222","role":"authenticated","email":"owner.b@example.com"}';
+do $$
+declare n int;
+begin
+  select count(*) into n from public.event_invitations;
+  if n <> 0 then raise exception 'B: fuga de invitaciones de A (%)', n; end if;
+end $$;
+
+-- anon no puede leer la tabla.
+set local role anon;
+set local request.jwt.claims = '';
+do $$
+begin
+  perform count(*) from public.event_invitations;
+  raise exception 'anon pudo leer event_invitations';
+exception when insufficient_privilege then
+  raise notice 'anon: lectura de event_invitations denegada OK';
+end $$;
+
+-- El invitado acepta con el email del JWT y queda como manager del evento.
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"99999999-9999-9999-9999-999999999999","role":"authenticated","email":"native.invitee@example.com"}';
+do $$
+declare r jsonb; n int;
+begin
+  r := public.accept_event_invitation('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+  if r ->> 'status' <> 'accepted' then raise exception 'aceptación: %', r; end if;
+  if r ->> 'role' <> 'manager' then raise exception 'rol aceptado: %', r; end if;
+  select count(*) into n from public.event_members
+   where event_id = 'a0000000-0000-0000-0000-000000000001'
+     and user_id = '99999999-9999-9999-9999-999999999999';
+  if n <> 1 then raise exception 'no se creó la membresía'; end if;
+  select count(*) into n from public.events where id = 'a0000000-0000-0000-0000-000000000001';
+  if n <> 1 then raise exception 'el invitado no ve el evento tras aceptar'; end if;
+  select count(*) into n from public.events where id = 'b0000000-0000-0000-0000-000000000001';
+  if n <> 0 then raise exception 'el invitado ve el evento de B'; end if;
+end $$;
+
+-- Otra persona no puede reutilizar el token ya aceptado.
+set local request.jwt.claims = '{"sub":"88888888-8888-8888-8888-888888888888","role":"authenticated","email":"intruder@example.com"}';
+do $$
+declare r jsonb; n int;
+begin
+  r := public.accept_event_invitation('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+  if r ->> 'status' <> 'already_used' then raise exception 'esperaba already_used, obtuve %', r; end if;
+  select count(*) into n from public.event_members
+   where user_id = '88888888-8888-8888-8888-888888888888';
+  if n <> 0 then raise exception 'el intruso obtuvo membresía'; end if;
+end $$;
+
+-- ===========================================================================
+-- 0014: providers.depends_on no puede cruzar de inquilino
+-- ===========================================================================
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"11111111-1111-1111-1111-111111111111","role":"authenticated"}';
+do $$
+declare n int;
+begin
+  begin
+    insert into public.providers (event_id, category, name, qr_token, depends_on)
+    values ('a0000000-0000-0000-0000-000000000001', 'audio', 'Dep cruzada', 'qr-dep-cross',
+            'b2000000-0000-0000-0000-000000000001');
+    raise exception 'A: creó un provider dependiente del provider de B';
+  exception when insufficient_privilege then null;
+  end;
+
+  begin
+    update public.providers set depends_on = 'b2000000-0000-0000-0000-000000000001'
+     where id = 'a2000000-0000-0000-0000-000000000001';
+    raise exception 'A: movió su dependencia al provider de B';
+  exception when insufficient_privilege then null;
+  end;
+
+  -- Control positivo: no romper la dependencia legítima ni el caso nulo.
+  insert into public.providers (event_id, category, name, qr_token, depends_on)
+  values ('a0000000-0000-0000-0000-000000000001', 'audio', 'Dep propia', 'qr-dep-own',
+          'a2000000-0000-0000-0000-000000000001');
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'A: se rechazó una dependencia propia'; end if;
+
+  insert into public.providers (event_id, category, name, qr_token)
+  values ('a0000000-0000-0000-0000-000000000001', 'audio', 'Sin dependencia', 'qr-dep-null');
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'A: se rechazó un provider sin dependencia'; end if;
+
+  raise notice 'A: depends_on no cruza de inquilino OK';
+end $$;
+
+rollback;
+
+\echo 'RLS isolation suite: PASS'

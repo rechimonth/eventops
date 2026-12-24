@@ -1,16 +1,47 @@
 import React, { useEffect, useState } from 'react';
 import { View, Text, FlatList } from 'react-native';
-import { supabase } from '../lib/supabase';
+import { database } from '../db/database';
+import { observeAuditLogs } from '../db/repository';
+import type { AuditLogModel } from '../db/models';
+import { formatAuditLine } from './format';
 
 // Auditoría: quién modificó qué (pareja 1 vs pareja 2 vs planner).
-export function AuditList({ eventId }: { eventId: string }) {
-  const [rows, setRows] = useState<any[]>([]);
+// HITO 41: se lee del espejo local que llena el pull (audit_logs es pull-only),
+// así que sigue mostrando lo último sincronizado aunque el salón no tenga red.
+// El RLS ya acota qué eventos ve cada rol; acá no se filtra por usuario.
+export function AuditList({ eventId, limit = 50 }: { eventId: string; limit?: number }) {
+  const [rows, setRows] = useState<AuditLogModel[]>([]);
+
   useEffect(() => {
-    supabase.from('audit_logs').select('*').eq('event_id', eventId).order('created_at', { ascending: false }).limit(50)
-      .then(({ data }) => setRows(data ?? []));
-  }, [eventId]);
+    const sub = observeAuditLogs(database, eventId, limit).subscribe({
+      next: setRows,
+      error: () => setRows([]),
+    });
+    return () => sub.unsubscribe();
+  }, [eventId, limit]);
+
   return (
-    <FlatList data={rows} keyExtractor={(r) => r.id}
-      renderItem={({ item }) => <View style={{ padding: 8 }}><Text>{item.created_at} — {item.actor} {item.action} {item.entity}:{item.entity_id}</Text></View>} />
+    <FlatList
+      data={rows}
+      keyExtractor={(row) => row.id}
+      ListEmptyComponent={
+        <Text style={{ padding: 8, fontFamily: 'monospace' }}>
+          Sin cambios registrados todavía.
+        </Text>
+      }
+      renderItem={({ item }) => (
+        <View style={{ padding: 8 }}>
+          <Text style={{ fontFamily: 'monospace' }}>
+            {formatAuditLine({
+              actor: item.actor,
+              action: item.action,
+              entity: item.entity,
+              entityId: item.entityId,
+              at: item.createdAt ?? item.updatedAt,
+            })}
+          </Text>
+        </View>
+      )}
+    />
   );
 }

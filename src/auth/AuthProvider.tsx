@@ -1,6 +1,8 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { useRouter, useSegments } from 'expo-router';
 import { supabase } from '../lib/supabase';
+import { readPendingInvite, resolvePostLoginRoute } from '../lib/pendingInvite';
+import { applyTenantTransition, defaultTenantDeps } from '../db/localTenant';
 
 // Auth Flow protegido: Login -> Dashboard (organizador) vs Guest -> Kiosk.
 // Sin dependencias circulares: el guard vive solo aquí.
@@ -10,21 +12,50 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<any>(null);
   const router = useRouter();
   const segments = useSegments() as string[];
+  const resuming = useRef(false);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => setSession(data.session ?? null));
-    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
+    const deps = defaultTenantDeps();
+    // HITO 44: aislar el almacenamiento local ANTES de exponer la sesión. Si la
+    // purga del inquilino anterior falla, no se activa la sesión nueva (fail
+    // closed): es preferible negar el login a mostrar datos de otra persona.
+    const adoptSession = async (next: any) => {
+      try {
+        await applyTenantTransition(next?.user?.id ?? null, deps);
+      } catch (error) {
+        console.warn('[auth] aislamiento local falló; no se expone la sesión', error);
+        return;
+      }
+      setSession(next ?? null);
+    };
+    supabase.auth.getSession().then(({ data }) => void adoptSession(data.session));
+    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => void adoptSession(s));
     return () => sub.subscription.unsubscribe();
   }, []);
 
   useEffect(() => {
     const inAuth = segments[0] === '(auth)';
     const inGuest = segments[0] === '(guest)';
-    if (!session && !inAuth && !inGuest) router.replace('/(auth)/login' as any);
-    if (session && inAuth) router.replace('/(organizer)/dashboard' as any);
+    // HITO 33: la aceptación de invitación se ve sin sesión (pide login desde la
+    // propia pantalla); si no, el guard borraría el token del enlace.
+    const inInvite = segments[0] === 'invite';
+    // RSVP público por slug: solo opera sobre la capability de esa invitación
+    // y no necesita una sesión ni acceso a la base local del organizador.
+    const inPublicRsvp = segments[0] === 'rsvp';
+    if (!inAuth) resuming.current = false;
+    if (!session && !inAuth && !inGuest && !inInvite && !inPublicRsvp) router.replace('/(auth)/login' as any);
+    if (session && inAuth && !resuming.current) {
+      // HITO 34: si el usuario venía de una invitación, retomarla en vez de
+      // mandarlo al panel. `resuming` evita dobles navegaciones por el cambio
+      // de segmentos que dispara el propio replace.
+      resuming.current = true;
+      void readPendingInvite().then((token) => {
+        router.replace(resolvePostLoginRoute(token) as any);
+      });
+    }
   }, [session, segments]);
 
-  return <Ctx.Provider value={{ session, role: session ? 'organizador' : 'invitado' }}>{children}</Ctx.Provider>;
+  return <Ctx.Provider value={{ session, role: session ? 'autenticado' : 'invitado' }}>{children}</Ctx.Provider>;
 }
 
 export const useAuth = () => useContext(Ctx);

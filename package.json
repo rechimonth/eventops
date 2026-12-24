@@ -9,32 +9,58 @@
     "ios": "expo run:ios",
     "web": "expo start --web",
     "test": "jest",
-    "test:logic": "jest __tests__/budget.test.ts __tests__/gantt.test.ts __tests__/retry.test.ts __tests__/sync.test.ts __tests__/landing.test.ts",
+    "test:logic": "jest __tests__/qrPayload.test.ts __tests__/qrScanner.test.ts __tests__/fieldCrypto.test.ts __tests__/backgroundPull.test.ts __tests__/secureSession.test.ts __tests__/authStorage.test.ts __tests__/budget.test.ts __tests__/gantt.test.ts __tests__/retry.test.ts __tests__/retryDrain.test.ts __tests__/sync.test.ts __tests__/syncErrors.test.ts __tests__/mapping.test.ts __tests__/cursor.test.ts __tests__/landing.test.ts __tests__/briefingPdf.test.ts __tests__/storage.test.ts __tests__/dispatch.test.ts __tests__/inviteSlug.test.ts __tests__/team.test.ts __tests__/members.test.ts __tests__/pullPager.test.ts __tests__/pushBatch.test.ts __tests__/singleFlight.test.ts __tests__/syncLoop.test.ts __tests__/deadLetter.test.ts __tests__/queueDedupe.test.ts __tests__/queueAtRest.test.ts __tests__/membersCache.test.ts __tests__/inviteMember.test.ts __tests__/aiClient.test.ts __tests__/invitations.test.ts __tests__/pendingInvite.test.ts __tests__/membersOutbox.test.ts __tests__/keyRecoveryGuard.test.ts __tests__/membersDeadLetter.test.ts __tests__/aiPanel.test.ts __tests__/checkin.test.ts __tests__/audit.test.ts __tests__/pushOrder.test.ts __tests__/pushAll.test.ts __tests__/localTenant.test.ts __tests__/logoutGuard.test.ts __tests__/logoutReport.test.ts __tests__/serverAuth.test.ts __tests__/publicRsvp.test.ts __tests__/seatAssignment.test.ts __tests__/kiosk.test.ts __tests__/localMaintenance.test.ts __tests__/backupFormat.test.ts",
+    "test:rls": "node supabase/tests/rls_isolation.mjs",
+    "test:lww": "node supabase/tests/lww_conflict.mjs",
+    "test:rls:pg": "bash scripts/test-rls.sh",
+    "test:sync:pg": "tsc -p tsconfig.sync-test.json && node supabase/tests/sync_two_users.mjs",
+    "test:sync:wm": "jest __tests__/syncEngine.wm.test.ts __tests__/repository.wm.test.ts __tests__/fieldEncryption.wm.test.ts __tests__/syncConcurrency.wm.test.ts __tests__/checkin.wm.test.ts __tests__/audit.wm.test.ts __tests__/pushAll.wm.test.ts __tests__/localTenant.wm.test.ts __tests__/localBackup.wm.test.ts --forceExit",
     "test:e2e": "detox test",
+    "preflight": "node scripts/preflight-branch.mjs",
     "typecheck": "tsc --noEmit",
-    "sync:check": "ts-node scripts/check-sync.ts"
+    "sync:check": "ts-node scripts/check-sync.ts",
+    "preflight:staging": "node scripts/staging-preflight.mjs --config-only",
+    "test:staging-preflight": "node scripts/staging-preflight.mjs --self-test",
+    "build:server": "tsc -p tsconfig.server.json",
+    "start:server": "node dist/functions/server.js"
   },
   "dependencies": {
+    "@noble/ciphers": "^1.3.0",
     "@nozbe/watermelondb": "^0.25.5",
     "@react-native-async-storage/async-storage": "~1.21.0",
-    "@react-native-community/netinfo": "^11.2.0",
+    "@react-native-community/netinfo": "11.1.0",
     "@react-navigation/native": "^6.1.9",
     "@supabase/supabase-js": "^2.39.0",
     "expo": "~50.0.0",
-    "expo-contacts": "~12.3.0",
+    "expo-application": "~5.8.4",
+    "expo-background-fetch": "~11.8.0",
+    "expo-camera": "~14.1.3",
+    "expo-constants": "~15.4.6",
+    "expo-contacts": "~12.8.2",
+    "expo-crypto": "~12.8.1",
+    "expo-dev-client": "~3.3.12",
+    "expo-device": "~5.9.4",
     "expo-linking": "~6.2.2",
     "expo-print": "~12.8.0",
     "expo-router": "~3.4.0",
+    "expo-secure-store": "~12.8.1",
+    "expo-status-bar": "~1.11.1",
+    "expo-task-manager": "~11.7.0",
     "express": "^4.19.2",
     "nativewind": "^4.0.0",
     "react": "18.2.0",
-    "react-native": "0.73.0",
+    "react-native": "0.73.6",
     "react-native-gesture-handler": "~2.14.0",
     "react-native-reanimated": "~3.6.0",
-    "sentry-expo": "~7.0.0",
-    "zustand": "^4.5.0"
+    "react-native-safe-area-context": "4.8.2",
+    "react-native-screens": "~3.29.0",
+    "sentry-expo": "~7.2.0",
+    "zustand": "^4.5.0",
+    "expo-file-system": "~16.0.9"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "@morrowdigital/watermelondb-expo-plugin": "^2.3.3",
     "@types/express": "^4.17.21",
     "@types/jest": "^29.5.0",
     "@types/node": "^20.12.0",
@@ -46,7 +72,13 @@
   },
   "jest": {
     "preset": "react-native",
-    "setupFiles": ["<rootDir>/jest.setup.js"],
-    "testPathIgnorePatterns": ["/node_modules/", "\\.e2e\\.ts$"]
+    "forceExit": true,
+    "setupFiles": [
+      "<rootDir>/jest.setup.js"
+    ],
+    "testPathIgnorePatterns": [
+      "/node_modules/",
+      "\\.e2e\\.ts$"
+    ]
   }
 }

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="690" viewBox="0 0 1280 690" role="img" aria-labelledby="title desc">
+<title id="title">Arquitectura de EventOps</title><desc id="desc">Arquitectura móvil offline-first con base local, motor de sincronización, Supabase y API backend.</desc>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0B1220"/><stop offset="1" stop-color="#101D30"/></linearGradient><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0 L9 3 L0 6 Z" fill="#6EDCF3"/></marker></defs>
+<rect width="1280" height="690" rx="24" fill="url(#bg)"/>
+<g font-family="Inter,Segoe UI,Arial,sans-serif">
+<text x="64" y="66" fill="#F8FAFC" font-size="30" font-weight="700">Arquitectura offline-first</text>
+<text x="64" y="98" fill="#91A7C0" font-size="16">La interfaz lee y escribe localmente; la red habilita la sincronización con servicios remotos.</text>
+<!-- mobile boundary -->
+<rect x="55" y="142" width="710" height="465" rx="20" fill="#101A2A" stroke="#42617F" stroke-width="2"/>
+<text x="82" y="178" fill="#79DDF5" font-size="15" font-weight="700" letter-spacing="1.5">APLICACIÓN EXPO / REACT NATIVE</text>
+<rect x="88" y="212" width="250" height="105" rx="14" fill="#1A2A40" stroke="#3E5B7A"/>
+<text x="112" y="250" fill="#F8FAFC" font-size="20" font-weight="650">Pantallas y estado</text><text x="112" y="279" fill="#A9BED3" font-size="14">Expo Router · LiveProvider</text>
+<rect x="382" y="212" width="335" height="105" rx="14" fill="#153329" stroke="#347B60"/>
+<text x="408" y="250" fill="#E5FFF1" font-size="20" font-weight="650">Base de datos local</text><text x="408" y="279" fill="#A9D6C0" font-size="14">WatermelonDB · SQLite en Android</text>
+<path d="M338 264 H378" stroke="#6EDCF3" stroke-width="3" marker-end="url(#arrow)"/>
+<rect x="88" y="362" width="629" height="93" rx="14" fill="#1D2B3F" stroke="#45617F"/>
+<text x="112" y="398" fill="#F8FAFC" font-size="20" font-weight="650">Motor de sincronización</text>
+<text x="112" y="428" fill="#AEC1D6" font-size="14">NetInfo · cursor · lotes · reintentos · resolución LWW · outbox</text>
+<path d="M550 317 V356" stroke="#6EDCF3" stroke-width="3" marker-end="url(#arrow)"/>
+<rect x="88" y="496" width="629" height="76" rx="14" fill="#172638" stroke="#49637F"/>
+<text x="112" y="527" fill="#DDEAF6" font-size="17" font-weight="650">Protección local de campos y cola de colaboradores</text>
+<text x="112" y="551" fill="#9DB3CA" font-size="13">AES-256-GCM · clave local SecureStore en build nativo · fallo cerrado</text>
+<!-- remote -->
+<rect x="820" y="142" width="405" height="218" rx="20" fill="#101A2A" stroke="#3D6A82" stroke-width="2"/>
+<text x="850" y="178" fill="#79DDF5" font-size="15" font-weight="700" letter-spacing="1.5">SERVICIOS REMOTOS</text>
+<rect x="850" y="212" width="345" height="112" rx="14" fill="#193044" stroke="#3F7891"/>
+<text x="878" y="252" fill="#F8FAFC" font-size="22" font-weight="700">Supabase</text><text x="878" y="281" fill="#B2D3E3" font-size="15">Postgres · Auth · RLS · RPC</text>
+<path d="M765 405 H800 V266 H846" stroke="#6EDCF3" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+<text x="778" y="388" fill="#8CCFE1" font-size="13">HTTPS / sync</text>
+<rect x="820" y="402" width="405" height="170" rx="20" fill="#101A2A" stroke="#6A5264" stroke-width="2"/>
+<text x="850" y="438" fill="#F6B6C2" font-size="15" font-weight="700" letter-spacing="1.5">API INDEPENDIENTE</text>
+<rect x="850" y="463" width="345" height="83" rx="14" fill="#342531" stroke="#875D70"/>
+<text x="878" y="496" fill="#FFF5F7" font-size="20" font-weight="650">Express · JWT</text><text x="878" y="522" fill="#E0BFC9" font-size="14">RSVP público · IA · webhooks verificados</text>
+<path d="M765 280 H800 V505 H846" stroke="#F49AAF" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+<text x="780" y="490" fill="#F2AFC0" font-size="13">HTTPS / API</text>
+<text x="64" y="644" fill="#8298B1" font-size="14">Modo offline: la app conserva las escrituras locales y difiere el envío hasta recuperar conectividad.</text>
+</g></svg>

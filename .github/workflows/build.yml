@@ -1,6 +1,7 @@
-# FASE 10: CI en la nube — esquiva el bloqueo de red local.
-# Solo se necesita red para `git push`; GitHub compila y testea por nosotros.
+# CI de validación de la release candidate. El APK y el acceso al Supabase remoto se ejecutan
+# únicamente desde el workflow manual "EventOps staging".
 name: eventops-build
+
 on:
   push:
     branches: [main]
@@ -17,27 +18,53 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund --legacy-peer-deps
       - run: npm run test:logic
+      - run: npm run test:rls
+      - run: npm run test:lww
+      - run: npm run test:sync:pg
+      - run: npm run test:sync:wm
       - run: npm run typecheck
-  eas-preview:
-    needs: verify
-    if: github.ref == 'refs/heads/main'
+      - name: Compile standalone backend runtime
+        run: npm run build:server
+      - name: Validate production container build
+        run: docker build --tag eventops-backend:ci .
+      - name: Smoke-test backend container runtime
+        run: bash scripts/smoke-backend-container.sh
+
+  rls-pg:
     runs-on: ubuntu-latest
-    env:
-      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: RLS owner isolation on real PostgreSQL
+        env:
+          EVENTOPS_USE_EXTERNAL_PG: 'true'
+          PGHOST: localhost
+          PGPORT: '5432'
+          PGUSER: postgres
+          PGPASSWORD: postgres
+        run: bash scripts/test-rls.sh
+
+  staging-config:
+    needs: verify
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - if: env.EXPO_TOKEN != ''
-        uses: expo/expo-github-action@v8
-        with:
-          eas-version: latest
-          token: ${{ secrets.EXPO_TOKEN }}
-      - if: env.EXPO_TOKEN != ''
-        run: npm ci --no-audit --no-fund --legacy-peer-deps
-      - if: env.EXPO_TOKEN != ''
-        run: eas build -p android --profile preview --non-interactive
-      - if: env.EXPO_TOKEN == ''
-        run: echo 'EXPO_TOKEN no configurado - build EAS omitido (verify ya paso).'
+      - name: Validate static staging configuration
+        run: npm run preflight:staging
+      - name: Test fail-closed staging guard
+        run: npm run test:staging-preflight

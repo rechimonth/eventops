@@ -1,10 +1,14 @@
 # deps
 node_modules/
 .expo/
+# harness state (OpenHands)
+.openhands/
 # build outputs
 android/
 ios/
 dist/
+# compiled helpers for the two-user sync integration test
+.test-build/
 # env & secrets
 .env
 .env.local
