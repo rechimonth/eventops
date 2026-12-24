@@ -433,6 +433,12 @@ export async function restoreLocalBackup(
   validateFieldEnvelopesWithRecoveryCode(recoveryCode, payload);
 
   return withExclusiveLocalMaintenance(async () => {
+    // Re-check the account after acquiring exclusivity; the session may have
+    // changed while the file was being selected/decrypted.
+    const lockedUserId = await currentAuthenticatedUserId();
+    if (lockedUserId !== userId || payload.createdByUserId !== lockedUserId) {
+      throw new Error('La sesión cambió durante la restauración. No se modificó el almacenamiento local.');
+    }
     const db = database as unknown as LocalDatabase;
     const before = await captureRawSnapshot(db, AsyncStorage);
     let databaseChanged = false;
