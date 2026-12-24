@@ -389,19 +389,22 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const restoreEncryptionKey = useCallback(async (recoveryCode: string) => {
-    const restored = await restoreFieldEncryptionRecoveryCode(recoveryCode, {
-      probeExistingEncryptedData: () => findExistingEncryptedData(database, AsyncStorage),
-    });
-    if (restored.status !== 'enabled') {
-      throw new Error(restored.message ?? 'No se pudo restaurar la clave local');
-    }
+    const { withExclusiveLocalMaintenance } = await import('../db/localBackup');
+    await withExclusiveLocalMaintenance(async () => {
+      const restored = await restoreFieldEncryptionRecoveryCode(recoveryCode, {
+        probeExistingEncryptedData: () => findExistingEncryptedData(database, AsyncStorage),
+      });
+      if (restored.status !== 'enabled') {
+        throw new Error(restored.message ?? 'No se pudo restaurar la clave local');
+      }
 
-    const sealed = await sealExistingRows(database, { store: AsyncStorage });
-    if (sealed.failed > 0) {
-      throw new Error(
-        `La clave se restauró, pero no se pudieron cifrar ${sealed.failed} registros legacy. No cierres la app y conservá el código de recuperación.`,
-      );
-    }
+      const sealed = await sealExistingRows(database, { store: AsyncStorage, force: true });
+      if (sealed.failed > 0) {
+        throw new Error(
+          `La clave se restauró, pero no se pudieron cifrar ${sealed.failed} registros legacy. No cierres la app y conservá el código de recuperación.`,
+        );
+      }
+    });
 
     setError(null);
     setLoading(true);
