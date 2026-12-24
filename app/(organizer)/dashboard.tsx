@@ -15,7 +15,7 @@ import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
 import { LogoutButton } from '../../src/auth/LogoutButton';
 import { SeatingPlanV2 } from '../../src/seating/SeatingPlanV2';
 import { buildPublicRsvpUrl } from '../../src/lib/publicRsvp';
-import { exportFieldEncryptionRecoveryCode } from '../../src/db/keyStore';
+import { exportLocalBackupRecoveryCode } from '../../src/db/localBackup';
 import type { TNode } from '../../src/logistics/gantt';
 
 // Mission Control: Gantt + QR/despacho + Shadow Budget + semáforo.
@@ -803,7 +803,7 @@ function LocalEncryptionRecoveryPanel() {
     setError(null);
     setBusy(true);
     try {
-      const code = await exportFieldEncryptionRecoveryCode();
+      const code = await exportLocalBackupRecoveryCode();
       setRecoveryCode(code);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
