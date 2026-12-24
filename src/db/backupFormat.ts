@@ -227,6 +227,13 @@ export function validateLocalBackupPayload(
       options.allowedAsyncStoragePrefixes.some((prefix) => key.startsWith(prefix));
     if (!allowed) fail(`clave AsyncStorage fuera del alcance del backup: ${key}`);
     if (typeof value !== 'string') fail(`valor AsyncStorage inválido: ${key}`);
+    const cachePrefix = '@eventops/members-cache/';
+    if (key.startsWith(cachePrefix)) {
+      const eventId = key.slice(cachePrefix.length);
+      if (!eventId || eventId.includes('/') || !eventIds.has(eventId)) {
+        fail('la caché de colaboradores referencia un evento ausente del backup');
+      }
+    }
     storageChars += value.length;
     if (storageChars > 8 * 1024 * 1024) fail('las colas y cachés superan el tamaño permitido');
     keyCount += 1;
