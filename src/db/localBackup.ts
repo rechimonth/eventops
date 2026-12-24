@@ -268,7 +268,9 @@ export async function exportLocalBackupRecoveryCode(): Promise<string> {
   const { database } = await import('./database');
   const collection = database.get('events');
   const liveEvents = await collection.query().fetch() as unknown as Array<{ ownerId?: string }>;
-  const deletedEventIds = await database.adapter.getDeletedRecords('events');
+  const deletedEventIds = await (database.adapter as typeof database.adapter & {
+    getDeletedRecords(table: string): Promise<string[]>;
+  }).getDeletedRecords('events');
   const deletedEvents = await Promise.all(
     deletedEventIds.map((id) => collection.find(id)),
   ) as unknown as Array<{ ownerId?: string }>;
