@@ -196,7 +196,17 @@ export async function captureRawSnapshot(
     }
 
     const allKeys = await store.getAllKeys();
-    const includedKeys = allKeys.filter(backupStorageKey);
+    const eventIds = new Set<string>([
+      ...tables.events.map((row) => row.id),
+      ...deletedRecords.events.map((row) => row.id),
+    ]);
+    const includedKeys = allKeys.filter((key) => {
+      if (!backupStorageKey(key)) return false;
+      const scopedPrefix = TENANT_STORAGE_PREFIXES.find((prefix) => key.startsWith(prefix));
+      if (!scopedPrefix) return true;
+      const eventId = key.slice(scopedPrefix.length);
+      return eventId.length > 0 && !eventId.includes('/') && eventIds.has(eventId);
+    });
     const asyncStorage: Record<string, string> = {};
     for (const key of includedKeys) {
       const value = await store.getItem(key);
