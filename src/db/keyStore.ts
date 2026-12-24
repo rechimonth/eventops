@@ -197,8 +197,30 @@ export function validateFieldEnvelopesWithRecoveryCode(
         ) {
           throw new Error('snapshot inválido');
         }
+        const ops = (snapshotPayload as Record<string, unknown>).ops as unknown[];
+        for (const op of ops) {
+          if (!op || typeof op !== 'object' || Array.isArray(op)) {
+            throw new Error('operación inválida');
+          }
+          const record = op as Record<string, unknown>;
+          if (
+            typeof record.eventId !== 'string' || !record.eventId.trim() ||
+            typeof record.userId !== 'string' || !record.userId.trim() ||
+            !['upsert', 'role', 'remove'].includes(String(record.kind)) ||
+            typeof record.queuedAt !== 'number' || !Number.isFinite(record.queuedAt) ||
+            (record.kind !== 'remove' && !['owner', 'manager', 'staff'].includes(String(record.role)))
+          ) {
+            throw new Error('operación incompleta');
+          }
+          if (
+            record.reason !== undefined &&
+            !['offline', 'auth', 'forbidden', 'schema', 'conflict', 'server', 'unknown'].includes(String(record.reason))
+          ) {
+            throw new Error('motivo inválido');
+          }
+        }
       } catch {
-        throw new Error('No se pudo autenticar el outbox de colaboradores ' + queueKey + '.');
+        throw new Error('No se pudo autenticar o validar el outbox de colaboradores ' + queueKey + '.');
       }
     }
   }
