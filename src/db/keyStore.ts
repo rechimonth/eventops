@@ -28,6 +28,8 @@ import {
   type RandomBytes,
 } from './fieldCrypto';
 import { resolveSecureStore, secureKeyFor, type SecureKVStore } from '../lib/secureSessionStorage';
+import { isSealedPayload } from '../sync/queueCrypto';
+import { LOCAL_BACKUP_TABLES } from './backupFormat';
 
 export const FIELD_KEY_ID = '@eventops/db-field-key-v1';
 export const FIELD_RECOVERY_PREFIX = 'eventops-recovery-v1:';
@@ -133,6 +135,70 @@ export function validateFieldEnvelopesWithRecoveryCode(
             ' del backup. No se modificó el almacenamiento local.',
           );
         }
+      }
+    }
+  }
+
+  const asyncStorage = (snapshot as { asyncStorage?: Record<string, string> }).asyncStorage;
+  if (asyncStorage) {
+    const knownTables = new Set<string>(LOCAL_BACKUP_TABLES);
+    for (const queueKey of ['@eventops/retry-queue', '@eventops/retry-dead-letter']) {
+      const raw = asyncStorage[queueKey];
+      if (raw === undefined) continue;
+      let items: unknown;
+      try { items = JSON.parse(raw); } catch {
+        throw new Error('La cola cifrada ' + queueKey + ' contiene JSON inválido.');
+      }
+      if (!Array.isArray(items)) throw new Error('La cola cifrada ' + queueKey + ' no tiene una lista válida.');
+      for (const item of items) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          throw new Error('La cola cifrada ' + queueKey + ' contiene una operación inválida.');
+        }
+        const record = item as Record<string, unknown>;
+        const table = record.table;
+        if (typeof record.id !== 'string' || !record.id ||
+            typeof table !== 'string' || !knownTables.has(table) ||
+            (record.op !== 'upsert' && record.op !== 'soft-delete') ||
+            !Number.isInteger(record.attempts) || Number(record.attempts) < 0 ||
+            typeof record.nextRetryAt !== 'number' || !Number.isFinite(record.nextRetryAt) ||
+            !isSealedPayload(record.payload)) {
+          throw new Error('La cola cifrada ' + queueKey + ' contiene un registro incompleto o fuera de alcance.');
+        }
+        try {
+          const decoded = cipher.open(record.payload.__eventops_sealed, aadFor(table, 'payload'));
+          const payload = JSON.parse(decoded) as unknown;
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            throw new Error('payload inválido');
+          }
+        } catch {
+          throw new Error('No se pudo autenticar un payload de la cola ' + queueKey + '.');
+        }
+      }
+    }
+
+    for (const queueKey of ['@eventops/members-outbox', '@eventops/members-outbox-dead']) {
+      const raw = asyncStorage[queueKey];
+      if (raw === undefined) continue;
+      let envelope: unknown;
+      try { envelope = JSON.parse(raw); } catch {
+        throw new Error('El outbox cifrado ' + queueKey + ' contiene JSON inválido.');
+      }
+      if (!isSealedPayload(envelope)) {
+        throw new Error('El outbox ' + queueKey + ' no quedó cifrado antes de restaurar.');
+      }
+      try {
+        const decoded = cipher.open(envelope.__eventops_sealed, aadFor('event_members', 'payload'));
+        const snapshotPayload = JSON.parse(decoded) as unknown;
+        if (
+          !snapshotPayload || typeof snapshotPayload !== 'object' ||
+          Array.isArray(snapshotPayload) ||
+          (snapshotPayload as Record<string, unknown>).v !== 1 ||
+          !Array.isArray((snapshotPayload as Record<string, unknown>).ops)
+        ) {
+          throw new Error('snapshot inválido');
+        }
+      } catch {
+        throw new Error('No se pudo autenticar el outbox de colaboradores ' + queueKey + '.');
       }
     }
   }
