@@ -558,6 +558,36 @@ describe('llave del cifrado en reposo', () => {
       .toThrow(/No se pudo autenticar un payload de la cola/);
   });
 
+  test('rechaza un upsert en cola si el registro ya es tombstone en el backup', () => {
+    const code = FIELD_RECOVERY_PREFIX + '11'.repeat(32);
+    const envelope = createFieldCipher(KEY, fixedIv).seal(
+      JSON.stringify({ id: 'guest-deleted', event_id: 'event-1', full_name: 'Ana Pérez' }),
+      'guests.payload',
+    );
+    const snapshot = {
+      tables: { events: [{ id: 'event-1' }] },
+      deletedRecords: {
+        guests: [{
+          id: 'guest-deleted',
+          event_id: 'event-1',
+          _status: 'deleted',
+        }],
+      },
+      asyncStorage: {
+        '@eventops/retry-queue': JSON.stringify([{
+          id: 'retry-stale-upsert',
+          table: 'guests',
+          op: 'upsert',
+          attempts: 0,
+          nextRetryAt: 1766500000000,
+          payload: { __eventops_sealed: envelope },
+        }]),
+      },
+    };
+    expect(() => validateFieldEnvelopesWithRecoveryCode(code, snapshot))
+      .toThrow(/No se pudo autenticar un payload de la cola/);
+  });
+
   test('solo acepta soft-delete cuando el registro está preservado como tombstone', () => {
     const code = FIELD_RECOVERY_PREFIX + '11'.repeat(32);
     const cipher = createFieldCipher(KEY, fixedIv);
