@@ -30,7 +30,7 @@ Se incluyen exclusivamente las claves allowlist de `src/db/localTenant.ts` y las
 - caché local de miembros por evento;
 - invitación pendiente.
 
-Al crear el backup, los payloads legacy de las colas se normalizan a sobres AES-GCM. La restauración vuelve a cifrar los payloads legacy usando la clave del archivo antes de escribirlos en AsyncStorage.
+Al crear el backup, los payloads legacy de las colas se normalizan a sobres AES-GCM. La restauración vuelve a cifrar los payloads legacy usando la clave del archivo antes de escribirlos en AsyncStorage. Antes de cualquier reemplazo, EventOps autentica individualmente cada sobre de retry y cada snapshot del outbox con su AAD correspondiente, y valida la estructura de las operaciones y roles de colaboradores.
 
 ## Datos que se excluyen
 
@@ -75,7 +75,9 @@ Si una fila sensible sigue en texto plano o una cola está dañada, la creación
 
 Antes de modificar los datos, EventOps autentica el AES-GCM, verifica el usuario, compara la versión de schema, valida referencias, estados de sincronización, tombstones, contadores y allowlist de AsyncStorage. Si falla alguna comprobación, no reemplaza la base local.
 
-Durante la restauración se pausa la sincronización y se bloquean los escritores de colas. Se captura una copia del estado local actual para intentar revertir SQLite y AsyncStorage si una escritura falla. Si también falla la reversión, no sigas usando la app hasta recuperar el almacenamiento.
+Durante backup y restauración se pausa la sincronización interactiva y headless. Un único gate de mantenimiento espera a que terminen las mutaciones locales activas y después bloquea nuevas operaciones completas de WatermelonDB (incluidas sus lecturas previas a la escritura), las cuatro colas offline, la caché de miembros y la invitación pendiente. El sellado legacy de inicio y la recuperación manual de clave usan el mismo gate. Así el snapshot no mezcla filas de momentos distintos ni permite que un modelo leído antes de restaurar vuelva a escribirse sobre la base nueva.
+
+La restauración captura una copia del estado local actual e intenta revertir SQLite y AsyncStorage si una operación devuelve un error. **No existe una transacción atómica común entre SQLite, AsyncStorage y SecureStore:** un cierre forzado o pérdida de energía en medio de la operación puede interrumpir la reversión. Conservá el archivo y el código originales hasta abrir la app y verificar los datos; si la app se interrumpe durante la restauración, repetí el procedimiento desde el backup externo. Si también falla la reversión automática, no sigas usando la app hasta recuperar el almacenamiento.
 
 Una vez importada la clave, el sincronizador se reanuda. Supabase no se sobrescribe como parte de la importación.
 
