@@ -112,6 +112,12 @@ export function validateFieldEnvelopesWithRecoveryCode(
 
   const liveTables = snapshot.tables as Record<string, Array<Record<string, unknown>>>;
   const deletedTables = snapshot.deletedRecords as Record<string, Array<Record<string, unknown>>>;
+  const eventIds = new Set<string>(
+    [...(liveTables.events ?? []), ...(deletedTables.events ?? [])]
+      .map((row) => row.id)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0),
+  );
+  const createdByUserId = (snapshot as { createdByUserId?: unknown }).createdByUserId;
 
   for (const [table, columns] of Object.entries(SENSITIVE_COLUMNS)) {
     const rows = [
@@ -167,8 +173,25 @@ export function validateFieldEnvelopesWithRecoveryCode(
         try {
           const decoded = cipher.open(record.payload.__eventops_sealed, aadFor(table, 'payload'));
           const payload = JSON.parse(decoded) as unknown;
-          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+          if (
+            !payload || typeof payload !== 'object' || Array.isArray(payload) ||
+            typeof (payload as Record<string, unknown>).id !== 'string' ||
+            !(payload as Record<string, unknown>).id
+          ) {
             throw new Error('payload inválido');
+          }
+          const row = payload as Record<string, unknown>;
+          if (record.op === 'upsert' && table !== 'events' && table !== 'audit_logs') {
+            if (typeof row.event_id !== 'string' || !eventIds.has(row.event_id)) {
+              throw new Error('el payload referencia un evento que no está en el backup');
+            }
+          }
+          if (
+            record.op === 'upsert' && table === 'events' &&
+            typeof createdByUserId === 'string' &&
+            row.owner_id !== createdByUserId
+          ) {
+            throw new Error('el payload de evento no pertenece al owner del backup');
           }
         } catch {
           throw new Error('No se pudo autenticar un payload de la cola ' + queueKey + '.');
@@ -211,6 +234,9 @@ export function validateFieldEnvelopesWithRecoveryCode(
             (record.kind !== 'remove' && !['manager', 'staff'].includes(String(record.role)))
           ) {
             throw new Error('operación incompleta');
+          }
+          if (!eventIds.has(record.eventId)) {
+            throw new Error('el outbox referencia un evento que no está en el backup');
           }
           if (
             record.reason !== undefined &&
