@@ -420,7 +420,7 @@ describe('llave del cifrado en reposo', () => {
       'event_members.payload',
     );
     const snapshot = {
-      tables: { events: [{ id: 'event-1' }] },
+      tables: { events: [{ id: 'event-1' }], guests: [{ id: 'guest-1', event_id: 'event-1' }] },
       deletedRecords: {},
       asyncStorage: {
         '@eventops/retry-queue': JSON.stringify([{
@@ -481,7 +481,10 @@ describe('llave del cifrado en reposo', () => {
       'event_members.payload',
     );
     const snapshot = {
-      tables: { events: [{ id: 'event-1' }] },
+      tables: {
+        events: [{ id: 'event-1' }],
+        guests: [{ id: 'guest-1', event_id: 'event-outside' }],
+      },
       deletedRecords: {},
       asyncStorage: {
         '@eventops/retry-queue': JSON.stringify([{
@@ -525,6 +528,64 @@ describe('llave del cifrado en reposo', () => {
       },
     };
     expect(() => validateFieldEnvelopesWithRecoveryCode(code, snapshot))
+      .toThrow(/No se pudo autenticar un payload de la cola/);
+  });
+
+  test('rechaza retries que apuntan a una fila ausente del snapshot', () => {
+    const code = FIELD_RECOVERY_PREFIX + '11'.repeat(32);
+    const retry = createFieldCipher(KEY, fixedIv).seal(
+      JSON.stringify({ id: 'guest-not-in-backup', event_id: 'event-1' }),
+      'guests.payload',
+    );
+    const snapshot = {
+      tables: { events: [{ id: 'event-1' }] },
+      deletedRecords: {},
+      asyncStorage: {
+        '@eventops/retry-queue': JSON.stringify([{
+          id: 'retry-orphan',
+          table: 'guests',
+          op: 'upsert',
+          attempts: 0,
+          nextRetryAt: 1766500000000,
+          payload: { __eventops_sealed: retry },
+        }]),
+      },
+    };
+    expect(() => validateFieldEnvelopesWithRecoveryCode(code, snapshot))
+      .toThrow(/No se pudo autenticar un payload de la cola/);
+  });
+
+  test('solo acepta soft-delete cuando el registro está preservado como tombstone', () => {
+    const code = FIELD_RECOVERY_PREFIX + '11'.repeat(32);
+    const cipher = createFieldCipher(KEY, fixedIv);
+    const payload = cipher.seal(JSON.stringify({ id: 'guest-deleted' }), 'guests.payload');
+    const base = {
+      tables: { events: [{ id: 'event-1' }] },
+      deletedRecords: {
+        guests: [{ id: 'guest-deleted', event_id: 'event-1', _status: 'deleted' }],
+      },
+      asyncStorage: {
+        '@eventops/retry-queue': JSON.stringify([{
+          id: 'retry-delete',
+          table: 'guests',
+          op: 'soft-delete',
+          attempts: 0,
+          nextRetryAt: 1766500000000,
+          payload: { __eventops_sealed: payload },
+        }]),
+      },
+    };
+    expect(() => validateFieldEnvelopesWithRecoveryCode(code, base)).not.toThrow();
+
+    const activeRecord = {
+      ...base,
+      deletedRecords: {},
+      tables: {
+        events: [{ id: 'event-1' }],
+        guests: [{ id: 'guest-deleted', event_id: 'event-1', _status: 'synced' }],
+      },
+    };
+    expect(() => validateFieldEnvelopesWithRecoveryCode(code, activeRecord))
       .toThrow(/No se pudo autenticar un payload de la cola/);
   });
 
