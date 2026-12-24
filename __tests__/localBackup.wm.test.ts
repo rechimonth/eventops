@@ -134,6 +134,7 @@ describe('backup lógico SQLite + colas locales', () => {
     const storage = fakeStorage({
       '@eventops/retry-queue': JSON.stringify([{ id: 'retry-1', table: 'guests' }]),
       '@eventops/members-cache/event-1': JSON.stringify({ v: 1, members: [] }),
+      '@eventops/members-cache/old-event': JSON.stringify({ v: 1, members: [] }),
       '@eventops/last-user-id': ownerId,
       '@eventops/auth/token': 'must-not-be-read-or-restored',
     });
@@ -146,6 +147,7 @@ describe('backup lógico SQLite + colas locales', () => {
     expect(snapshot.syncMetadata.lastPulledAt).toBe('1766500000000');
     expect(snapshot.asyncStorage['@eventops/last-user-id']).toBeUndefined();
     expect(snapshot.asyncStorage['@eventops/auth/token']).toBeUndefined();
+    expect(snapshot.asyncStorage['@eventops/members-cache/old-event']).toBeUndefined();
 
     await replaceDatabaseSnapshot(target as never, snapshot);
     await replaceTenantStorage(storage as never, snapshot.asyncStorage);
