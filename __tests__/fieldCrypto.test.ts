@@ -461,6 +461,44 @@ describe('llave del cifrado en reposo', () => {
       .toThrow(/No se pudo autenticar un payload de la cola/);
   });
 
+  test('rechaza operaciones offline que referencian un evento ausente del backup', () => {
+    const code = FIELD_RECOVERY_PREFIX + '11'.repeat(32);
+    const cipher = createFieldCipher(KEY, fixedIv);
+    const retryEnvelope = cipher.seal(
+      JSON.stringify({ id: 'guest-1', event_id: 'event-outside' }),
+      'guests.payload',
+    );
+    const outboxEnvelope = cipher.seal(
+      JSON.stringify({
+        v: 1,
+        ops: [{
+          eventId: 'event-outside',
+          userId: 'member-1',
+          kind: 'remove',
+          queuedAt: 1766500000000,
+        }],
+      }),
+      'event_members.payload',
+    );
+    const snapshot = {
+      tables: { events: [{ id: 'event-1' }] },
+      deletedRecords: {},
+      asyncStorage: {
+        '@eventops/retry-queue': JSON.stringify([{
+          id: 'retry-1',
+          table: 'guests',
+          op: 'upsert',
+          attempts: 0,
+          nextRetryAt: 1766500000000,
+          payload: { __eventops_sealed: retryEnvelope },
+        }]),
+        '@eventops/members-outbox': JSON.stringify({ __eventops_sealed: outboxEnvelope }),
+      },
+    };
+    expect(() => validateFieldEnvelopesWithRecoveryCode(code, snapshot))
+      .toThrow(/No se pudo autenticar un payload de la cola/);
+  });
+
   test('rechaza operaciones incompletas dentro del outbox autenticado', () => {
     const code = FIELD_RECOVERY_PREFIX + '11'.repeat(32);
     const cipher = createFieldCipher(KEY, fixedIv);
