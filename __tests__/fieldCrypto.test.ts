@@ -395,6 +395,90 @@ describe('llave del cifrado en reposo', () => {
     })).toThrow(/no se pudo autenticar el campo sensible/i);
   });
 
+  test('autentica los cuatro buckets offline y su AAD antes de restaurar', () => {
+    const code = FIELD_RECOVERY_PREFIX + '11'.repeat(32);
+    const cipher = createFieldCipher(KEY, fixedIv);
+    const retryEnvelope = cipher.seal(
+      JSON.stringify({ id: 'guest-1', event_id: 'event-1', full_name: 'Ana Pérez' }),
+      'guests.payload',
+    );
+    const outboxEnvelope = cipher.seal(
+      JSON.stringify({
+        v: 1,
+        ops: [{
+          eventId: 'event-1',
+          userId: 'member-1',
+          kind: 'role',
+          role: 'staff',
+          queuedAt: 1766500000000,
+        }],
+      }),
+      'event_members.payload',
+    );
+    const deadOutboxEnvelope = cipher.seal(
+      JSON.stringify({ v: 1, ops: [] }),
+      'event_members.payload',
+    );
+    const snapshot = {
+      tables: {},
+      deletedRecords: {},
+      asyncStorage: {
+        '@eventops/retry-queue': JSON.stringify([{
+          id: 'retry-1',
+          table: 'guests',
+          op: 'upsert',
+          attempts: 0,
+          nextRetryAt: 1766500000000,
+          payload: { __eventops_sealed: retryEnvelope },
+        }]),
+        '@eventops/retry-dead-letter': JSON.stringify([]),
+        '@eventops/members-outbox': JSON.stringify({ __eventops_sealed: outboxEnvelope }),
+        '@eventops/members-outbox-dead': JSON.stringify({ __eventops_sealed: deadOutboxEnvelope }),
+      },
+    };
+    expect(() => validateFieldEnvelopesWithRecoveryCode(code, snapshot)).not.toThrow();
+  });
+
+  test('rechaza payload de retry cifrado con otra clave o AAD', () => {
+    const code = FIELD_RECOVERY_PREFIX + '11'.repeat(32);
+    const foreign = createFieldCipher(new Uint8Array(32).fill(0x33), fixedIv)
+      .seal(JSON.stringify({ id: 'guest-1' }), 'providers.payload');
+    const snapshot = {
+      tables: {},
+      deletedRecords: {},
+      asyncStorage: {
+        '@eventops/retry-queue': JSON.stringify([{
+          id: 'retry-1',
+          table: 'guests',
+          op: 'upsert',
+          attempts: 0,
+          nextRetryAt: 1766500000000,
+          payload: { __eventops_sealed: foreign },
+        }]),
+      },
+    };
+    expect(() => validateFieldEnvelopesWithRecoveryCode(code, snapshot))
+      .toThrow(/No se pudo autenticar un payload de la cola/);
+  });
+
+  test('rechaza operaciones incompletas dentro del outbox autenticado', () => {
+    const code = FIELD_RECOVERY_PREFIX + '11'.repeat(32);
+    const cipher = createFieldCipher(KEY, fixedIv);
+    const invalidOutbox = cipher.seal(
+      JSON.stringify({ v: 1, ops: [{ eventId: 'event-1', userId: 'member-1', kind: 'owner' }] }),
+      'event_members.payload',
+    );
+    const snapshot = {
+      tables: {},
+      deletedRecords: {},
+      asyncStorage: {
+        '@eventops/members-outbox': JSON.stringify({ __eventops_sealed: invalidOutbox }),
+      },
+    };
+    expect(() => validateFieldEnvelopesWithRecoveryCode(code, snapshot))
+      .toThrow(/No se pudo autenticar o validar el outbox/);
+  });
+
   test('restaura una clave solo después de autenticar un sobre local', async () => {
     const secure = fakeSecure();
     const envelope = createFieldCipher(KEY, fixedIv).seal('dato local', 'guests.phone');
