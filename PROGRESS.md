@@ -5678,3 +5678,98 @@ rechaza retenciones fuera de rango; `0003..0019` re-aplica sin error.
    `test:lww` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`, `/health/ready`.
 4. Outbox de miembros cifrado sin pérdida de intenciones; verificación en
    dispositivo/dev build (background fetch, SecureStore, cámara, cifrado).
+
+## HITO 61 — Lectura pública de la invitación por slug (RPC + GET /rsvp/:slug): COMPLETADO
+
+### Problema
+
+La pantalla pública de RSVP necesita contexto del evento (nombre, fecha, lugar,
+mesa) pero `guests`/`events` no deben abrirse a `anon`. Hasta ahora el único
+acceso público era `POST /rsvp` (escritura por slug); no existía una lectura
+acotada, así que cualquier UI pública habría exigido abrir las tablas o usar
+`service_role` sin límite de forma.
+
+### Cambios
+
+1. `supabase/migrations/0020_public_invitation_read.sql` (nuevo, aditivo; no
+   toca 0002..0019). Porta `0021_public_invitation_read` de
+   `release/eventops-2026-12-23`, renumerado a 0020 para esta rama:
+   - `public.guest_invitation_by_slug(p_slug text)` `security definer`,
+     `stable`, `set search_path = ''`, `limit 1`.
+   - Lista blanca de columnas: `guest_name, event_name, event_date, venue,
+     table_id, rsvp_status`. Nunca teléfono, dieta, slug, QR, presupuesto,
+     timeline ni auditoría.
+   - Filtra `g.invite_slug = p_slug`, `g.is_deleted = false`,
+     `e.is_deleted = false` y valida el formato del slug por regex.
+   - `revoke ... from public, anon, authenticated`; `grant execute ... to
+     service_role` únicamente.
+2. `functions/app.ts`:
+   - Nueva ruta `GET /rsvp/:slug` (pública, `limiter('rsvp-read', 30)`).
+   - Valida el slug (`^[A-Za-z0-9_-]{8,64}$`) → 400 sin tocar la base.
+   - Llama `serviceClient().rpc('guest_invitation_by_slug', { p_slug })`.
+   - 0 filas → 404; error de RPC → 503 (falla cerrado); fila con forma
+     inválida → 503 (nunca filtra datos).
+   - Respuesta con lista blanca explícita (`invitation: { guestName, eventName,
+     eventDate, venue, tableId, rsvpStatus }`); no hace spread de la fila.
+   - Nunca usa el cliente del usuario: es capability pura por slug.
+3. `scripts/test-rls.sh` y `supabase/tests/rls_isolation.mjs` aplican `0020` y
+   la incluyen en el replay idempotente (`0003..0020`).
+
+### Archivos
+
+- `supabase/migrations/0020_public_invitation_read.sql` (nuevo).
+- `functions/app.ts`.
+- `__tests__/serverAuth.test.ts` (+6 tests: helper `get`, RPC en el stub,
+  lista blanca, columnas extra no reenviadas, 404, 503).
+- `supabase/tests/rls_isolation.mjs` (+11 aserciones), `scripts/test-rls.sh`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest --forceExit` → **54 suites / 746 tests** (antes 54/740; +6).
+- `npm run test:logic` → **46 suites / 669 tests** (antes 663; +6).
+- `npm run test:rls` (PGlite, roles+claims reales) → **161/161** (antes 150; +11).
+- `npm run test:lww` → **28/28**; `npm run test:sync:pg` → **66/66**.
+- `npm run test:rls:pg` → **no ejecutado**: `psql` ausente en esta imagen.
+
+Las 11 aserciones SQL nuevas: la RPC es `service_role`-only (anon/authenticated
+no tienen EXECUTE); anon y authenticated reciben `42501` al ejecutarla; anon
+sigue sin poder leer `guests` por slug; service_role lee la invitación con
+exactamente las 6 columnas de la lista blanca y sin `phone`/`invite_slug`/
+`dietary`; slug desconocido y slug mal formado devuelven 0 filas; invitado con
+`is_deleted = true` no se revela; evento con `is_deleted = true` oculta a sus
+invitados; `0003..0020` re-aplica sin error.
+
+### Controles negativos
+
+1. `grant execute ... guest_invitation_by_slug ... to anon`: fallan
+   `HITO 61: guest_invitation_by_slug is service_role-only` y el `denied` de
+   anon (161 → 159/2). Restaurado; 161/161.
+2. Quitar `and g.is_deleted = false` de la RPC: falla
+   `HITO 61: a soft-deleted guest is not revealed` (161 → 160/1). Restaurado
+   (diff idéntico al original); 161/161.
+
+### Límites honestos
+
+- No se aplicó en Supabase staging/productivo: evidencia PGlite (PostgreSQL
+  real en WASM) + CI con `postgres:17`. `test:rls:pg` nativo quedó pendiente
+  porque la imagen no trae `psql`.
+- El endpoint exige `service_role`; si Supabase está caído responde `503`
+  (`invitation_temporarily_unavailable`), no `404`. Falla cerrado deliberado.
+- `event_date` viaja como ISO string (`timestamptz`); el cliente debe parsearlo.
+- Ningún cliente móvil consume todavía `GET /rsvp/:slug`; el contrato queda
+  fijado por los tests del backend y de la RPC.
+- La capability es el slug: quien lo tenga lee esa invitación. No hay segundo
+  factor (por diseño; el slug es 128 bits y `POST /rsvp` ya lo usa así).
+- Rate limit público de 30 req/60 s por IP para el bucket `rsvp-read`.
+
+### Pendientes (actualizados, en orden)
+
+1. Programar `prune_api_rate_limits` (Supabase Cron) y documentar la retención.
+2. Supabase staging: aplicar `0003..0020`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww` y HTTP real de `GET/POST /rsvp`, `/members/invite`, `/ai/*`,
+   `/health/ready`.
+3. Conectar una pantalla pública de RSVP a `GET /rsvp/:slug` (opcional, cliente).
+4. Outbox de miembros cifrado sin pérdida de intenciones; verificación en
+   dispositivo/dev build (background fetch, SecureStore, cámara, cifrado).
+

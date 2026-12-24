@@ -240,6 +240,9 @@ await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
 // HITO 60: rate-limit atómico compartido (tabla privada + RPC service_role-only).
 await db.exec(readSql('supabase/migrations/0019_atomic_rate_limit.sql'));
 
+// HITO 61: lectura pública de una invitación por slug (RPC service_role-only).
+await db.exec(readSql('supabase/migrations/0020_public_invitation_read.sql'));
+
 const legacyRates = Object.fromEntries(
   (
     await db.query(
@@ -1189,10 +1192,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
   await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
   await db.exec(readSql('supabase/migrations/0019_atomic_rate_limit.sql'));
+  await db.exec(readSql('supabase/migrations/0020_public_invitation_read.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0019 can be applied twice (idempotent)');
+ok(idempotent, '0003..0020 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (
@@ -1309,6 +1313,119 @@ ok(pruned >= 1, `HITO 60: prune_api_rate_limits deletes stale rows (got ${pruned
 await rejects(
   () => as('service_role', null, () => rows('select public.prune_api_rate_limits($1)', [60])),
   'HITO 60: prune rejects an out-of-range retention window',
+);
+
+// ==========================================================================
+// HITO 61: lectura pública de una invitación por slug (0020)
+// ==========================================================================
+// El slug es una capability: la RPC devuelve una única invitación con una lista
+// blanca de columnas y solo la puede ejecutar service_role. anon/authenticated
+// no la ejecutan y siguen sin poder leer `guests` directamente.
+const invPrivs = (
+  await db.query(
+    `select
+       has_function_privilege('anon', 'public.guest_invitation_by_slug(text)', 'EXECUTE') as anon_exec,
+       has_function_privilege('authenticated', 'public.guest_invitation_by_slug(text)', 'EXECUTE') as auth_exec,
+       has_function_privilege('service_role', 'public.guest_invitation_by_slug(text)', 'EXECUTE') as svc_exec`,
+  )
+).rows[0];
+ok(
+  invPrivs.anon_exec === false && invPrivs.auth_exec === false && invPrivs.svc_exec === true,
+  'HITO 61: guest_invitation_by_slug is service_role-only',
+);
+
+await denied(
+  () => as('anon', null, () => rows('select * from public.guest_invitation_by_slug($1)', ['slug-a-1'])),
+  'HITO 61: anon cannot execute guest_invitation_by_slug',
+);
+await denied(
+  () => as('authenticated', A, () => rows('select * from public.guest_invitation_by_slug($1)', ['slug-a-1'])),
+  'HITO 61: authenticated cannot execute guest_invitation_by_slug',
+);
+// El límite de seguridad: aunque el usuario sea el dueño, no lee por slug; el
+// acceso del cliente sigue mediado por RLS sobre `guests`.
+await noAccess(
+  () => as('anon', null, () => rows('select * from public.guests where invite_slug = $1', ['slug-a-1'])),
+  'HITO 61: anon still cannot read guests by slug',
+);
+
+const invEvent = randomUUID();
+const invGuest = randomUUID();
+await db.query(
+  `insert into public.events (id, owner_id, name, event_date, venue)
+   values ($1, $2, 'Boda Invitación', '2026-12-31T21:00:00Z', 'Salón Azul')`,
+  [invEvent, A],
+);
+await db.query(
+  `insert into public.guests (id, event_id, full_name, invite_slug, table_id, rsvp_status)
+   values ($1, $2, 'Ana Pérez', 'slug-invite-read', 'M2', 'confirmed')`,
+  [invGuest, invEvent],
+);
+
+const invRow = (await as('service_role', null, () =>
+  rows('select * from public.guest_invitation_by_slug($1)', ['slug-invite-read']),
+))[0];
+ok(
+  !!invRow &&
+    invRow.guest_name === 'Ana Pérez' &&
+    invRow.event_name === 'Boda Invitación' &&
+    invRow.venue === 'Salón Azul' &&
+    invRow.table_id === 'M2' &&
+    invRow.rsvp_status === 'confirmed' &&
+    Number.isFinite(Date.parse(invRow.event_date)),
+  `HITO 61: service_role reads the allowlisted invitation (got ${JSON.stringify(invRow)})`,
+);
+ok(
+  sameSet(Object.keys(invRow), ['guest_name', 'event_name', 'event_date', 'venue', 'table_id', 'rsvp_status']),
+  `HITO 61: the RPC returns only the allowlist columns (got ${Object.keys(invRow).join(',')})`,
+);
+ok(
+  invRow.phone === undefined && invRow.invite_slug === undefined && invRow.dietary === undefined,
+  'HITO 61: phone/slug/dietary are never exposed',
+);
+
+const unknownInv = await as('service_role', null, () =>
+  rows('select * from public.guest_invitation_by_slug($1)', ['nope-nope-nope']),
+);
+ok(unknownInv.length === 0, 'HITO 61: an unknown slug returns no rows');
+
+const malformedInv = await as('service_role', null, () =>
+  rows('select * from public.guest_invitation_by_slug($1)', ['bad']),
+);
+ok(malformedInv.length === 0, 'HITO 61: a malformed slug returns no rows');
+
+// Borrado lógico: un invitado borrado no se revela.
+const softGuest = randomUUID();
+await db.query(
+  `insert into public.guests (id, event_id, full_name, invite_slug, is_deleted)
+   values ($1, $2, 'Borrado', 'slug-soft-guest', true)`,
+  [softGuest, evA1],
+);
+ok(
+  (await as('service_role', null, () =>
+    rows('select * from public.guest_invitation_by_slug($1)', ['slug-soft-guest']),
+  )).length === 0,
+  'HITO 61: a soft-deleted guest is not revealed',
+);
+
+// Borrado lógico: un evento borrado no revela a sus invitados.
+const softEvent = randomUUID();
+const softEventGuest = randomUUID();
+await db.query(
+  `insert into public.events (id, owner_id, name, event_date, is_deleted)
+   values ($1, $2, 'Evento borrado', now(), true)`,
+  [softEvent, A],
+);
+await db.query(
+  `insert into public.guests (id, event_id, full_name, invite_slug)
+   values ($1, $2, 'Invitado', 'slug-soft-event')`,
+  [softEventGuest, softEvent],
+);
+ok(
+  (await as('service_role', null, () =>
+    rows('select * from public.guest_invitation_by_slug($1)', ['slug-soft-event']),
+  )).length === 0,
+  'HITO 61: a soft-deleted event hides its guests',
 );
 
 await db.close();

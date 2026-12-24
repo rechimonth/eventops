@@ -16,6 +16,7 @@ interface FakeUserClient extends SupabaseLike {
 
 interface FakeServiceClient extends SupabaseLike {
   used: string[];
+  rpcCalls: { fn: string; args: unknown }[];
 }
 
 function fakeUserClient(opts: {
@@ -53,17 +54,25 @@ function fakeUserClient(opts: {
   };
 }
 
-function fakeServiceClient(result: { data: unknown; error: unknown }): FakeServiceClient {
+function fakeServiceClient(opts: {
+  rsvpResult?: { data: unknown; error: unknown };
+  invitationRpc?: { data: unknown; error: unknown };
+}): FakeServiceClient {
   const used: string[] = [];
+  const rpcCalls: { fn: string; args: unknown }[] = [];
   return {
     used,
-    rpc: async () => ({ data: null, error: { message: 'not used in these tests' } }),
+    rpcCalls,
+    rpc: async (fn: string, args?: Record<string, unknown>) => {
+      rpcCalls.push({ fn, args });
+      return opts.invitationRpc ?? { data: null, error: { message: 'not used in these tests' } };
+    },
     from(table: string) {
       used.push(table);
       const q: any = {
         update: () => q,
         eq: () => q,
-        select: async () => result,
+        select: async () => opts.rsvpResult ?? { data: [], error: null },
       };
       return q;
     },
@@ -85,6 +94,7 @@ async function withServer(
     eventError?: unknown;
     guestsError?: unknown;
     rsvpResult?: { data: unknown; error: unknown };
+    invitationRpc?: { data: unknown; error: unknown };
   },
   fn: (h: Harness) => Promise<void>,
 ): Promise<void> {
@@ -94,7 +104,10 @@ async function withServer(
     eventError: opts.eventError,
     guestsError: opts.guestsError,
   });
-  const serviceClient = fakeServiceClient(opts.rsvpResult ?? { data: [], error: null });
+  const serviceClient = fakeServiceClient({
+    rsvpResult: opts.rsvpResult ?? { data: [], error: null },
+    invitationRpc: opts.invitationRpc,
+  });
   let serviceCreations = 0;
   let userCreations = 0;
 
@@ -179,6 +192,33 @@ function post(
 
 const EVENT_ID = '11111111-1111-4111-8111-111111111111';
 const AUTH = { Authorization: 'Bearer good' };
+
+function get(
+  port: number,
+  path: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; json: any }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, path, method: 'GET', headers },
+      (res) => {
+        let buf = '';
+        res.on('data', (c) => (buf += c));
+        res.on('end', () => {
+          let json: any = null;
+          try {
+            json = buf ? JSON.parse(buf) : null;
+          } catch {
+            json = null;
+          }
+          resolve({ status: res.statusCode ?? 0, json });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
 
 describe('/ai/rsvp-chase: autorización por pertenencia (HITO 47)', () => {
   it('sin JWT devuelve 401 y no crea clientes', async () => {
@@ -268,6 +308,95 @@ describe('regresiones del refactor a createApp', () => {
       const res = await post(h.port, '/rsvp', { slug: 'bad', status: 'confirmed' });
       expect(res.status).toBe(400);
       expect(h.serviceCreations()).toBe(0);
+    });
+  });
+});
+
+describe('GET /rsvp/:slug: lectura pública por capability (HITO 61)', () => {
+  const SLUG = 'abcdefgh1234';
+  const ROW = {
+    guest_name: 'Ana Pérez',
+    event_name: 'Boda Ana & Leo',
+    event_date: '2026-12-31T21:00:00.000Z',
+    venue: 'Salón Azul',
+    table_id: 'M2',
+    rsvp_status: 'pending',
+  };
+
+  it('slug inválido devuelve 400 sin crear clientes ni llamar a la RPC', async () => {
+    await withServer({}, async (h) => {
+      const res = await get(h.port, '/rsvp/bad');
+      expect(res.status).toBe(400);
+      expect(res.json).toEqual({ ok: false, error: 'invalid_invitation' });
+      expect(h.serviceCreations()).toBe(0);
+      expect(h.userCreations()).toBe(0);
+    });
+  });
+
+  it('sin JWT (público) devuelve solo la lista blanca y usa service_role', async () => {
+    await withServer({ invitationRpc: { data: [ROW], error: null } }, async (h) => {
+      const res = await get(h.port, `/rsvp/${SLUG}`);
+      expect(res.status).toBe(200);
+      expect(res.json).toEqual({
+        ok: true,
+        invitation: {
+          guestName: 'Ana Pérez',
+          eventName: 'Boda Ana & Leo',
+          eventDate: '2026-12-31T21:00:00.000Z',
+          venue: 'Salón Azul',
+          tableId: 'M2',
+          rsvpStatus: 'pending',
+        },
+      });
+      // Solo service_role, nunca el cliente del usuario; la RPC recibe el slug.
+      expect(h.serviceCreations()).toBe(1);
+      expect(h.userCreations()).toBe(0);
+      expect(h.serviceClient.rpcCalls).toEqual([
+        { fn: 'guest_invitation_by_slug', args: { p_slug: SLUG } },
+      ]);
+      expect(h.serviceClient.used).toEqual([]);
+    });
+  });
+
+  it('no reenvía columnas extra que devuelva la base', async () => {
+    const leaky = { ...ROW, phone: '+54 11 5555', invite_slug: SLUG, dietary: 'vegano' };
+    await withServer({ invitationRpc: { data: [leaky], error: null } }, async (h) => {
+      const res = await get(h.port, `/rsvp/${SLUG}`);
+      expect(res.status).toBe(200);
+      expect(Object.keys(res.json.invitation).sort()).toEqual(
+        ['eventDate', 'eventName', 'guestName', 'rsvpStatus', 'tableId', 'venue'],
+      );
+      expect(res.json.invitation.phone).toBeUndefined();
+      expect(res.json.invitation.invite_slug).toBeUndefined();
+      expect(res.json.invitation.dietary).toBeUndefined();
+    });
+  });
+
+  it('slug desconocido (0 filas) devuelve 404', async () => {
+    await withServer({ invitationRpc: { data: [], error: null } }, async (h) => {
+      const res = await get(h.port, `/rsvp/${SLUG}`);
+      expect(res.status).toBe(404);
+      expect(res.json).toEqual({ ok: false, error: 'invitation_not_found' });
+    });
+  });
+
+  it('error de la RPC devuelve 503 (no 404, no finge vacío)', async () => {
+    await withServer(
+      { invitationRpc: { data: null, error: { message: 'rpc down' } } },
+      async (h) => {
+        const res = await get(h.port, `/rsvp/${SLUG}`);
+        expect(res.status).toBe(503);
+        expect(res.json).toEqual({ ok: false, error: 'invitation_temporarily_unavailable' });
+      },
+    );
+  });
+
+  it('una fila con forma inválida devuelve 503 en vez de filtrar datos', async () => {
+    const bad = { ...ROW, rsvp_status: 'maybe' };
+    await withServer({ invitationRpc: { data: [bad], error: null } }, async (h) => {
+      const res = await get(h.port, `/rsvp/${SLUG}`);
+      expect(res.status).toBe(503);
+      expect(res.json).toEqual({ ok: false, error: 'invitation_temporarily_unavailable' });
     });
   });
 });

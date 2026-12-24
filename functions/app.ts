@@ -311,6 +311,51 @@ export function createApp(deps: AppDeps): express.Express {
     }
   });
 
+  // Lectura pública por capability: solo un slug de invitación válido revela
+  // los datos mínimos del evento. La RPC devuelve una lista blanca y solo la
+  // ejecuta service_role; nunca se abre `guests`/`events` a anon.
+  app.get('/rsvp/:slug', limiter('rsvp-read', 30), async (req: Request, res: Response) => {
+    const slug = req.params.slug;
+    if (!slug || !/^[A-Za-z0-9_-]{8,64}$/.test(slug)) {
+      return void res.status(400).json({ ok: false, error: 'invalid_invitation' });
+    }
+    try {
+      const { data, error } = await serviceClient().rpc('guest_invitation_by_slug', { p_slug: slug });
+      if (error) throw new Error('PUBLIC_INVITATION_LOOKUP_FAILED');
+
+      const row = Array.isArray(data) ? data[0] : data;
+      if (!row || typeof row !== 'object') {
+        return void res.status(404).json({ ok: false, error: 'invitation_not_found' });
+      }
+
+      const candidate = row as Record<string, unknown>;
+      const guestName = candidate.guest_name;
+      const eventName = candidate.event_name;
+      const eventDate = candidate.event_date;
+      const venue = candidate.venue;
+      const tableId = candidate.table_id;
+      const rsvpStatus = candidate.rsvp_status;
+      if (
+        typeof guestName !== 'string' || !guestName ||
+        typeof eventName !== 'string' || !eventName ||
+        typeof eventDate !== 'string' || !Number.isFinite(Date.parse(eventDate)) ||
+        (venue !== null && typeof venue !== 'string') ||
+        (tableId !== null && typeof tableId !== 'string') ||
+        !['pending', 'confirmed', 'declined'].includes(String(rsvpStatus))
+      ) {
+        return void res.status(503).json({ ok: false, error: 'invitation_temporarily_unavailable' });
+      }
+
+      // No se hace spread de la fila: si la RPC agrega columnas, no se filtran.
+      return void res.status(200).json({
+        ok: true,
+        invitation: { guestName, eventName, eventDate, venue, tableId, rsvpStatus },
+      });
+    } catch {
+      return void res.status(503).json({ ok: false, error: 'invitation_temporarily_unavailable' });
+    }
+  });
+
   // RSVP inbound: solo con slug de invitación (nunca por teléfono). Público por
   // capability: aquí sí se usa service_role, pero acotado al slug exacto.
   app.post('/rsvp', limiter('rsvp', 20), async (req: Request, res: Response) => {
