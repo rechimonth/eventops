@@ -5884,3 +5884,113 @@ puede ejecutar la poda; y re-aplicar `0021` no duplica el job.
    dispositivo/dev build (background fetch, SecureStore, cámara, cifrado).
 4. (opcional) Observabilidad del job: alerta si `cron.job` no tiene
    `eventops-prune-api-limits` o si `cron.job_run_details` acumula fallos.
+
+
+## HITO 63 — Pantalla pública de RSVP conectada a `GET /rsvp/:slug`: COMPLETADO
+
+### Problema
+
+El backend ya exponía la invitación por capability (HITO 61) y ya aceptaba la
+respuesta (`POST /rsvp`, anterior a este hito), pero **ningún cliente los
+consumía**: la única pantalla de invitado (`app/(guest)/kiosk.tsx`) es de lectura y solo
+funciona con mocks. Un invitado real no tenía forma de ver su mesa ni confirmar
+desde la app sin cuenta.
+
+Además, `POST /rsvp` escribía siempre `dietary: String(dietary ?? '')`: un
+invitado que ya había dejado "celíaco" y después tocaba solo "Voy" **perdía su
+dieta**. El cliente nuevo lo habría empeorado (omite el campo cuando el
+formulario está vacío).
+
+### Cambios
+
+1. `src/lib/rsvpClient.ts` (nuevo, puro): `loadInvitation` / `submitRsvp`.
+   - Valida el slug con la misma regex que el backend (`^[A-Za-z0-9_-]{8,64}$`)
+     **antes** de tocar la red.
+   - Sin `EXPO_PUBLIC_API_URL`/`EXPO_PUBLIC_AI_API` responde `no_backend`: **no
+     hay mocks de RSVP**, porque un nombre/mesa inventados en la pantalla de un
+     invitado real son peor que un error visible.
+   - `GET /rsvp/:slug` sin `Authorization` (la capability es el slug); timeout
+     con `AbortController`; clasifica 404 → `not_found`, 429 → `rate_limited`,
+     5xx → `unavailable`, otro 4xx → `client`, red → `network`, abort →
+     `timeout`.
+   - `parseInvitation` aplica **lista blanca de seis campos**: columnas extra del
+     backend se descartan; un tipo inesperado invalida toda la respuesta
+     (`bad_response`).
+   - `submitRsvp` manda `{slug,status}` y agrega `dietary` **solo** si quedó algo
+     después de `trim()` (máx. 200); un `200 {ok:false}` es `bad_response`, no
+     éxito.
+   - `RSVP_ERROR_TEXT` centraliza los mensajes y lo comparte el modelo de vista.
+2. `src/live/rsvpScreen.ts` (nuevo, puro): `invitationDisplay`,
+   `outcomeDisplay`, `formatEventDate` (es-AR, zona AR, con fallback al ISO si
+   el runtime no trae `Intl`), `STATUS_LABEL`, `ANSWER_LABEL`.
+3. `app/rsvp/[slug].tsx` (nuevo): pantalla pública con carga, reintento, datos
+   de la invitación, campo de dieta y botones Voy / No voy. Refleja la respuesta
+   guardada sin volver a pedirla. No importa Supabase, WatermelonDB ni
+   almacenamiento local.
+4. `src/auth/AuthProvider.tsx`: el guard deja pasar `segments[0] === 'rsvp'` sin
+   sesión (igual que `invite`), y `app/_layout.tsx` registra `rsvp/[slug]`.
+5. `functions/app.ts` (`POST /rsvp`): `dietary` solo se escribe si llega como
+   string; omitirlo ya no borra la dieta guardada.
+6. `.env.example`: `EXPO_PUBLIC_API_URL` (mismo backend que `/ai/*`), con
+   `EXPO_PUBLIC_AI_API` como fallback documentado.
+7. `README.md`: sección "RSVP público del invitado (sin cuenta)".
+8. `package.json`: `rsvpClient.test.ts` dentro de `test:logic` (CI la corre).
+
+### Archivos
+
+- `src/lib/rsvpClient.ts` (nuevo), `src/live/rsvpScreen.ts` (nuevo),
+  `app/rsvp/[slug].tsx` (nuevo), `__tests__/rsvpClient.test.ts` (nuevo).
+- `functions/app.ts`, `src/auth/AuthProvider.tsx`, `app/_layout.tsx`,
+  `__tests__/serverAuth.test.ts`, `package.json`, `.env.example`, `README.md`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest --forceExit` → **55 suites / 791 tests** (antes 54 / 746: +1 suite,
+  +45 tests: 43 nuevos de RSVP + 2 del backend).
+- `npm run test:logic` → **47 suites / 714 tests** (antes 46 / 669).
+- `npm run test:rls` → **161/161** (control de no regresión; no se tocó SQL).
+- Los 45 tests nuevos cubren: URL/método/ausencia de `Authorization`; slug
+  inválido sin red; `no_backend` sin fabricar datos; normalización del base;
+  404/429/5xx/4xx; red vs timeout; 2xx sin JSON; lista blanca (columnas extra,
+  venue/mesa nulos, nueve formas inválidas); cuerpo del `POST` con y sin dieta,
+  recorte a 200 y dieta en blanco omitida; `ok:false` en 200; modelo de vista
+  (líneas, errores, fechas, etiquetas); cableado (guard, stack, imports
+  prohibidos); y backend: sin dieta **no** se envía `dietary`, con dieta se
+  escribe y un tipo raro se ignora.
+
+### Controles negativos (mutación, restaurados)
+
+1. `body.dietary = dietary` siempre → **2 fallos** (incluye "no borra la dieta").
+2. `parseInvitation` sin lista blanca (`return row as Invitation`) → **6 fallos**.
+3. `POST /rsvp` vuelve a `String(dietary ?? '')` → **2 fallos** en `serverAuth`.
+4. Guard del `AuthProvider` sin `inRsvp` → **1 fallo** en el test de cableado.
+Tras restaurar: 61/61 en las dos suites tocadas.
+
+### Límites honestos
+
+- **Nada corrió contra Supabase real**: la RPC `guest_invitation_by_slug` sigue
+  sin ejecutarse fuera de PGlite, así que `GET /rsvp/:slug` y `POST /rsvp` están
+  verificados a nivel de contrato HTTP (fetch inyectado + app express real con
+  costuras falsas), no contra el servicio.
+- **No hay verificación en dispositivo**: la pantalla no se montó en un
+  emulador; los tests son de cliente/modelo de vista y de contrato estático. El
+  deep link `eventops://rsvp/<slug>` no se probó en un build real.
+- El `scheme` de `app.json` debe existir para que el deep link funcione; no se
+  agregó un enlace público https que redirija al esquema.
+- La app sigue sin pantalla para que el organizador copie/comparta el enlace del
+  invitado (la URL se arma fuera de la app).
+- `POST /rsvp` guarda `last_write_at` (reloj del cliente, en este caso el del
+  servidor) y el trigger `touch_updated_at` (0006) pone `updated_at`, así que el
+  cambio sí se traga en el próximo pull; no se agregó nada nuevo al motor.
+
+### Pendientes (actualizados, en orden)
+
+1. Supabase staging: aplicar `0003..0021`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww` y HTTP real de `GET/POST /rsvp`, `/members/invite`, `/ai/*`,
+   `/health/ready`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, **deep link `rsvp/<slug>`**).
+3. Pantalla del organizador que genere y comparta el enlace de cada invitado.
+4. (opcional) Observabilidad del job de poda: alerta si `cron.job` pierde
+   `eventops-prune-api-rate-limits` o si `cron.job_run_details` acumula fallos.

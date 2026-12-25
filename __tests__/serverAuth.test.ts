@@ -17,6 +17,7 @@ interface FakeUserClient extends SupabaseLike {
 interface FakeServiceClient extends SupabaseLike {
   used: string[];
   rpcCalls: { fn: string; args: unknown }[];
+  updates: { table: string; payload: Record<string, unknown> }[];
 }
 
 function fakeUserClient(opts: {
@@ -60,9 +61,11 @@ function fakeServiceClient(opts: {
 }): FakeServiceClient {
   const used: string[] = [];
   const rpcCalls: { fn: string; args: unknown }[] = [];
+  const updates: { table: string; payload: Record<string, unknown> }[] = [];
   return {
     used,
     rpcCalls,
+    updates,
     rpc: async (fn: string, args?: Record<string, unknown>) => {
       rpcCalls.push({ fn, args });
       return opts.invitationRpc ?? { data: null, error: { message: 'not used in these tests' } };
@@ -70,7 +73,10 @@ function fakeServiceClient(opts: {
     from(table: string) {
       used.push(table);
       const q: any = {
-        update: () => q,
+        update: (payload: Record<string, unknown>) => {
+          updates.push({ table, payload });
+          return q;
+        },
         eq: () => q,
         select: async () => opts.rsvpResult ?? { data: [], error: null },
       };
@@ -308,6 +314,33 @@ describe('regresiones del refactor a createApp', () => {
       const res = await post(h.port, '/rsvp', { slug: 'bad', status: 'confirmed' });
       expect(res.status).toBe(400);
       expect(h.serviceCreations()).toBe(0);
+    });
+  });
+
+  // HITO 63: la pantalla pública omite `dietary` cuando el invitado no escribe
+  // nada. Antes el backend lo convertía en '' y borraba la dieta que el invitado
+  // ya había dejado en un RSVP anterior.
+  it('/rsvp sin dieta conserva la dieta guardada (no la pisa con vacío)', async () => {
+    await withServer({ rsvpResult: { data: [{ id: 'g1' }], error: null } }, async (h) => {
+      const res = await post(h.port, '/rsvp', { slug: 'abcdefgh1234', status: 'confirmed' });
+
+      expect(res.status).toBe(200);
+      expect(h.serviceClient.updates).toHaveLength(1);
+      const { table, payload } = h.serviceClient.updates[0];
+      expect(table).toBe('guests');
+      expect('dietary' in payload).toBe(false);
+      expect(payload.rsvp_status).toBe('confirmed');
+      expect(typeof payload.last_write_at).toBe('string');
+    });
+  });
+
+  it('/rsvp con dieta la escribe; un tipo raro se ignora', async () => {
+    await withServer({ rsvpResult: { data: [{ id: 'g1' }], error: null } }, async (h) => {
+      await post(h.port, '/rsvp', { slug: 'abcdefgh1234', status: 'declined', dietary: 'celíaco' });
+      await post(h.port, '/rsvp', { slug: 'abcdefgh1234', status: 'declined', dietary: 42 });
+
+      expect(h.serviceClient.updates.map((u) => u.payload.dietary)).toEqual(['celíaco', undefined]);
+      expect(h.serviceClient.updates.every((u) => u.payload.rsvp_status === 'declined')).toBe(true);
     });
   });
 });

@@ -39,8 +39,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // HITO 33: la aceptación de invitación se ve sin sesión (pide login desde la
     // propia pantalla); si no, el guard borraría el token del enlace.
     const inInvite = segments[0] === 'invite';
+    // HITO 63: el invitado abre `rsvp/<slug>` sin cuenta; la capability es el
+    // slug y la pantalla no lee datos locales ni requiere JWT.
+    const inRsvp = segments[0] === 'rsvp';
     if (!inAuth) resuming.current = false;
-    if (!session && !inAuth && !inGuest && !inInvite) router.replace('/(auth)/login' as any);
+    if (!session && !inAuth && !inGuest && !inInvite && !inRsvp) router.replace('/(auth)/login' as any);
     if (session && inAuth && !resuming.current) {
       // HITO 34: si el usuario venía de una invitación, retomarla en vez de
       // mandarlo al panel. `resuming` evita dobles navegaciones por el cambio

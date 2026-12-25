@@ -68,6 +68,31 @@ select public.ensure_rate_limit_prune_job();        -- 48 h, cada 15 min
 select public.ensure_rate_limit_prune_job(86400);   -- 24 h
 ```
 
+## RSVP público del invitado (sin cuenta)
+
+El invitado abre `eventops://rsvp/<slug>` y responde sin iniciar sesión. La
+**capability es el slug**: no viaja ningún JWT y la app nunca usa `service_role`
+ni lee la base local. El backend resuelve todo con `guest_invitation_by_slug`
+(lista blanca de seis columnas, `service_role`-only) y el `POST /rsvp` acotado al
+slug exacto.
+
+| Paso | Endpoint | Si falla |
+|---|---|---|
+| Ver la invitación | `GET /rsvp/:slug` | 400 slug · 404 no existe · 503 RPC caída · 429 rate-limit |
+| Confirmar o rechazar | `POST /rsvp` (`{slug,status,dietary?}`) | 400 slug/estado · 404 no existe · 429 |
+
+Reglas que el cliente respeta (`src/lib/rsvpClient.ts`, `app/rsvp/[slug].tsx`):
+
+- **Nunca inventa datos.** Sin `EXPO_PUBLIC_API_URL`/`EXPO_PUBLIC_AI_API` responde
+  `no_backend`; no hay mocks de RSVP. Un nombre o una mesa de demo en la pantalla
+  de un invitado real sería peor que un error visible.
+- **Lista blanca estricta:** si el backend agrega columnas, se descartan; un tipo
+  inesperado invalida la respuesta entera (`bad_response`).
+- **La dieta no se borra sola:** si el invitado no escribe nada, `dietary` se
+  omite del cuerpo y el backend conserva la dieta ya guardada.
+- El guard de `AuthProvider` deja pasar `rsvp` sin sesión (igual que `invite`), y
+  la pantalla no importa Supabase, WatermelonDB ni el almacenamiento local.
+
 ## Módulos
 
 | Módulo | Qué hace |

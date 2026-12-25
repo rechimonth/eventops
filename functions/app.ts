@@ -368,10 +368,17 @@ export function createApp(deps: AppDeps): express.Express {
     }
     try {
       const sb = createServiceClient();
-      const diet = String(dietary ?? '').slice(0, 200);
+      // HITO 63: `dietary` solo se escribe si viene como string. El cliente
+      // público lo omite cuando el invitado no escribió nada; pisarlo con ''
+      // borraba una dieta que el invitado ya había dejado en un RSVP anterior.
+      const patch: Record<string, unknown> = {
+        rsvp_status: status ?? 'confirmed',
+        last_write_at: new Date().toISOString(),
+      };
+      if (typeof dietary === 'string') patch.dietary = dietary.slice(0, 200);
       const { data, error } = await sb
         .from('guests')
-        .update({ rsvp_status: status ?? 'confirmed', dietary: diet, last_write_at: new Date().toISOString() })
+        .update(patch)
         .eq('invite_slug', slug)
         .eq('is_deleted', false)
         .select('id');
