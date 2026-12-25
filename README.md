@@ -122,6 +122,27 @@ capability filtrada.
 - Si el invitado no tiene un slug válido, la app **no inventa** uno: falla y pide
   revisar el registro.
 
+### Abrir el enlace en la app (Universal/App Links)
+
+Si el invitado tiene EventOps instalada, el mismo enlace web abre la app y cae en
+la pantalla de RSVP en vez de en el navegador (`src/live/appLinks.ts`,
+`app/[...rest].tsx`).
+
+- El host **no** se escribe en `app.json`: sale de `EXPO_PUBLIC_INVITE_BASE_URL` en
+  build time. `plugins/withInviteAppLinks.js` lo traduce a
+  `ios.associatedDomains = ["applinks:<host>"]` y a un intent-filter Android con
+  `autoVerify` y `pathPrefix` derivado de la ruta de la landing.
+- Sin base configurada el plugin no agrega nada; con una base inválida (`http`,
+  puerto, query, comodín en el host) **el build falla**. Publicar un entitlement
+  que nunca verifica es peor que no tenerlo.
+- La URL entrante se traduce a `/rsvp/<slug>` sólo si coincide con la base; si no,
+  la ruta catch-all explica el motivo en vez de mostrar una pantalla vacía. Sin
+  base configurada no se adivina nada.
+- El backend publica `/.well-known/apple-app-site-association` y
+  `/.well-known/assetlinks.json` desde `APPLE_TEAM_ID`, `ANDROID_CERT_SHA256` e
+  `INVITE_BASE_URL`. Si falta un dato o no tiene formato válido, responde **404**:
+  nunca se publica un documento con relleno.
+
 ## Módulos
 
 | Módulo | Qué hace |

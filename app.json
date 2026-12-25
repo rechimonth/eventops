@@ -22,9 +22,11 @@
           "microphonePermission": false,
           "recordAudioAndroid": false
         }
-      ]
+      ],
+      "./plugins/withInviteAppLinks"
     ],
     "ios": {
+      "bundleIdentifier": "com.eventops.app",
       "infoPlist": {
         "UIBackgroundModes": ["fetch"]
       }

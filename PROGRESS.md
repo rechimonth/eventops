@@ -6217,3 +6217,138 @@ originales.
 4. Universal/App Links para que el enlace web abra la app si está instalada.
 5. (opcional) Evento de auditoría explícito de rotación y aviso al invitado de que
    su enlace cambió.
+
+## HITO 66 — Universal/App Links: que el enlace web abra la app: COMPLETADO
+
+### Problema
+
+El HITO 64 dejó al organizador compartiendo `<EXPO_PUBLIC_INVITE_BASE_URL>/<slug>`
+y el HITO 65 le permitió rotarlo, pero ese enlace sólo servía en el navegador: un
+invitado con la app instalada tocaba el enlace y terminaba en la landing web. El
+pendiente #4 del HITO 65 pedía justamente que el https abriera la app.
+
+No alcanza con declarar el dominio: hay que (1) declararlo en el binario, (2)
+publicar los `.well-known` que el sistema operativo verifica y (3) traducir la URL
+entrante a la ruta interna `/rsvp/<slug>`. Y las tres cosas dependen de datos que
+no están en el repositorio (host de cada organización, Team ID de Apple, huella
+del certificado de firma), así que el riesgo real no es "no funciona" sino
+**fingir que funciona**: un entitlement con host inventado o un AASA con datos de
+relleno hacen que el SO rechace el dominio y el enlace siga abriendo el navegador,
+sin ningún error visible.
+
+### Decisión
+
+1. `src/live/appLinks.ts` (nuevo, puro): `parseInviteBase()` deriva `host` y
+   `pathPrefix` de la base; `resolveIncomingInvite()` traduce la URL entrante a un
+   slug; `inviteRouteForSlug()` arma `/rsvp/<slug>`. Reutiliza `INVITE_PATH` y
+   `INVITE_BASE_ENV` de `inviteShare.ts` (una sola definición de la ruta y de la
+   variable) y el mismo formato de slug que el backend.
+   - Sólo `https`. `http://localhost` se acepta para compartir en desarrollo, pero
+     como app link produciría un entitlement con el host "localhost".
+   - Sin puerto, sin query/hash, sin credenciales, sin comodín en el host (un `*`
+     en la base es un error de configuración, no un dominio verificable) y host
+     contra regex de dominio real.
+   - **Sin base configurada no se adivina**: un https devuelve `unconfigured` y un
+     path suelto sólo se acepta con la forma del deep link propio (`rsvp/<slug>`).
+   - Motivos tipados (`unconfigured`, `not_an_invite`, `invalid_slug`, `malformed`)
+     para que la UI explique en vez de mostrar una pantalla vacía.
+2. `app/[...rest].tsx` (nuevo): ruta catch-all. Traduce lo que entrega el router a
+   `/rsvp/<slug>` con `<Redirect>`; si no es una invitación, muestra el motivo y
+   sugiere pedir el enlace de nuevo. Lee la base con acceso **literal** a
+   `process.env.EXPO_PUBLIC_INVITE_BASE_URL` (Expo sustituye en build time).
+3. `plugins/withInviteAppLinks.js` (nuevo): config plugin. Con base válida agrega
+   `ios.associatedDomains = ["applinks:<host>"]` y un intent-filter Android
+   `autoVerify` con `scheme/host/pathPrefix`; sin base no toca nada; con base
+   inválida **rompe el build** con mensaje accionable. Idempotente y conserva
+   dominios ya declarados.
+4. `functions/appLinks.ts` (nuevo): `appLinkAssetsFromEnv()` + builders del AASA
+   (`components`) y de `assetlinks.json`. Valida Team ID (10 chars), package,
+   huellas SHA-256 completas (normaliza a mayúsculas con `:`, deduplica) y deriva
+   el patrón de ruta de `INVITE_BASE_URL`. **Falla cerrado**: `null` si falta o
+   está mal cualquier dato.
+5. `functions/app.ts`: rutas `GET /.well-known/apple-app-site-association` y
+   `GET /.well-known/assetlinks.json`, públicas, sin rate-limit y sin tocar
+   Supabase; `application/json` + `Cache-Control`, **404** si el documento no es
+   válido. `functions/server.ts` arma `appLinks` desde el entorno y avisa por log
+   cuando quedan deshabilitados.
+6. `app.json`: se registra el plugin y se fija `ios.bundleIdentifier`
+   (`com.eventops.app`, igual al `android.package`) porque el `appID` del AASA es
+   `<TEAM_ID>.<bundle id>`. `.env.example` documenta las variables nuevas.
+
+### Archivos
+
+- Nuevos: `src/live/appLinks.ts`, `plugins/withInviteAppLinks.js`,
+  `app/[...rest].tsx`, `functions/appLinks.ts`, `__tests__/appLinks.test.ts`,
+  `__tests__/appLinksConfig.test.ts`, `__tests__/appLinksServer.test.ts`.
+- Modificados: `app.json`, `app/_layout.tsx`, `functions/app.ts`,
+  `functions/server.ts`, `package.json`, `.env.example`, `README.md`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest --forceExit` → **60 suites / 960 tests** (antes 57 / 836: +3 suites, +124).
+- `npm run test:logic` → **52 suites / 877 tests** (antes 49 / 753).
+- `npm run test:rls` → **161/161** (control de no regresión; no se tocó SQL).
+- Los 124 tests nuevos cubren: 22 casos de paridad plugin/app sobre la misma tabla
+  de bases (incluida una que el plugin debe rechazar), 14 bases inseguras, la
+  traducción https→slug (host ajeno, prefijo ajeno, segmento de más, slug corto,
+  `%2F`, escapado roto, query de campaña, base raíz, esquema en mayúsculas), el
+  deep link `eventops://rsvp/<slug>`, el fail-closed sin base, la forma del AASA y
+  de `assetlinks.json`, el 404 sin identidad del binario, que las rutas no piden
+  JWT ni consumen rate-limit ni tocan Supabase, y el cableado del plugin, de
+  `app.json` y de la ruta catch-all.
+- **Hallazgo de entorno**: `babel-preset-expo` sustituye `process.env.EXPO_PUBLIC_*`
+  en build time también en Jest, así que mutar `process.env` dentro de un test no
+  cambia lo que lee el módulo. Por eso el plugin separa `applyAppLinks(config,
+  base)` (probado) del wrapper que lee el entorno (verificado por inspección del
+  fuente). Aplica a cualquier test futuro que quiera simular estas variables.
+
+### Controles negativos (mutación, restaurados)
+
+1. Quitar la comprobación de host en `resolveIncomingInvite` → **1 fallo**
+   (`otro host no es una invitación`).
+2. `autoVerify: true` → `false` en el plugin → **1 fallo** (test de cableado).
+3. Aceptar huellas SHA-256 inválidas en `appLinkAssetsFromEnv` → **2 fallos**.
+4. Quitar el `404` cuando el AASA no es válido → **1 fallo**.
+Tras restaurar: `md5sum -c` OK en los cuatro archivos.
+
+### Límites honestos
+
+- **Nada de esto se verificó en un dispositivo.** `associatedDomains` e
+  intent-filters sólo existen tras un prebuild/dev build; Expo Go los ignora. No
+  se generó un binario ni se probó que Android verifique el dominio.
+- **La verificación real de Apple/Google no se puede hacer acá**: no hay Team ID
+  ni certificado de firma. Los tests validan la *forma* del documento y el
+  fail-closed, no que `apple-app-site-association` sea aceptado por el SO. La
+  huella de Android debe ser la del certificado de **release** (EAS), no la de
+  debug.
+- **El `.well-known` tiene que servirlo el host del enlace**, no necesariamente el
+  de la API. Las rutas nuevas del backend sólo sirven si ese host también sirve
+  los `.well-known`; si la landing vive en Vercel/Next, hay que publicar los
+  mismos documentos ahí.
+- **`platforms` en `app.json` sigue siendo `["android","web"]`**: el entitlement
+  de iOS queda escrito pero iOS no es target de build hoy. Servirá cuando se
+  agregue iOS; no se cambió el alcance de plataformas en este hito.
+- **La ruta catch-all no se renderiza en los tests** (no hay renderer de router):
+  se verifica el cableado por inspección y la lógica por el módulo puro. Que
+  expo-router entregue `rest` con la URL completa en un cold start nativo se
+  deduce de su convención, no se ejecutó.
+- `expo-router` 3.4.10 **no** tiene `+native-intent`; por eso la traducción es una
+  ruta catch-all. Con 3.5+ convendría moverlo a `redirectSystemPath`.
+- Sin base configurada el enlace web **no** abre la app: es deliberado (no hay
+  dominio que verificar), y el organizador sigue compartiendo el deep link con
+  advertencia (HITO 64).
+
+### Pendientes (actualizados, en orden)
+
+1. Supabase staging: aplicar `0003..0021`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww` y HTTP real de `GET/POST /rsvp`, `/members/invite`, `/ai/*`,
+   `/health/ready`, `/.well-known/*`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link `rsvp/<slug>`, diálogo de rotación y **app links
+   verificados en Android/iOS**).
+3. (opcional) Observabilidad del job de poda `eventops-prune-api-rate-limits`.
+4. (opcional) Evento de auditoría explícito de rotación y aviso al invitado de que
+   su enlace cambió.
+5. (opcional) Publicar los `.well-known` en el host de la landing si no es el mismo
+   que el de la API.

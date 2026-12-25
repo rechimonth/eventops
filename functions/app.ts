@@ -1,6 +1,7 @@
 import express, { Request, Response, NextFunction } from 'express';
 import { createClient } from '@supabase/supabase-js';
 import { createHmac } from 'node:crypto';
+import { buildAppleAppSiteAssociation, buildAssetLinks, type AppLinkAssets } from './appLinks';
 
 // EventOps AI/ops backend (Node ligero), extraído a una factory para poder
 // probarlo sin efectos de import (server.ts solo valida env y hace listen).
@@ -52,6 +53,8 @@ export interface AppDeps {
   /** LLM inyectable (Groq por defecto). */
   llm?(prompt: string, input: string): Promise<string>;
   fetchImpl?: typeof fetch;
+  /** Identidad del binario para los `.well-known` de Universal/App Links. */
+  appLinks?: AppLinkAssets;
 }
 
 const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
@@ -203,6 +206,26 @@ export function createApp(deps: AppDeps): express.Express {
     } catch {
       return void res.status(503).json({ status: 'not_ready' });
     }
+  });
+
+  // HITO 66: Universal/App Links. Sin `appLinks` (o con datos incompletos) el
+  // documento es inválido y se responde 404: nunca se publica un AASA con
+  // relleno, porque el SO lo rechaza y el enlace sigue abriendo el navegador.
+  app.get('/.well-known/apple-app-site-association', (_req: Request, res: Response) => {
+    const doc = deps.appLinks ? buildAppleAppSiteAssociation(deps.appLinks) : null;
+    if (!doc) return void res.status(404).end();
+    // Apple exige `application/json` y ningún redirect en esta ruta.
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return void res.status(200).send(JSON.stringify(doc));
+  });
+
+  app.get('/.well-known/assetlinks.json', (_req: Request, res: Response) => {
+    const doc = deps.appLinks ? buildAssetLinks(deps.appLinks) : null;
+    if (!doc) return void res.status(404).end();
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return void res.status(200).send(JSON.stringify(doc));
   });
 
   // Rate-limit atómico compartido: el cupo se cuenta en PostgreSQL por
