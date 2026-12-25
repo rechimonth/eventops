@@ -6627,3 +6627,79 @@ Dos fallos costosos se repitieron y ninguno tenía defensa automática:
 3. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 4. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
 5. (opcional) Publicar los `.well-known` en el host de la landing.
+
+## HITO 70 — la firma del webhook de pagos se verifica de verdad: COMPLETADO
+
+### Problema
+
+`POST /webhooks/mercadopago` comparaba el header `x-signature` con el secreto en
+claro: `sig !== process.env.MERCADOPAGO_WEBHOOK_SECRET`. Tres defectos reales:
+
+1. **El secreto viajaba como bearer.** Quien lo viera una vez podía firmar
+   cualquier notificación, para siempre, sin conocer nada más.
+2. **La comparación no era de tiempo constante** (`!==` corta en el primer byte
+   distinto) y no ataba la firma al contenido ni al momento: una notificación
+   capturada se reenviaba cambiando `x-request-id`, que era justo la clave del
+   anti-replay.
+3. **Una reentrega legítima recibía 401.** Mercado Pago reintenta cuando no hay
+   200; el mismo `x-request-id` devolvía 401, así que reintentaba durante horas.
+
+### Decisión
+
+- Nuevo módulo puro `functions/webhookSignature.ts` con el formato vigente,
+  calcado del validador del SDK oficial (`mercadopago/sdk-nodejs`,
+  `src/utils/webhook/index.ts`):
+  - `x-signature: ts=<unix>,v1=<hex>`; se ignoran claves desconocidas y `vN`
+    futuras se aceptan sólo si se piden.
+  - manifest `id:<data.id>;request-id:<x-request-id>;ts:<ts>;` con `;` final; los
+    pares sin valor se **omiten** y `ts` va siempre (si el manifest se arma
+    distinto, las entregas legítimas fallan).
+  - HMAC-SHA256 en hex, comparado con `timingSafeEqual` (la longitud distinta no
+    filtra), ventana de frescura de 300 s y **falla cerrado** sin secreto.
+- La firma **no cubre el cuerpo**: Mercado Pago no lo incluye en el manifest. Se
+  documenta así para no vender una garantía que no existe.
+- La ruta pierde el camino legacy (no hay fallback al secreto en claro), toma
+  `data.id` de `data.id` / `data_id` / `id`, loguea el motivo del rechazo (la
+  respuesta no) y responde `200 {ok:true,duplicate:true}` a una reentrega del
+  mismo `x-request-id` en vez de 401.
+- 300 s no rompe los reintentos: Mercado Pago firma **cada intento** al enviarlo.
+
+### Archivos
+
+- Nuevo: `functions/webhookSignature.ts`.
+- Nuevo: `__tests__/webhookSignature.test.ts` (13 casos puros + 7 por HTTP real).
+- Modificados: `functions/app.ts`, `package.json` (`test:logic`),
+  `.env.example` (el secreto ya no es un bearer), `PROGRESS.md`.
+
+### Verificación ejecutada
+
+- `npx jest __tests__/webhookSignature.test.ts` → 20/20.
+- `npm run test:logic` → **54 suites / 917 tests** (antes 53/897: +1 suite, +20).
+- `npm run typecheck` → OK.
+- Control negativo: con `if (false)` en la comparación → **4 fallos**
+  (`data.id`, `x-request-id`, otro secreto, `data.id` de la query); restaurado y
+  verde otra vez.
+
+### Límites honestos
+
+- El endpoint sigue siendo un **acuse de recibo**: no consulta la API de Mercado
+  Pago ni actualiza el estado del pago. Eso es otro hito y no se activó nada real.
+- El anti-replay en memoria es **por proceso**: con varias instancias cada una
+  tiene su mapa. La defensa real es la firma + la ventana de 5 min; el mapa sólo
+  evita trabajo duplicado.
+- La tolerancia asume relojes sincronizados (NTP). Un desvío > 5 min rechazaría
+  entregas legítimas.
+- El formato se tomó del SDK oficial, **no** de una entrega real capturada: no
+  hay credenciales de Mercado Pago en este sandbox.
+
+### Pendientes (actualizados, en orden)
+
+1. Supabase staging: aplicar `0003..0023`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links).
+3. Verificar el webhook contra el panel real de Mercado Pago (una entrega real) y
+   recién entonces procesar el pago (consultar la API y actualizar estado).
+4. (opcional) Persistir el anti-replay si el backend corre con varias instancias.
+5. (opcional) Cablear `/health/cron` a un monitor/alerting real.

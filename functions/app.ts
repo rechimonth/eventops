@@ -2,6 +2,12 @@ import express, { Request, Response, NextFunction } from 'express';
 import { createClient } from '@supabase/supabase-js';
 import { createHmac } from 'node:crypto';
 import { buildAppleAppSiteAssociation, buildAssetLinks, type AppLinkAssets } from './appLinks';
+import { normaliseSignaturePart, verifyMercadoPagoSignature } from './webhookSignature';
+
+// Ventana de frescura de la firma del webhook. Mercado Pago firma cada intento
+// en el momento del envío, así que 5 min no rompe sus reintentos y acota el
+// reenvío de una notificación capturada.
+const WEBHOOK_TOLERANCE_SECONDS = 300;
 
 // EventOps AI/ops backend (Node ligero), extraído a una factory para poder
 // probarlo sin efectos de import (server.ts solo valida env y hace listen).
@@ -431,17 +437,31 @@ export function createApp(deps: AppDeps): express.Express {
     }
   });
 
-  // Webhook Mercado Pago: secreto + anti-replay genérico (x-request-id único 10 min).
-  // TODO: migrar a HMAC-SHA256 según formato vigente de MP antes de activar en prod.
+  // Webhook Mercado Pago (HITO 70): firma HMAC-SHA256 del formato vigente
+  // (`x-signature: ts=…,v1=…` sobre `id:<data.id>;request-id:<rid>;ts:<ts>;`).
+  // El secreto ya no se compara en claro: sin firma válida no hay respuesta 200.
   const seenWebhooks = new Map<string, number>();
   app.post('/webhooks/mercadopago', (req: Request, res: Response) => {
-    const sig = req.headers['x-signature'];
-    const rid = req.headers['x-request-id'];
-    if (!sig || sig !== process.env.MERCADOPAGO_WEBHOOK_SECRET) return void res.status(401).json({ ok: false });
-    if (!rid || typeof rid !== 'string') return void res.status(400).json({ ok: false });
+    const verdict = verifyMercadoPagoSignature({
+      xSignature: req.headers['x-signature'],
+      xRequestId: req.headers['x-request-id'],
+      dataId: (req.query['data.id'] ?? req.query.data_id ?? req.query.id) as string | string[] | undefined,
+      secret: process.env.MERCADOPAGO_WEBHOOK_SECRET,
+      toleranceSeconds: WEBHOOK_TOLERANCE_SECONDS,
+      now: Date.now(),
+    });
+    if (!verdict.ok) {
+      // El motivo queda en logs de ops; la respuesta no revela detalles.
+      console.warn('[webhooks/mercadopago] firma rechazada:', verdict.reason);
+      return void res.status(401).json({ ok: false });
+    }
+    const rid = normaliseSignaturePart(req.headers['x-request-id']);
+    if (!rid) return void res.status(400).json({ ok: false });
     const now = Date.now();
     for (const [k, t] of seenWebhooks) if (now - t > 10 * 60 * 1000) seenWebhooks.delete(k);
-    if (seenWebhooks.has(rid)) return void res.status(401).json({ ok: false });
+    // Reentrega de Mercado Pago: se acusa recibo (200) para cortar los reintentos;
+    // responder 401 sólo lograba que reintentara durante horas.
+    if (seenWebhooks.has(rid)) return void res.json({ ok: true, duplicate: true });
     seenWebhooks.set(rid, now);
     res.json({ ok: true });
   });
