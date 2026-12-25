@@ -93,6 +93,22 @@ Reglas que el cliente respeta (`src/lib/rsvpClient.ts`, `app/rsvp/[slug].tsx`):
 - El guard de `AuthProvider` deja pasar `rsvp` sin sesión (igual que `invite`), y
   la pantalla no importa Supabase, WatermelonDB ni el almacenamiento local.
 
+### Compartir la invitación (organizador)
+
+Cada invitado nace con un `invite_slug` de 128 bits. En **Gestión de invitados**
+cada fila muestra su enlace y un botón **Compartir** que abre el menú del sistema
+con el mensaje ya armado (`src/live/inviteShare.ts`, puro y testeado).
+
+- El enlace se compone como `<EXPO_PUBLIC_INVITE_BASE_URL>/<slug>`, con la misma
+  semántica que `INVITE_BASE_URL` del backend (la base **incluye** la ruta de la
+  landing, p. ej. `https://mi-boda.eventops.app/invitado`).
+- Sólo se acepta `https` (o `http` contra `localhost` en desarrollo). Una base
+  mal escrita **no** se degrada en silencio a deep link: la fila muestra el error,
+  porque un enlace que sólo abre con la app instalada enviado como si fuera web
+  es peor que no enviarlo.
+- Sin base configurada comparte `eventops://rsvp/<slug>` y advierte que es un
+  enlace de app.
+
 ## Módulos
 
 | Módulo | Qué hace |

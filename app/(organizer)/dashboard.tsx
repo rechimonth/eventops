@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, ScrollView, Button, TextInput } from 'react-native';
+import { View, Text, ScrollView, Button, TextInput, Share } from 'react-native';
 import { useEventStore } from '../../src/store/useEventStore';
 import { isMockMode } from '../../src/lib/env';
 import { MockProvider, useMockDB } from '../../src/mocks/MockProvider';
@@ -12,6 +12,7 @@ import { GanttChart } from '../../src/components/GanttChart';
 import { BudgetBoard } from '../../src/components/BudgetBoard';
 import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
 import { LogoutButton } from '../../src/auth/LogoutButton';
+import { planInviteShare, shareInvitePlan, type InviteSharePlan } from '../../src/live/inviteShare';
 import type { TNode } from '../../src/logistics/gantt';
 
 // Mission Control: Gantt + QR/despacho + Shadow Budget + semáforo.
@@ -505,6 +506,8 @@ function LiveGuestRow({
   onAssign,
   onConfirm,
   onDelete,
+  onShare,
+  sharePlan,
   busy,
 }: {
   guest: LiveGuest;
@@ -514,6 +517,8 @@ function LiveGuestRow({
   onAssign: () => Promise<void>;
   onConfirm: () => Promise<void>;
   onDelete: () => Promise<void>;
+  onShare: (plan: InviteSharePlan) => Promise<void>;
+  sharePlan: InviteSharePlan;
   busy: boolean;
 }) {
   const [fullName, setFullName] = useState(guest.full_name);
@@ -525,11 +530,16 @@ function LiveGuestRow({
         {guest.full_name} · {guest.rsvp_status}
         {guest.tableId ? ` · mesa ${guest.tableId}` : ''}
       </Text>
-      {guest.inviteSlug ? (
+      {sharePlan.ok ? (
         <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#555' }}>
-          RSVP público: /{guest.inviteSlug}
+          Invitación: {sharePlan.link}
+          {sharePlan.mode === 'deep_link' ? ' (sólo app)' : ''}
         </Text>
-      ) : null}
+      ) : (
+        <Text style={{ fontFamily: 'monospace', fontSize: 12, color: '#B8860B' }}>
+          {sharePlan.message}
+        </Text>
+      )}
       <View style={{ flexDirection: 'row', alignItems: 'center' }}>
         <TextInput
           placeholder="Nombre"
@@ -558,6 +568,7 @@ function LiveGuestRow({
         />
         <Button title="Asignar" disabled={busy || tableValue.trim() === ''} onPress={onAssign} />
         <Button title={confirmed ? 'Confirmado' : 'Confirmar'} disabled={busy || confirmed} onPress={onConfirm} />
+        <Button title="Compartir" disabled={busy || !sharePlan.ok} onPress={() => onShare(sharePlan)} />
         <Button title="Borrar" disabled={busy} onPress={onDelete} />
       </View>
     </View>
@@ -664,6 +675,8 @@ function LiveBudgetEditRow({
 // la UI nunca emite un DELETE remoto.
 function LiveManagePanel() {
   const {
+    eventId,
+    events,
     guests,
     providers,
     gantt,
@@ -680,6 +693,7 @@ function LiveManagePanel() {
   const [tables, setTables] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
+  const [shareHint, setShareHint] = useState<string | null>(null);
 
   const run = async (key: string, action: () => Promise<void>) => {
     setPanelError(null);
@@ -695,6 +709,27 @@ function LiveManagePanel() {
 
   const setTableInput = (guestId: string, value: string) =>
     setTables((prev) => ({ ...prev, [guestId]: value }));
+
+  // HITO 64: el organizador comparte el enlace del invitado. `webBase` sale del
+  // entorno en build (Expo exige el acceso literal para inlinearlo); sin base
+  // configurada el plan avisa que el enlace es de app y no de web.
+  const eventName = events.find((e) => e.id === eventId)?.name;
+  const sharePlanFor = (guest: LiveGuest): InviteSharePlan =>
+    planInviteShare({
+      slug: guest.inviteSlug,
+      guestName: guest.full_name,
+      eventName,
+      webBase: process.env.EXPO_PUBLIC_INVITE_BASE_URL,
+    });
+
+  const shareGuest = async (plan: InviteSharePlan) => {
+    setPanelError(null);
+    setShareHint(plan.ok && plan.warning ? plan.warning : null);
+    await run('share', async () => {
+      const outcome = await shareInvitePlan(plan, Share);
+      if (!outcome.ok) throw new Error(outcome.message);
+    });
+  };
 
   return (
     <View style={{ marginTop: 16 }}>
@@ -714,6 +749,8 @@ function LiveManagePanel() {
               onAssign={() => run(`table:${g.id}`, () => assignTable(g.id, tableValue.trim()))}
               onConfirm={() => run(`rsvp:${g.id}`, () => confirmRsvp(g.id))}
               onDelete={() => run(`del:${g.id}`, () => deleteRecord('guests', g.id))}
+              onShare={shareGuest}
+              sharePlan={sharePlanFor(g)}
               busy={busy !== null}
             />
           );
@@ -774,6 +811,9 @@ function LiveManagePanel() {
         ))
       )}
 
+      {shareHint ? (
+        <Text style={{ fontFamily: 'monospace', color: '#B8860B' }}>{shareHint}</Text>
+      ) : null}
       {panelError ? (
         <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>{panelError}</Text>
       ) : null}

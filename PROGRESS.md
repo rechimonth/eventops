@@ -1,9 +1,24 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-24
+Actualizado: 2026-12-25
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
+
+## Estado del entorno (ejecución HITO 64)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **Trampa de recuperación (importante para la próxima ejecución):** el clon
+  arranca en `main` @ `9687a8e` (congelado) y la rama de trabajo **no es
+  visible**: el repo es un *shallow clone*. Se recuperó con
+  `git fetch --depth=80 origin openhands/eventops-sync-hardening` → `703762d`
+  (HITOS 1–63). Antes de detectarlo se había escrito un borrador de RLS desde
+  `main`; **no se mezcló**: quedó aislado en la rama local
+  `openhands/draft-rls-from-main-20261225` (`1fdbcd7`) y el trabajo continuó
+  sobre `openhands/eventops-sync-hardening`. `npm run preflight` → OK.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → 1428 paquetes.
+- PostgreSQL nativo **no** se instaló ni se usó: este hito no toca SQL.
+  `test:rls:pg` no se reejecutó; sí `test:rls` (PGlite) como control de no regresión.
 
 ## Estado del entorno (ejecución HITO 60)
 
@@ -5994,3 +6009,103 @@ Tras restaurar: 61/61 en las dos suites tocadas.
 3. Pantalla del organizador que genere y comparta el enlace de cada invitado.
 4. (opcional) Observabilidad del job de poda: alerta si `cron.job` pierde
    `eventops-prune-api-rate-limits` o si `cron.job_run_details` acumula fallos.
+
+## HITO 64 — El organizador genera y comparte el enlace de cada invitado: COMPLETADO
+
+### Problema
+
+Era el pendiente #3 del HITO 63. El backend exponía la invitación por capability
+y el invitado ya podía responder en `app/rsvp/[slug].tsx`, pero **el organizador
+no tenía forma de enviar ese enlace**: la URL se armaba fuera de la app. La fila
+de invitado sólo mostraba `RSVP público: /<slug>`, un texto que nadie puede tocar.
+
+El riesgo no era sólo "falta un botón": concatenar `base + slug` a ciegas produce
+enlaces rotos (`undefined/<slug>`), acepta `javascript:` o `http://` público, y
+sobre todo **degrada en silencio** una base mal escrita a deep link. Un
+`eventops://rsvp/<slug>` enviado como si fuera una URL web sólo abre en el
+teléfono del invitado si ya tiene la app instalada.
+
+### Cambios
+
+1. `src/live/inviteShare.ts` (nuevo, puro): `planInviteShare` / `shareInvitePlan`.
+   - Valida el slug con `isValidInviteSlug` (mismo formato `[A-Za-z0-9_-]{8,64}` que
+     el backend y la migración 0009): slug inválido ⇒ `invalid_slug`, sin enlace.
+   - Base web: sólo `https` (o `http` contra `localhost`/`127.0.0.1`/`::1` para
+     desarrollo), sin query ni hash (una base con `?x=1` se comería el slug).
+     Base configurada pero inutilizable ⇒ `unsafe_base`: **no** se degrada a deep
+     link, porque el organizador enviaría un enlace de app creyendo que es web.
+   - Sin base configurada ⇒ `eventops://rsvp/<slug>` con `warning` explícito para
+     que la UI lo advierta antes de enviar.
+   - Mensaje en es-AR que saluda por nombre, nombra el evento y contiene el enlace
+     **una sola vez**; nombres con espacios/controles normalizados y acotados a 80;
+     nunca imprime `undefined`/`null`.
+   - `shareInvitePlan` inyecta el `Share` del sistema: distingue `shared` de
+     `dismissed`, y un fallo del menú nativo no se reporta como éxito. No pasa
+     `url` aparte del `message` para no duplicar el enlace en destinos iOS.
+2. `app/(organizer)/dashboard.tsx`: cada fila de invitado muestra el enlace
+   resuelto (o el motivo por el que no lo hay) y un botón **Compartir** que abre
+   el menú del sistema. `LiveManagePanel` toma `events`/`eventId` de `useLiveDB`
+   para el nombre del evento y lee `process.env.EXPO_PUBLIC_INVITE_BASE_URL`
+   (acceso literal: Expo lo inlinea en build). El `warning` de deep link se
+   muestra en el panel, no se silencia.
+3. `.env.example`: `EXPO_PUBLIC_INVITE_BASE_URL`, documentando que la base incluye
+   la ruta de la landing (`INVITE_BASE_URL` sigue siendo la del backend).
+4. `README.md`: subsección "Compartir la invitación (organizador)".
+5. `package.json`: `inviteShare.test.ts` dentro de `test:logic` (lo corre CI).
+
+### Archivos
+
+- `src/live/inviteShare.ts` (nuevo), `__tests__/inviteShare.test.ts` (nuevo).
+- `app/(organizer)/dashboard.tsx`, `.env.example`, `README.md`, `package.json`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest --forceExit` → **56 suites / 812 tests** (antes 55 / 791: +1 suite, +21).
+- `npm run test:logic` → **48 suites / 735 tests** (antes 47 / 714).
+- `npm run test:rls` → **161/161** (control de no regresión; no se tocó SQL).
+- `npm run preflight` → OK (HEAD = origin).
+- Los 21 tests cubren: slug inválido en 8 formas; composición base+slug; barras y
+  espacios; base sin ruta; `http` sólo local; 8 bases inseguras (http público,
+  protocolo mal escrito, ftp, `javascript:`, sin protocolo, query, hash) que deben
+  fallar en vez de degradarse; base en blanco ⇒ deep link; deep link por defecto y
+  con esquema alternativo; esquemas inválidos; título y mensaje (enlace una sola
+  vez, sin `undefined`/`null`/`NaN`, espacios y controles normalizados, corte a
+  80); `shared` vs `dismissed`; excepción del menú nativo; plan inválido que no
+  abre el menú; y cableado estático (imports, `Share`, variable de entorno,
+  `onShare`/`sharePlan`, botón, `.env.example`).
+
+### Controles negativos (mutación, restaurados)
+
+1. Quitar `if (!base.ok) return errorPlan('unsafe_base')` (degradar en silencio) →
+   **1 fallo**: "una base insegura es un error, no un degradado silencioso".
+2. Pasar `url: plan.link` además de `message` → **1 fallo**: enlace duplicado.
+3. Renombrar el botón `Compartir` → **1 fallo** en el test de cableado.
+Tras restaurar: 21/21 y `diff` vacío contra los archivos originales.
+
+### Límites honestos
+
+- **No hay verificación en dispositivo.** `Share.share` es del sistema: los tests
+  usan la costura inyectada. El menú nativo en Android/iOS y la apertura real de
+  `eventops://rsvp/<slug>` no se probaron en un build.
+- La URL web supone que la landing sirve `/<slug>` bajo la base configurada (misma
+  semántica que `inviteUrl()` y que `INVITE_BASE_URL`). No se verificó contra el
+  sitio desplegado: no hay staging.
+- Sin Universal/App Links, el enlace web no abre la app aunque esté instalada. La
+  UI advierte del caso deep link, pero no lo resuelve.
+- No hay rotación de `invite_slug`: si un enlace se filtra, no se puede regenerar
+  desde la app (el slug es la capability).
+- El mensaje se comparte como texto plano; no se genera un archivo vCard/imagen ni
+  se integra con una API de WhatsApp Business.
+
+### Pendientes (actualizados, en orden)
+
+1. Supabase staging: aplicar `0003..0021`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww` y HTTP real de `GET/POST /rsvp`, `/members/invite`, `/ai/*`,
+   `/health/ready`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, **menú Share y deep link `rsvp/<slug>`**).
+3. (opcional) Observabilidad del job de poda `eventops-prune-api-rate-limits`.
+4. Rotación de `invite_slug`: regenerar la capability y avisar que el enlace
+   anterior deja de servir.
+5. Universal/App Links para que el enlace web abra la app si está instalada.
