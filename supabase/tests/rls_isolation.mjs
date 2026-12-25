@@ -246,6 +246,9 @@ await db.exec(readSql('supabase/migrations/0020_public_invitation_read.sql'));
 // HITO 62: poda programada del limitador (no-op sin pg_cron, que es el caso acá).
 await db.exec(readSql('supabase/migrations/0021_schedule_rate_limit_prune.sql'));
 
+// HITO 67: rotar invite_slug deja un evento de auditoría explícito (action=ROTATE).
+await db.exec(readSql('supabase/migrations/0022_audit_invite_rotation.sql'));
+
 const legacyRates = Object.fromEntries(
   (
     await db.query(
@@ -1197,10 +1200,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0019_atomic_rate_limit.sql'));
   await db.exec(readSql('supabase/migrations/0020_public_invitation_read.sql'));
   await db.exec(readSql('supabase/migrations/0021_schedule_rate_limit_prune.sql'));
+  await db.exec(readSql('supabase/migrations/0022_audit_invite_rotation.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0021 can be applied twice (idempotent)');
+ok(idempotent, '0003..0022 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (
@@ -1430,6 +1434,94 @@ ok(
     rows('select * from public.guest_invitation_by_slug($1)', ['slug-soft-event']),
   )).length === 0,
   'HITO 61: a soft-deleted event hides its guests',
+);
+
+// ---- HITO 67: la rotación de invite_slug es un evento de auditoría explícito --
+// El dueño rota la capability de su propio invitado (camino real: UPDATE de
+// `guests` con reloj LWW nuevo). Debe quedar `action='ROTATE'`, marcado con
+// `diff.rotated=['invite_slug']`, y NUNCA con el valor del slug en el `diff`.
+const OLD_SLUG = 'slug-a-1';
+const NEW_SLUG = 'slug-a-rot-2';
+const rotatedRows = await as('authenticated', A, () =>
+  rows(
+    `update public.guests
+        set invite_slug = $2, last_write_at = now()
+      where id = $1
+      returning id`,
+    [gA1, NEW_SLUG],
+  ),
+);
+ok(rotatedRows.length === 1, 'HITO 67: the owner can rotate its own guest invite_slug');
+
+const rotateAudit = await as('authenticated', A, () =>
+  rows(
+    `select action, diff from public.audit_logs
+      where entity = 'guests' and entity_id = $1 and action = 'ROTATE'`,
+    [gA1],
+  ),
+);
+ok(rotateAudit.length === 1, `HITO 67: rotation writes exactly one ROTATE audit row (got ${rotateAudit.length})`);
+const rotateDiff = rotateAudit[0]?.diff ?? {};
+ok(
+  Array.isArray(rotateDiff.rotated) && rotateDiff.rotated.includes('invite_slug'),
+  `HITO 67: ROTATE row names the rotated capability (rotated=${JSON.stringify(rotateDiff.rotated)})`,
+);
+const rotateJson = JSON.stringify(rotateDiff);
+ok(
+  !rotateJson.includes(OLD_SLUG) && !rotateJson.includes(NEW_SLUG),
+  'HITO 67: the audit diff never leaks the old or new invite_slug',
+);
+ok(
+  !('invite_slug' in (rotateDiff.old ?? {})) && !('invite_slug' in (rotateDiff.new ?? {})),
+  'HITO 67: old/new stay redacted (no invite_slug key)',
+);
+
+// Una edición normal del invitado (no cambia el slug) sigue siendo UPDATE y no
+// lleva la marca de rotación: la distinción es precisa, no "todo es ROTATE".
+await as('authenticated', A, () =>
+  rows(
+    `update public.guests set full_name = 'Guest A editada', last_write_at = now() where id = $1`,
+    [gA1],
+  ),
+);
+const plainUpdates = await as('authenticated', A, () =>
+  rows(
+    `select diff from public.audit_logs
+      where entity = 'guests' and entity_id = $1 and action = 'UPDATE'
+      order by created_at desc limit 1`,
+    [gA1],
+  ),
+);
+ok(
+  plainUpdates.length === 1 && !('rotated' in (plainUpdates[0].diff ?? {})),
+  'HITO 67: a non-slug guest edit stays UPDATE without a rotation marker',
+);
+
+// El INSERT de un invitado nuevo tampoco se marca como rotación.
+const freshGuest = randomUUID();
+await as('authenticated', A, () =>
+  rows(
+    `insert into public.guests (id, event_id, full_name, invite_slug)
+     values ($1, $2, 'Nuevo', 'slug-a-fresh-9')`,
+    [freshGuest, evA1],
+  ),
+);
+const insertAudit = await as('authenticated', A, () =>
+  rows(
+    `select action, diff from public.audit_logs
+      where entity = 'guests' and entity_id = $1`,
+    [freshGuest],
+  ),
+);
+ok(
+  insertAudit.length === 1 &&
+    insertAudit[0].action === 'INSERT' &&
+    !('rotated' in (insertAudit[0].diff ?? {})),
+  'HITO 67: creating a guest is INSERT, never ROTATE',
+);
+ok(
+  !JSON.stringify(insertAudit[0]?.diff ?? {}).includes('slug-a-fresh-9'),
+  'HITO 67: the INSERT audit diff never leaks the fresh invite_slug',
 );
 
 await db.close();

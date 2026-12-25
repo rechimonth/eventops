@@ -6364,3 +6364,102 @@ Tras restaurar: `md5sum -c` OK en los archivos y 967/967 en verde.
    su enlace cambió.
 5. (opcional) Publicar los `.well-known` en el host de la landing si no es el mismo
    que el de la API.
+
+## HITO 67 — la rotación del enlace deja un evento de auditoría explícito: COMPLETADO
+
+### Problema
+
+El HITO 65 permitió rotar `invite_slug` (revocar una capability filtrada), pero
+la rotación no se distinguía en la bitácora. El trigger de auditoría (`0008`)
+volcaba la fila entera en `diff`, y `0016` redacta `guests.invite_slug` por ser
+una capability. Consecuencia no prevista: cuando el ÚNICO campo que cambia es
+`invite_slug`, tras la redacción `old` y `new` quedan casi iguales y la fila de
+auditoría es un `UPDATE` indistinguible de cualquier otro. Es decir: la
+operación que **invalida el enlace que el organizador ya envió** no dejaba
+rastro legible de haber ocurrido. El pendiente #4 del HITO 66 pedía justamente
+un evento explícito de rotación.
+
+### Decisión
+
+Migración aditiva `0022_audit_invite_rotation.sql` que reemplaza
+`log_row_change()` (misma firma, SECURITY DEFINER, `search_path` fijo). Un
+`UPDATE` de `guests` que cambia `invite_slug` ahora:
+
+1. se **detecta antes de redactar** comparando `old->>'invite_slug'` con
+   `new->>'invite_slug'` (`is distinct from`, para cubrir transiciones nulas);
+2. registra `action = 'ROTATE'` en vez de `'UPDATE'` — visible en la bitácora,
+   que ya renderiza el `action` crudo (`formatAuditLine`);
+3. agrega `diff.rotated = ['invite_slug']`: nombra QUÉ capability se rotó **sin
+   incluir su valor**.
+
+Los valores siguen redactados por `redact_audit_row` (0016): el `diff` no
+contiene ni el slug viejo ni el nuevo. Se conservan el enrutado de evento, la
+atribución de actor y el guard de borrado en cascada de 0016. Sólo la rotación
+cambia de forma; una edición normal del invitado sigue siendo `UPDATE` sin
+marca, y un alta sigue siendo `INSERT`. No se tocó ninguna migración histórica.
+
+La suite PGlite (`rls_isolation.mjs`) aplica 0022 y además la incluye en el
+replay de idempotencia (`0003..0022`); `scripts/test-rls.sh` (PostgreSQL real)
+también la aplica. Los tests SQL corren bajo `SET ROLE authenticated` con
+claims reales, no como superusuario.
+
+### Archivos
+
+- Nuevo: `supabase/migrations/0022_audit_invite_rotation.sql`.
+- Modificados: `supabase/tests/rls_isolation.mjs` (aplica 0022 + replay + 8
+  aserciones HITO 67), `scripts/test-rls.sh` (aplica 0022), `__tests__/audit.test.ts`
+  (+4 tests: formato, pull, guard de fuente y de suites), `PROGRESS.md`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest --forceExit` → **60 suites / 971 tests** (antes 60 / 967: +4).
+- `npm run test:logic` → **52 suites / 888 tests** (antes 52 / 884: +4).
+- `npm run test:rls` → **169/169** (antes 161: +8). Los 8 nuevos cubren: el dueño
+  rota su propio invitado; queda **exactamente una** fila `ROTATE`; la fila
+  nombra la capability (`rotated=['invite_slug']`); el `diff` **no** contiene ni
+  el slug viejo ni el nuevo; `old`/`new` siguen redactados (sin clave
+  `invite_slug`); una edición no-slug sigue siendo `UPDATE` sin marca; el alta
+  sigue siendo `INSERT`; el `diff` del alta tampoco filtra el slug.
+- No regresión SQL: `test:lww` **28/28**, `test:prune` **22/22**, `test:sync:pg`
+  **66/66**.
+
+### Controles negativos (mutación, restaurados)
+
+1. Anular la detección (`rotated := false`) → **2 fallos** (no hay fila `ROTATE`).
+2. Quitar la redacción en 0022 (`old_row/new_row := raw_*`) → **6 fallos**,
+   incluidos los 3 de regresión del HITO 57 y los 3 de fuga del HITO 67: la
+   capability se filtraba al `diff`.
+3. Marcar toda edición como rotación (`rotated := true`) → **6 fallos**,
+   incluido "una edición no-slug sigue siendo UPDATE".
+Tras restaurar: `md5sum` del archivo idéntico (`93a888c2…`) y 169/169 en verde.
+
+### Límites honestos
+
+- **Nada se corrió contra un Supabase real.** La evidencia es PGlite (WASM). El
+  script de PostgreSQL real (`scripts/test-rls.sh`) ya aplica 0022, pero no se
+  ejecutó acá (no hay `psql`). Falta staging.
+- **"Avisar al invitado de que su enlace cambió" no está implementado**: no hay
+  canal de mensajería en el repositorio. El evento de auditoría deja que el
+  organizador (y los colaboradores con acceso) vean la revocación; no notifica
+  al invitado.
+- `action='ROTATE'` es un valor nuevo de `audit_logs.action` (columna `text`, sin
+  CHECK). Ningún consumidor del repo asume `INSERT|UPDATE|DELETE`; un integrador
+  externo que lo hiciera tendría que contemplarlo.
+- La rotación es local-first (HITO 65): la fila `ROTATE` aparece recién cuando el
+  push llega a Supabase; hasta entonces el enlace viejo sigue sirviendo.
+- Las filas históricas del backfill de `0009` siguen como `UPDATE` (son previas a
+  0022); sólo las rotaciones futuras son `ROTATE`.
+
+### Pendientes (actualizados, en orden)
+
+1. Supabase staging: aplicar `0003..0022`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/.well-known/*`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link `rsvp/<slug>`, diálogo de rotación, app links).
+3. (opcional) Notificar al invitado cuando su enlace se rota (requiere un canal de
+   mensajería: email/SMS/push, hoy inexistente).
+4. (opcional) Observabilidad del job de poda `eventops-prune-api-rate-limits`.
+5. (opcional) Publicar los `.well-known` en el host de la landing si no es el mismo
+   que el de la API.

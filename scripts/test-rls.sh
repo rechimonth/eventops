@@ -88,6 +88,7 @@ admin_psql "$DB_NAME" -f supabase/migrations/0018_budget_tax_rate_fraction.sql >
 admin_psql "$DB_NAME" -f supabase/migrations/0019_atomic_rate_limit.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0020_public_invitation_read.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0021_schedule_rate_limit_prune.sql >/dev/null
+admin_psql "$DB_NAME" -f supabase/migrations/0022_audit_invite_rotation.sql >/dev/null
 
 echo "[rls] cargando fixtures (2 inquilinos)"
 admin_psql "$DB_NAME" -f supabase/tests/seed.sql >/dev/null

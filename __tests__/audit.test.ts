@@ -145,3 +145,46 @@ describe('bitácora: contrato de cableado', () => {
     }
   });
 });
+
+// HITO 67: la rotación de invite_slug deja una fila `action='ROTATE'`. El
+// espejo local (pull) debe conservarla tal cual para que la bitácora la muestre.
+describe('bitácora: rotación de enlace (HITO 67)', () => {
+  test('formatAuditLine muestra la acción ROTATE', () => {
+    const line = formatAuditLine({
+      actor: 'u0000000-0000-4000-8000-00000000000a',
+      action: 'ROTATE',
+      entity: 'guests',
+      entityId: 'g0000000-0000-4000-8000-000000000009',
+      at: new Date(2026, 11, 22, 3, 4),
+    });
+    expect(line).toBe('2026-12-22 03:04 · u0000000 · ROTATE guests:g0000000');
+  });
+
+  test('el pull conserva action=ROTATE y la marca diff.rotated', () => {
+    const local = remoteToLocal('audit_logs', {
+      ...remoteAudit,
+      action: 'ROTATE',
+      diff: { old: {}, new: {}, rotated: ['invite_slug'] },
+    });
+    expect(local.action).toBe('ROTATE');
+    expect(JSON.parse(local.diff as string).rotated).toEqual(['invite_slug']);
+  });
+
+  test('la migración 0022 marca la rotación sin exponer el slug', () => {
+    const sql = read('supabase/migrations/0022_audit_invite_rotation.sql');
+    expect(sql).toMatch(/invite_slug/);
+    expect(sql).toMatch(/rotated/);
+    expect(sql).toMatch(/then 'ROTATE' else tg_op end/i);
+    // La redacción de 0016 se conserva: la rotación no reabre la capability.
+    expect(sql).toMatch(/redact_audit_row/);
+  });
+
+  test('las suites SQL aplican 0022 (PGlite y PostgreSQL real)', () => {
+    for (const file of [
+      'supabase/tests/rls_isolation.mjs',
+      'scripts/test-rls.sh',
+    ]) {
+      expect(read(file)).toContain('0022_audit_invite_rotation.sql');
+    }
+  });
+});
