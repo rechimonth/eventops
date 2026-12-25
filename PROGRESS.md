@@ -5,6 +5,22 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 69)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **La trampa de recuperación se repitió por tercera vez.** El clon arrancó en
+  `main` @ `9687a8e`; escribí una migración `0003_rls_owner_isolation.sql` + suite
+  + CI antes de comprobarlo. Recién `git push` lo delató ("remote contains work
+  you do not have"): la rama remota ya existía con HITOS 1–68. El borrador quedó
+  aislado en el tag local `backup/hito1-local-duplicate-202612250606` (`a42a585`)
+  y **no se mezcló**; se continuó con `git checkout -B` sobre el tip real
+  `91a6f7c`. Por eso este hito agrega el guardarraíl que faltaba (ver HITO 69).
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (PGlite).
+- PostgreSQL 17.12 nativo instalado y usado (`bash scripts/test-rls.sh`).
+- Verificación completa ejecutada: `test:logic` 53 suites / 897 tests,
+  `test:sync:wm` 8/83, `test:sync:pg` 66/66, `test:rls` 169/169, `test:lww` 28/28,
+  `test:prune` 20/20, `test:rls:pg` (PG 17 real) OK, `typecheck` OK.
+
 ## Estado del entorno (ejecución HITO 68)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -6532,6 +6548,74 @@ sin techo. Era el pendiente de observabilidad de las listas anteriores.
   pg_cron y reporta `pg_cron_unavailable`.
 - No se añadió alerta activa (Slack/PagerDuty): se expone la señal para que un
   monitor la consuma.
+
+### Pendientes (actualizados, en orden)
+
+1. Supabase staging: aplicar `0003..0023`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links).
+3. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+4. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+5. (opcional) Publicar los `.well-known` en el host de la landing.
+
+## HITO 69 — guardarraíles de continuidad y de cobertura de migraciones: COMPLETADO
+
+### Problema
+
+Dos fallos costosos se repitieron y ninguno tenía defensa automática:
+
+1. **Recuperación de rama.** `scripts/preflight-branch.mjs` (HITO 53) ya detectaba
+   arrancar desde `main`, pero **nadie lo ejecutaba**: ni CI ni ningún archivo de
+   instrucciones. Pasó tres veces (HITOS 64, 68 y 69).
+2. **Deriva de migraciones en los runners.** Cada suite aplica migraciones con una
+   lista escrita a mano. Si una migración nueva falta en una lista, el test queda
+   verde contra un esquema viejo. Ya había ocurrido: `sync_two_users.mjs` se
+   detenía en `0017`, así que el test de sync de dos usuarios corría sin
+   `0018..0023`.
+
+### Decisión
+
+- `AGENTS.md` en la raíz (lo lee el agente al iniciar): **PASO 0 obligatorio**
+  `node scripts/preflight-branch.mjs` y, si bloquea, `git fetch origin
+  openhands/eventops-sync-hardening` + `git checkout -B … FETCH_HEAD`. Incluye
+  comandos de verificación, reglas de datos/RLS/migraciones y trampas del entorno.
+- CI: `node scripts/preflight-branch.mjs --self-test` en el job `verify` (prueba la
+  tabla de decisión; no depende del remoto).
+- `__tests__/migrationReplay.test.ts` (6 aserciones, estáticas): toda migración
+  aparece en los tres runners (`scripts/test-rls.sh`, `rls_isolation.mjs`,
+  `sync_two_users.mjs`); `rls_isolation.mjs` la replaya desde `0003` (idempotencia
+  real); no se referencia una migración inexistente; numeración sin huecos.
+- `sync_two_users.mjs`: aplica `0018..0023`.
+
+### Archivos
+
+- Nuevo: `AGENTS.md`.
+- Nuevo: `__tests__/migrationReplay.test.ts`.
+- Modificados: `supabase/tests/sync_two_users.mjs`, `.github/workflows/build.yml`,
+  `package.json` (`test:logic` incluye el test nuevo), `PROGRESS.md`.
+
+### Verificación ejecutada
+
+- `npm run test:sync:pg` → 66/66 **con** `0018..0023` aplicadas.
+- `npm run test:logic` → 53 suites / 897 tests (antes 52/891: +1 suite, +6 tests).
+- `npm run test:sync:wm` → 8 suites / 83 tests.
+- `npm run test:rls` → 169/169; `test:lww` → 28/28; `test:prune` → 20/20.
+- `bash scripts/test-rls.sh` (PostgreSQL 17.12 real) → OK.
+- `npm run typecheck` → OK.
+- `node scripts/preflight-branch.mjs` → OK (HEAD == origin); `--self-test` → 9/9.
+- Control negativo: quitando `0023` de `sync_two_users.mjs`, el test nuevo falla
+  (`"0023_prune_job_observability.sql"` en `missing`); restaurado (verificado).
+
+### Límites honestos
+
+- `AGENTS.md` es una instrucción, no un candado: el harness la lee, pero nada
+  impide que un agente la ignore. El candado real es el preflight, que ahora sí se
+  ejecuta en CI.
+- El preflight sólo compara con el remoto si hay red; sin red degrada a aviso.
+- Sigue sin haber Supabase ni dispositivo en este sandbox: no se verificó staging
+  ni comportamiento nativo.
 
 ### Pendientes (actualizados, en orden)
 

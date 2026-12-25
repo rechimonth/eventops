@@ -16,6 +16,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --no-audit --no-fund --legacy-peer-deps
+      - run: node scripts/preflight-branch.mjs --self-test
       - run: npm run test:logic
       - run: npm run test:rls
       - run: npm run test:prune

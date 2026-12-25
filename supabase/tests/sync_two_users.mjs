@@ -132,6 +132,14 @@ await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
 await db.exec(readSql('supabase/migrations/0016_redact_audit_capabilities.sql'));
 // HITO 58: sin borrado físico para clientes (el sync solo manda tombstones).
 await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
+// Resto del esquema: un test de sync tiene que correr contra el esquema real,
+// no contra una foto vieja (lo vigila __tests__/migrationReplay.test.ts).
+await db.exec(readSql('supabase/migrations/0018_budget_tax_rate_fraction.sql'));
+await db.exec(readSql('supabase/migrations/0019_atomic_rate_limit.sql'));
+await db.exec(readSql('supabase/migrations/0020_public_invitation_read.sql'));
+await db.exec(readSql('supabase/migrations/0021_schedule_rate_limit_prune.sql'));
+await db.exec(readSql('supabase/migrations/0022_audit_invite_rotation.sql'));
+await db.exec(readSql('supabase/migrations/0023_prune_job_observability.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
