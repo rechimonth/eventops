@@ -3,6 +3,7 @@ import { useRouter, useSegments } from 'expo-router';
 import { supabase } from '../lib/supabase';
 import { readPendingInviteState, resolvePostLoginRoute } from '../lib/pendingInvite';
 import { applyTenantTransition, defaultTenantDeps } from '../db/localTenant';
+import { isPublicInvitePath } from '../live/appLinks';
 
 // Auth Flow protegido: Login -> Dashboard (organizador) vs Guest -> Kiosk.
 // Sin dependencias circulares: el guard vive solo aquí.
@@ -42,8 +43,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // HITO 63: el invitado abre `rsvp/<slug>` sin cuenta; la capability es el
     // slug y la pantalla no lee datos locales ni requiere JWT.
     const inRsvp = segments[0] === 'rsvp';
+    // HITO 66: un Universal/App Link abre `/<landing>/<slug>` (ruta catch-all).
+    // Sólo se deja pasar sin sesión si de verdad resuelve a una invitación; si
+    // no, el invitado vería el login en vez de su pantalla de RSVP.
+    const inAppLink = isPublicInvitePath(segments, process.env.EXPO_PUBLIC_INVITE_BASE_URL);
     if (!inAuth) resuming.current = false;
-    if (!session && !inAuth && !inGuest && !inInvite && !inRsvp) router.replace('/(auth)/login' as any);
+    if (!session && !inAuth && !inGuest && !inInvite && !inRsvp && !inAppLink) {
+      router.replace('/(auth)/login' as any);
+    }
     if (session && inAuth && !resuming.current) {
       // HITO 34: si el usuario venía de una invitación, retomarla en vez de
       // mandarlo al panel. `resuming` evita dobles navegaciones por el cambio

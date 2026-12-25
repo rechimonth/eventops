@@ -6271,7 +6271,12 @@ sin ningún error visible.
    Supabase; `application/json` + `Cache-Control`, **404** si el documento no es
    válido. `functions/server.ts` arma `appLinks` desde el entorno y avisa por log
    cuando quedan deshabilitados.
-6. `app.json`: se registra el plugin y se fija `ios.bundleIdentifier`
+6. `src/auth/AuthProvider.tsx`: el guard mandaba a login todo lo que no
+   reconocía, así que el invitado **sin cuenta** que tocaba el enlace web habría
+   visto el login en vez de su invitación. Se agrega la excepción precisa:
+   `isPublicInvitePath(segments, base)` deja pasar la ruta sólo si resuelve a una
+   invitación real (no cualquier path desconocido).
+7. `app.json`: se registra el plugin y se fija `ios.bundleIdentifier`
    (`com.eventops.app`, igual al `android.package`) porque el `appID` del AASA es
    `<TEAM_ID>.<bundle id>`. `.env.example` documenta las variables nuevas.
 
@@ -6280,23 +6285,25 @@ sin ningún error visible.
 - Nuevos: `src/live/appLinks.ts`, `plugins/withInviteAppLinks.js`,
   `app/[...rest].tsx`, `functions/appLinks.ts`, `__tests__/appLinks.test.ts`,
   `__tests__/appLinksConfig.test.ts`, `__tests__/appLinksServer.test.ts`.
-- Modificados: `app.json`, `app/_layout.tsx`, `functions/app.ts`,
-  `functions/server.ts`, `package.json`, `.env.example`, `README.md`.
+- Modificados: `app.json`, `app/_layout.tsx`, `src/auth/AuthProvider.tsx`,
+  `functions/app.ts`, `functions/server.ts`, `package.json`, `.env.example`,
+  `README.md`.
 
 ### Verificación ejecutada
 
 - `npx tsc --noEmit` → OK.
-- `npx jest --forceExit` → **60 suites / 960 tests** (antes 57 / 836: +3 suites, +124).
-- `npm run test:logic` → **52 suites / 877 tests** (antes 49 / 753).
+- `npx jest --forceExit` → **60 suites / 967 tests** (antes 57 / 836: +3 suites, +131).
+- `npm run test:logic` → **52 suites / 884 tests** (antes 49 / 753).
 - `npm run test:rls` → **161/161** (control de no regresión; no se tocó SQL).
-- Los 124 tests nuevos cubren: 22 casos de paridad plugin/app sobre la misma tabla
+- Los 131 tests nuevos cubren: 22 casos de paridad plugin/app sobre la misma tabla
   de bases (incluida una que el plugin debe rechazar), 14 bases inseguras, la
   traducción https→slug (host ajeno, prefijo ajeno, segmento de más, slug corto,
   `%2F`, escapado roto, query de campaña, base raíz, esquema en mayúsculas), el
   deep link `eventops://rsvp/<slug>`, el fail-closed sin base, la forma del AASA y
   de `assetlinks.json`, el 404 sin identidad del binario, que las rutas no piden
   JWT ni consumen rate-limit ni tocan Supabase, y el cableado del plugin, de
-  `app.json` y de la ruta catch-all.
+  `app.json`, de la ruta catch-all y del guard de sesión (incluido que un path
+  desconocido y un slug inválido siguen yendo a login).
 - **Hallazgo de entorno**: `babel-preset-expo` sustituye `process.env.EXPO_PUBLIC_*`
   en build time también en Jest, así que mutar `process.env` dentro de un test no
   cambia lo que lee el módulo. Por eso el plugin separa `applyAppLinks(config,
@@ -6310,7 +6317,8 @@ sin ningún error visible.
 2. `autoVerify: true` → `false` en el plugin → **1 fallo** (test de cableado).
 3. Aceptar huellas SHA-256 inválidas en `appLinkAssetsFromEnv` → **2 fallos**.
 4. Quitar el `404` cuando el AASA no es válido → **1 fallo**.
-Tras restaurar: `md5sum -c` OK en los cuatro archivos.
+5. Anular la excepción del guard (`inAppLink = false`) → **1 fallo**.
+Tras restaurar: `md5sum -c` OK en los archivos y 967/967 en verde.
 
 ### Límites honestos
 
@@ -6329,6 +6337,10 @@ Tras restaurar: `md5sum -c` OK en los cuatro archivos.
 - **`platforms` en `app.json` sigue siendo `["android","web"]`**: el entitlement
   de iOS queda escrito pero iOS no es target de build hoy. Servirá cuando se
   agregue iOS; no se cambió el alcance de plataformas en este hito.
+- **El guard se arregló por lectura del código, no por navegación real**: que
+  `useSegments()` entregue `['invitado', '<slug>']` en un cold start nativo se
+  deduce de la convención de expo-router (es la misma que ya usa `rsvp` en el
+  HITO 63), no se ejecutó.
 - **La ruta catch-all no se renderiza en los tests** (no hay renderer de router):
   se verifica el cableado por inspección y la lógica por el módulo puro. Que
   expo-router entregue `rest` con la URL completa en un cold start nativo se

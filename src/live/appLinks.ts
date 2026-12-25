@@ -98,6 +98,18 @@ export function inviteRouteForSlug(slug: unknown): string | null {
   return `${INVITE_ROUTE}/${encodeURIComponent(slug)}`;
 }
 
+/**
+ * ¿La ruta puede verse sin sesión porque es un enlace de invitación?
+ *
+ * El guard de `AuthProvider` manda a login todo lo que no reconoce. Un
+ * Universal/App Link llega como `/<landing>/<slug>`, así que sin esta excepción
+ * el invitado sin cuenta vería el login en vez de su invitación.
+ */
+export function isPublicInvitePath(segments: readonly string[] | undefined, base: unknown): boolean {
+  const parts = (segments ?? []).filter((part) => typeof part === 'string' && part !== '');
+  return resolveIncomingInvite({ url: `/${parts.join('/')}`, base }).ok;
+}
+
 export interface IncomingInviteRequest {
   /** URL completa (`https://…`, `eventops://…`) o sólo el path (`/invitado/<slug>`). */
   url?: unknown;

@@ -147,6 +147,22 @@ describe('app.json', () => {
   });
 });
 
+describe('guard de sesión', () => {
+  const source = read('src/auth/AuthProvider.tsx');
+
+  test('deja pasar un app link de invitación sin sesión', () => {
+    expect(source).toContain('isPublicInvitePath');
+    expect(source).toContain('process.env.EXPO_PUBLIC_INVITE_BASE_URL');
+    expect(source).toMatch(/!inRsvp && !inAppLink/);
+  });
+
+  test('mantiene las excepciones públicas que ya existían', () => {
+    for (const guard of ["'invite'", "'rsvp'", "'(guest)'", "'(auth)'"]) {
+      expect(source).toContain(guard);
+    }
+  });
+});
+
 describe('ruta catch-all', () => {
   const source = read('app/[...rest].tsx');
 

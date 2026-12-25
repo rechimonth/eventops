@@ -11,6 +11,7 @@ import {
   INCOMING_INVITE_TEXT,
   INVITE_ROUTE,
   inviteRouteForSlug,
+  isPublicInvitePath,
   parseInviteBase,
   resolveIncomingInvite,
 } from '../src/live/appLinks';
@@ -249,6 +250,32 @@ describe('resolveIncomingInvite — deep link y paths', () => {
       ok: false,
       reason: 'not_an_invite',
     });
+  });
+});
+
+describe('isPublicInvitePath (guard de sesión)', () => {
+  test('deja pasar un app link de invitación', () => {
+    expect(isPublicInvitePath(['invitado', SLUG], BASE)).toBe(true);
+  });
+
+  test('deja pasar el deep link propio', () => {
+    expect(isPublicInvitePath(['rsvp', SLUG], BASE)).toBe(true);
+  });
+
+  test('una ruta cualquiera sigue yendo a login', () => {
+    expect(isPublicInvitePath(['otra', SLUG], BASE)).toBe(false);
+    expect(isPublicInvitePath(['dashboard'], BASE)).toBe(false);
+    expect(isPublicInvitePath([], BASE)).toBe(false);
+    expect(isPublicInvitePath(undefined, BASE)).toBe(false);
+  });
+
+  test('sin base configurada no abre la app a un path suelto', () => {
+    expect(isPublicInvitePath(['invitado', SLUG], undefined)).toBe(false);
+    expect(isPublicInvitePath([SLUG], undefined)).toBe(false);
+  });
+
+  test('un slug inválido no pasa el guard', () => {
+    expect(isPublicInvitePath(['invitado', 'ab'], BASE)).toBe(false);
   });
 });
 
