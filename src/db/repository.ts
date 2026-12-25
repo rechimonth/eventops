@@ -3,6 +3,7 @@ import type { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
 import { newUuid } from '../lib/uuid';
 import { generateInviteSlug, isValidInviteSlug } from '../lib/inviteSlug';
+import { planInviteRotation } from '../live/inviteRotation';
 import { checkInKind, nextProviderStatus, PROVIDER_FLOW, type ProviderStatus } from '../logistics/dispatch';
 import {
   AuditLogModel,
@@ -306,6 +307,32 @@ export async function updateGuest(
       g.fullName = fullName;
       if (input.phone !== undefined) g.phone = normalizeOptionalText(input.phone);
       if (input.dietary !== undefined) g.dietary = normalizeOptionalText(input.dietary);
+      g.lastWriteAt = now();
+      if (writer !== undefined) g.lastWriter = writer;
+    }),
+  );
+}
+
+/**
+ * HITO 65: rota la capability del invitado. El slug anterior deja de servir
+ * cuando el cambio llega a Supabase (push); hasta entonces el backend sigue
+ * aceptando el viejo, porque la rotación es local-first como toda escritura.
+ */
+export async function rotateGuestInviteSlug(
+  db: Database,
+  guestId: string,
+  writer?: string,
+  generate: () => string = generateInviteSlug,
+): Promise<GuestModel> {
+  const guest = await db.get<GuestModel>('guests').find(guestId);
+  if (guest.isDeleted) throw new Error('No se puede rotar el enlace de un invitado borrado');
+
+  const plan = planInviteRotation({ currentSlug: guest.inviteSlug, generate });
+  if (!plan.ok) throw new Error(plan.message);
+
+  return db.write(async () =>
+    guest.update((g) => {
+      g.inviteSlug = plan.slug;
       g.lastWriteAt = now();
       if (writer !== undefined) g.lastWriter = writer;
     }),

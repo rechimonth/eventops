@@ -6109,3 +6109,111 @@ Tras restaurar: 21/21 y `diff` vacío contra los archivos originales.
 4. Rotación de `invite_slug`: regenerar la capability y avisar que el enlace
    anterior deja de servir.
 5. Universal/App Links para que el enlace web abra la app si está instalada.
+
+## HITO 65 — Rotación de `invite_slug`: revocar una capability filtrada: COMPLETADO
+
+### Problema
+
+El slug del invitado es su única credencial (`POST /rsvp` lo busca por
+`invite_slug`), pero no había forma de revocarlo: si el organizador lo enviaba al
+chat equivocado, lo reenviaban o quedaba en una captura, ese enlace seguía
+sirviendo para siempre. El pendiente #4 del HITO 64 pedía justamente regenerar la
+capability y avisar que el enlace anterior deja de servir.
+
+Rotar no es "editar un campo": hay que validar que el slug actual exista, que el
+nuevo cumpla el formato compartido (app, backend y migración 0009), que sea
+distinto, y no degradar en silencio cuando no se puede. Y como toda escritura de
+la app es local-first, el enlace viejo no muere en el instante del toque: muere
+cuando el push llega a Supabase. La UI tiene que decirlo, no prometer
+revocación inmediata.
+
+### Decisión
+
+1. `src/live/inviteRotation.ts` (nuevo, puro): `planInviteRotation()` decide el
+   slug nuevo; `generateDistinctInviteSlug()` reintenta hasta
+   `ROTATION_ATTEMPTS` (8) y descarta candidatos inválidos o iguales al actual;
+   `rotationPrompt()` arma el texto de la confirmación nativa. Errores tipados:
+   `invalid_current`, `invalid_next`, `unchanged`, `collision`. **No recorta
+   espacios** del slug propuesto: hacerlo convertiría en válido algo que el
+   backend rechaza.
+2. `src/db/repository.ts`: `rotateGuestInviteSlug(db, guestId, writer?, generate?)`
+   aplica el plan en una sola escritura (slug + `last_write_at` + `last_writer`).
+   Rechaza invitados borrados y no inventa una capability si el registro no tiene
+   un slug válido (falla cerrado, sin escribir).
+3. `src/live/LiveProvider.tsx`: `rotateInvite(guestId)` con el `auth.uid()` actual
+   como writer, igual que el resto de las mutaciones.
+4. `app/(organizer)/dashboard.tsx`: botón **Rotar enlace** por invitado con
+   `Alert.alert` de confirmación (`style: 'destructive'`). Al terminar muestra el
+   aviso de que el enlace anterior deja de funcionar al sincronizar.
+5. `README.md` y `package.json`: sección nueva y `inviteRotation.test.ts` dentro
+   de `test:logic` (lo corre CI).
+
+### Archivos
+
+- `src/live/inviteRotation.ts` (nuevo), `__tests__/inviteRotation.test.ts` (nuevo).
+- `src/db/repository.ts`, `src/live/LiveProvider.tsx`,
+  `app/(organizer)/dashboard.tsx`.
+- `__tests__/repository.wm.test.ts`, `__tests__/pushAll.wm.test.ts`,
+  `README.md`, `package.json`.
+
+### Verificación ejecutada
+
+- `npx tsc --noEmit` → OK.
+- `npx jest --forceExit` → **57 suites / 836 tests** (antes 56 / 812: +1 suite, +24).
+- `npm run test:logic` → **49 suites / 753 tests** (antes 48 / 735).
+- `npm run test:rls` → **161/161** (control de no regresión; no se tocó SQL).
+- Los 24 tests nuevos cubren: generación de un slug distinto y válido; slug
+  propuesto válido; 8 formas de slug actual inválido; 6 de slug propuesto
+  inválido; espacios que **no** se recortan; slug igual al actual; colisión del
+  generador con el número exacto de intentos; candidatos basura descartados;
+  aviso sin `undefined`/`null`; prompt con nombre, genérico, con espacios y
+  controles colapsados y acotado a 80; cableado del dashboard (`Alert.alert`,
+  botón, `onRotate`) y del proveedor live; y la integración real con
+  WatermelonDB: rotar cambia el slug, sube el reloj LWW, registra writer,
+  preserva nombre/teléfono/RSVP/mesa, no escribe si no hay slug distinto, rechaza
+  borrados y no inventa capability para un slug inválido.
+- El test de push usa `synchronize` + `pushAllChanges` con WatermelonDB real:
+  tras rotar offline, al backend viaja `slug-nuevo-push` y **nunca** el viejo
+  (`localToRemote` abre la columna cifrada).
+
+### Controles negativos (mutación, restaurados)
+
+1. Aceptar como válido un candidato igual al actual (`candidate !== current` →
+   sólo `isValidInviteSlug`) → **6 fallos**.
+2. Quitar el guard de invitado borrado → **1 fallo**.
+3. Renombrar el botón `Rotar enlace` → **1 fallo** (test de cableado).
+4. No asignar `g.inviteSlug = plan.slug` en el repositorio → **3 fallos**
+   (rotación y push).
+Tras restaurar: 59/59 en los suites tocados y `diff` vacío contra los archivos
+originales.
+
+### Límites honestos
+
+- **No hay verificación en dispositivo.** `Alert.alert` es del sistema; los tests
+  verifican el cableado y la lógica, no el diálogo nativo.
+- **La revocación no es instantánea ni garantizada offline.** La rotación es
+  local-first: hasta que el push llega a Supabase, `POST /rsvp` sigue aceptando el
+  slug viejo. No hay lista de revocación ni expiración: el slug simplemente se
+  sobrescribe. Si el dispositivo nunca sincroniza, el enlace viejo sigue vivo.
+- **Unicidad**: el slug local está cifrado (`@encryptedField`), así que no se
+  puede consultar por igualdad sin abrir toda la tabla. La autoridad es el índice
+  único de Postgres (`guests_invite_slug_key`); una colisión (2^-128) fallaría el
+  push y el drenaje reintentaría el mismo payload. No se resuelve acá.
+- No se probó contra un Supabase real: el `404` del backend para el slug viejo se
+  deduce del código (`update ... eq('invite_slug', slug)` sin filas), no de una
+  ejecución HTTP.
+- El trigger de auditoría registra el cambio con `invite_slug` redactado (0016),
+  así que la rotación queda auditada sin filtrar ni el slug viejo ni el nuevo; no
+  se añadió un evento de auditoría específico "rotación".
+
+### Pendientes (actualizados, en orden)
+
+1. Supabase staging: aplicar `0003..0021`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww` y HTTP real de `GET/POST /rsvp`, `/members/invite`, `/ai/*`,
+   `/health/ready`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link `rsvp/<slug>` y diálogo de rotación).
+3. (opcional) Observabilidad del job de poda `eventops-prune-api-rate-limits`.
+4. Universal/App Links para que el enlace web abra la app si está instalada.
+5. (opcional) Evento de auditoría explícito de rotación y aviso al invitado de que
+   su enlace cambió.

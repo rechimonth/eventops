@@ -67,6 +67,7 @@ interface LiveDB {
   createProvider: (input: Omit<NewProviderInput, 'eventId'>) => Promise<void>;
   createTimelineNode: (input: Omit<NewTimelineNodeInput, 'eventId'>) => Promise<void>;
   updateGuest: (guestId: string, input: UpdateGuestInput) => Promise<void>;
+  rotateInvite: (guestId: string) => Promise<void>;
   updateProvider: (providerId: string, input: UpdateProviderInput) => Promise<void>;
   updateBudgetItem: (itemId: string, input: UpdateBudgetItemInput) => Promise<void>;
   updateTimelineNode: (nodeId: string, input: UpdateTimelineNodeInput) => Promise<void>;
@@ -204,6 +205,10 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     await repo.updateGuest(database, guestId, input, await currentWriter());
   }, []);
 
+  const rotateInvite = useCallback(async (guestId: string) => {
+    await repo.rotateGuestInviteSlug(database, guestId, await currentWriter());
+  }, []);
+
   const createProvider = useCallback(
     async (input: Omit<NewProviderInput, 'eventId'>) => {
       if (!eventId) throw new Error('Creá un evento antes de agregar proveedores');
@@ -277,6 +282,7 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       createProvider,
       createTimelineNode,
       updateGuest,
+      rotateInvite,
       updateProvider,
       updateBudgetItem,
       updateTimelineNode,
@@ -285,7 +291,7 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       setBudgetItemAmount,
       deleteRecord,
     }),
-    [eventId, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, updateEvent, createGuest, createProvider, createTimelineNode, updateGuest, updateProvider, updateBudgetItem, updateTimelineNode, moveTimelineNode, createBudgetItem, setBudgetItemAmount, deleteRecord],
+    [eventId, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, updateEvent, createGuest, createProvider, createTimelineNode, updateGuest, rotateInvite, updateProvider, updateBudgetItem, updateTimelineNode, moveTimelineNode, createBudgetItem, setBudgetItemAmount, deleteRecord],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

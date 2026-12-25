@@ -109,6 +109,19 @@ con el mensaje ya armado (`src/live/inviteShare.ts`, puro y testeado).
 - Sin base configurada comparte `eventops://rsvp/<slug>` y advierte que es un
   enlace de app.
 
+### Rotar el enlace de un invitado
+
+Cada fila tiene **Rotar enlace**: pide confirmación nativa y genera un
+`invite_slug` nuevo (`src/live/inviteRotation.ts`). Sirve para revocar una
+capability filtrada.
+
+- El enlace anterior deja de funcionar **cuando la rotación se sincroniza**: la
+  escritura es local-first, así que hasta que el push llega a Supabase el backend
+  todavía acepta el slug viejo. La UI lo dice explícitamente.
+- Rotar sólo cambia la capability: nombre, teléfono, mesa y RSVP quedan intactos.
+- Si el invitado no tiene un slug válido, la app **no inventa** uno: falla y pide
+  revisar el registro.
+
 ## Módulos
 
 | Módulo | Qué hace |

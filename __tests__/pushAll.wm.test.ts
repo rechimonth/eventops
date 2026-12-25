@@ -281,4 +281,51 @@ describe('push de providers con depends_on sobre WatermelonDB (HITO 43)', () => 
     expect(seen.has(child.id)).toBe(true);
     expect(seen.has(event.id)).toBe(false); // el cliente solo rastrea providers
   });
+
+  test('rotar el invite_slug offline empuja el slug nuevo y nunca el viejo', async () => {
+    const db = makeDb();
+    const event = await repo.createEvent(
+      db,
+      { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) },
+      'u1',
+    );
+    const guest = await repo.createGuest(
+      db,
+      { eventId: event.id, fullName: 'Ana', inviteSlug: 'slug-viejo-push' },
+      'u1',
+    );
+    const pushedGuests: RawRow[] = [];
+    const client: PushAllClient = {
+      upsert: async (table, rows) => {
+        if (table === 'guests') pushedGuests.push(...rows);
+        return { error: null };
+      },
+      softDelete: async () => ({ error: null }),
+    };
+    const push = async (timestamp: number) => {
+      await synchronize({
+        database: db,
+        pullChanges: async () => ({ changes: emptyRemoteChanges() as never, timestamp }),
+        pushChanges: async ({ changes }) => {
+          await pushAllChanges(changes as unknown as Record<string, ChangeSet>, client, {
+            now: NOW,
+            writer: 'u1',
+            userId: 'u1',
+          });
+        },
+      });
+    };
+
+    await push(1);
+    expect(pushedGuests.map((r) => r.invite_slug)).toEqual(['slug-viejo-push']);
+
+    await repo.rotateGuestInviteSlug(db, guest.id, 'u1', () => 'slug-nuevo-push');
+    pushedGuests.length = 0;
+    await push(2);
+
+    // `localToRemote` abre la columna cifrada: al backend viaja el slug nuevo.
+    expect(pushedGuests.map((r) => r.invite_slug)).toEqual(['slug-nuevo-push']);
+    expect(pushedGuests.some((r) => r.invite_slug === 'slug-viejo-push')).toBe(false);
+    expect((await db.get<GuestModel>('guests').find(guest.id)).inviteSlug).toBe('slug-nuevo-push');
+  });
 });

@@ -758,4 +758,100 @@ describe('repositorio live (WatermelonDB)', () => {
     ).rejects.toThrow(/invite_slug/);
     expect(await db.get('guests').query().fetch()).toHaveLength(1);
   });
+
+  test('rotateGuestInviteSlug cambia la capability, sube el reloj LWW y registra el writer', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const guest = await repo.createGuest(
+      db,
+      { eventId: ev.id, fullName: 'Ana', phone: '+54911', inviteSlug: 'slug-viejo-1' },
+      'u1',
+    );
+    await repo.assignGuestTable(db, guest.id, 'M1', 'u1');
+    const before = await db.get<GuestModel>('guests').find(guest.id);
+
+    const rotated = await repo.rotateGuestInviteSlug(
+      db,
+      guest.id,
+      'u2',
+      () => 'c'.repeat(32),
+    );
+
+    expect(rotated.id).toBe(guest.id);
+    expect(rotated.inviteSlug).toBe('c'.repeat(32));
+    expect(rotated.inviteSlug).not.toBe('slug-viejo-1');
+    expect(rotated.lastWriteAt).toBeGreaterThanOrEqual(before.lastWriteAt);
+    expect(rotated.lastWriter).toBe('u2');
+    // Rotar sólo toca la capability: el resto del invitado sigue intacto.
+    expect(rotated.fullName).toBe('Ana');
+    expect(rotated.phone).toBe('+54911');
+    expect(rotated.rsvp).toBe('pending');
+    expect(rotated.tableId).toBe('M1');
+    expect(await db.get('guests').query().fetch()).toHaveLength(1);
+  });
+
+  test('rotateGuestInviteSlug reintenta si el generador devuelve el slug actual', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const guest = await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana', inviteSlug: 'slug-viejo-2' });
+    const values = ['slug-viejo-2', 'bad slug', 'd'.repeat(32)];
+
+    const rotated = await repo.rotateGuestInviteSlug(db, guest.id, 'u1', () => values.shift() ?? 'e'.repeat(32));
+
+    expect(rotated.inviteSlug).toBe('d'.repeat(32));
+  });
+
+  test('rotateGuestInviteSlug no escribe si no logra un slug distinto', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const guest = await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana', inviteSlug: 'slug-viejo-3' });
+    const before = await db.get<GuestModel>('guests').find(guest.id);
+
+    await expect(
+      repo.rotateGuestInviteSlug(db, guest.id, 'u2', () => 'slug-viejo-3'),
+    ).rejects.toThrow(/no se pudo generar/i);
+
+    const after = await db.get<GuestModel>('guests').find(guest.id);
+    expect(after.inviteSlug).toBe('slug-viejo-3');
+    expect(after.lastWriteAt).toBe(before.lastWriteAt);
+    expect(after.lastWriter).toBe(before.lastWriter);
+  });
+
+  test('rotateGuestInviteSlug rechaza un invitado borrado', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const guest = await repo.createGuest(db, { eventId: ev.id, fullName: 'Ana', inviteSlug: 'slug-viejo-4' }, 'u1');
+    // Tombstone de un registro ya sincronizado: `softDeleteRecord` destruiría
+    // uno nunca sincronizado, que es otro camino.
+    await db.write(async () => guest.update((g) => { g.isDeleted = true; }));
+
+    await expect(
+      repo.rotateGuestInviteSlug(db, guest.id, 'u2', () => 'f'.repeat(32)),
+    ).rejects.toThrow(/borrado/);
+  });
+
+  test('rotateGuestInviteSlug no inventa una capability si el invitado no tiene slug válido', async () => {
+    const db = makeDb();
+    const ev = await repo.createEvent(db, { ownerId: 'u1', name: 'Boda', eventDate: new Date(1000) });
+    const guests = db.get<GuestModel>('guests');
+    const legacy = await db.write(async () =>
+      guests.create((g) => {
+        g._raw.id = '22222222-2222-4222-8222-222222222222';
+        g.eventId = ev.id;
+        g.fullName = 'Legacy';
+        g.inviteSlug = 'bad slug';
+        g.rsvp = 'pending';
+        g.isDeleted = false;
+        g.lastWriteAt = 1;
+      }),
+    );
+
+    await expect(
+      repo.rotateGuestInviteSlug(db, legacy.id, 'u2', () => 'g'.repeat(32)),
+    ).rejects.toThrow(/enlace válido/i);
+
+    const after = await db.get<GuestModel>('guests').find(legacy.id);
+    expect(after.inviteSlug).toBe('bad slug');
+    expect(after.lastWriteAt).toBe(1);
+  });
 });

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, ScrollView, Button, TextInput, Share } from 'react-native';
+import { View, Text, ScrollView, Button, TextInput, Share, Alert } from 'react-native';
 import { useEventStore } from '../../src/store/useEventStore';
 import { isMockMode } from '../../src/lib/env';
 import { MockProvider, useMockDB } from '../../src/mocks/MockProvider';
@@ -13,6 +13,7 @@ import { BudgetBoard } from '../../src/components/BudgetBoard';
 import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
 import { LogoutButton } from '../../src/auth/LogoutButton';
 import { planInviteShare, shareInvitePlan, type InviteSharePlan } from '../../src/live/inviteShare';
+import { INVITE_ROTATION_WARNING, rotationPrompt } from '../../src/live/inviteRotation';
 import type { TNode } from '../../src/logistics/gantt';
 
 // Mission Control: Gantt + QR/despacho + Shadow Budget + semáforo.
@@ -507,6 +508,7 @@ function LiveGuestRow({
   onConfirm,
   onDelete,
   onShare,
+  onRotate,
   sharePlan,
   busy,
 }: {
@@ -518,6 +520,7 @@ function LiveGuestRow({
   onConfirm: () => Promise<void>;
   onDelete: () => Promise<void>;
   onShare: (plan: InviteSharePlan) => Promise<void>;
+  onRotate: () => void;
   sharePlan: InviteSharePlan;
   busy: boolean;
 }) {
@@ -569,6 +572,7 @@ function LiveGuestRow({
         <Button title="Asignar" disabled={busy || tableValue.trim() === ''} onPress={onAssign} />
         <Button title={confirmed ? 'Confirmado' : 'Confirmar'} disabled={busy || confirmed} onPress={onConfirm} />
         <Button title="Compartir" disabled={busy || !sharePlan.ok} onPress={() => onShare(sharePlan)} />
+        <Button title="Rotar enlace" disabled={busy} onPress={onRotate} />
         <Button title="Borrar" disabled={busy} onPress={onDelete} />
       </View>
     </View>
@@ -684,6 +688,7 @@ function LiveManagePanel() {
     assignTable,
     confirmRsvp,
     updateGuest,
+    rotateInvite,
     updateProvider,
     updateBudgetItem,
     updateTimelineNode,
@@ -731,6 +736,27 @@ function LiveManagePanel() {
     });
   };
 
+  // HITO 65: rotar la capability es destructivo para el enlace viejo, así que
+  // pide confirmación nativa. Se aplica local-first: el backend deja de aceptar
+  // el slug anterior recién cuando el push llega a Supabase.
+  const rotateGuest = (guest: LiveGuest) => {
+    const prompt = rotationPrompt(guest.full_name);
+    Alert.alert(prompt.title, prompt.message, [
+      { text: 'Cancelar', style: 'cancel' },
+      {
+        text: 'Rotar',
+        style: 'destructive',
+        onPress: () => {
+          void run(`rotate:${guest.id}`, async () => {
+            setShareHint(null);
+            await rotateInvite(guest.id);
+            setShareHint(INVITE_ROTATION_WARNING);
+          });
+        },
+      },
+    ]);
+  };
+
   return (
     <View style={{ marginTop: 16 }}>
       <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>GESTIÓN DE INVITADOS</Text>
@@ -750,6 +776,7 @@ function LiveManagePanel() {
               onConfirm={() => run(`rsvp:${g.id}`, () => confirmRsvp(g.id))}
               onDelete={() => run(`del:${g.id}`, () => deleteRecord('guests', g.id))}
               onShare={shareGuest}
+              onRotate={() => rotateGuest(g)}
               sharePlan={sharePlanFor(g)}
               busy={busy !== null}
             />
