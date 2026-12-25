@@ -208,6 +208,24 @@ export function createApp(deps: AppDeps): express.Express {
     }
   });
 
+  // HITO 68: estado del job de poda del limitador. Devuelve solo un código de
+  // estado y un motivo (nunca el comando, el schedule ni el error crudo): la
+  // sonda es operativa, no un panel. 200 si el job está sano, 503 si no.
+  app.get('/health/cron', async (_req: Request, res: Response) => {
+    try {
+      const { data, error } = await serviceClient().rpc('prune_job_health');
+      if (error || !data || typeof data !== 'object') {
+        return void res.status(503).json({ status: 'unknown', reason: 'probe_failed' });
+      }
+      const healthy = (data as { healthy?: unknown }).healthy === true;
+      const rawReason = (data as { reason?: unknown }).reason;
+      const reason = typeof rawReason === 'string' ? rawReason : healthy ? 'ok' : 'unhealthy';
+      return void res.status(healthy ? 200 : 503).json({ status: healthy ? 'ok' : 'degraded', reason });
+    } catch {
+      return void res.status(503).json({ status: 'unknown', reason: 'probe_failed' });
+    }
+  });
+
   // HITO 66: Universal/App Links. Sin `appLinks` (o con datos incompletos) el
   // documento es inválido y se responde 404: nunca se publica un AASA con
   // relleno, porque el SO lo rechaza y el enlace sigue abriendo el navegador.

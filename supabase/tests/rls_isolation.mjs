@@ -249,6 +249,9 @@ await db.exec(readSql('supabase/migrations/0021_schedule_rate_limit_prune.sql'))
 // HITO 67: rotar invite_slug deja un evento de auditoría explícito (action=ROTATE).
 await db.exec(readSql('supabase/migrations/0022_audit_invite_rotation.sql'));
 
+// HITO 68: sonda de salud del job de poda del limitador.
+await db.exec(readSql('supabase/migrations/0023_prune_job_observability.sql'));
+
 const legacyRates = Object.fromEntries(
   (
     await db.query(
@@ -1201,10 +1204,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0020_public_invitation_read.sql'));
   await db.exec(readSql('supabase/migrations/0021_schedule_rate_limit_prune.sql'));
   await db.exec(readSql('supabase/migrations/0022_audit_invite_rotation.sql'));
+  await db.exec(readSql('supabase/migrations/0023_prune_job_observability.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0022 can be applied twice (idempotent)');
+ok(idempotent, '0003..0023 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (

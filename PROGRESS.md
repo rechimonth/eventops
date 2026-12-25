@@ -5,6 +5,22 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 68)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **La trampa de recuperación volvió a aparecer (2ª vez):** el clon arranca en
+  `main` @ `9687a8e` y la rama de trabajo no es visible (shallow clone). Antes de
+  detectarlo se escribió un borrador de RLS desde `main` (0003 + suite). **No se
+  mezcló:** quedó aislado en la rama local
+  `openhands/draft-rls-from-main-20261225-local` (`27c1f70`). Se recuperó la rama
+  real con `git fetch origin openhands/eventops-sync-hardening` → `330d14b`
+  (HITOS 1–67) y el trabajo continuó sobre ella con `git checkout -B`.
+  **Regla para la próxima ejecución:** lo primero es `git ls-remote origin` y
+  `git fetch origin openhands/eventops-sync-hardening`; nunca empezar desde `main`.
+- `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → OK (PGlite presente).
+- PostgreSQL 17 nativo **sí** se instaló esta vez: `bash scripts/test-rls.sh`
+  (cluster temporal) → **PASS**, incluyendo `0023`.
+
 ## Estado del entorno (ejecución HITO 64)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -6463,3 +6479,67 @@ Tras restaurar: `md5sum` del archivo idéntico (`93a888c2…`) y 169/169 en verd
 4. (opcional) Observabilidad del job de poda `eventops-prune-api-rate-limits`.
 5. (opcional) Publicar los `.well-known` en el host de la landing si no es el mismo
    que el de la API.
+
+## HITO 68 — observabilidad del job de poda del limitador: COMPLETADO
+
+### Problema
+
+`ensure_rate_limit_prune_job` (0021) programa `eventops-prune-api-rate-limits`,
+pero nada permitía responder "¿está programado? ¿está fallando?". Sin esa señal
+la poda podía morir en silencio y la tabla privada del limitador volver a crecer
+sin techo. Era el pendiente de observabilidad de las listas anteriores.
+
+### Decisión
+
+- Migración `0023_prune_job_observability.sql`: `public.prune_job_health()`
+  (SECURITY DEFINER, `search_path` fijo) devuelve un jsonb compacto:
+  `available, scheduled, active, schedule, last_run_at, last_status, last_error`
+  (truncado a 200), `consecutive_failures, healthy, reason`. Degrada a
+  `pg_cron_unavailable` / `job_missing` / `job_inactive` / `recent_failures` sin
+  romper. `service_role`-only (sin EXECUTE para `anon`/`authenticated`).
+- Endpoint `GET /health/cron` en `functions/app.ts`: llama la RPC con
+  service_role y responde `200 {status:'ok',reason}` o
+  `503 {status:'degraded',reason}` / `{status:'unknown',reason:'probe_failed'}`.
+  Nunca reenvía comando, schedule ni error crudo.
+
+### Archivos
+
+- Nuevo: `supabase/migrations/0023_prune_job_observability.sql`.
+- Nuevo: `supabase/tests/prune_health.mjs` (20 aserciones).
+- Modificados: `functions/app.ts`, `__tests__/rateLimit.test.ts` (+3 tests),
+  `supabase/tests/rls_isolation.mjs` (aplica 0023 + replay),
+  `scripts/test-rls.sh` (aplica 0023), `package.json` (`test:prune` corre ambas
+  suites), `PROGRESS.md`.
+
+### Verificación ejecutada
+
+- `npm run test:prune` → prune_schedule 22/22 + prune_health 20/20.
+- `npm run test:rls` (PGlite) → 169/169 (replay idempotente 0003..0023).
+- `bash scripts/test-rls.sh` (PostgreSQL 17 real) → PASS (aplica 0023).
+- `npm run test:lww` → 28/28.
+- `npm run test:logic` → 52 suites / 891 tests (antes 888: +3).
+- `npm run typecheck` → OK.
+- Controles negativos (mutación, restaurados con md5 idéntico `d2542ab8…`):
+  quitar el truncado del error → 1 fallo; forzar `healthy := true` → 2 fallos.
+
+### Límites honestos
+
+- La sonda lee `cron.job`/`cron.job_run_details` como owner de la migración; si
+  ese rol no puede leer el esquema `cron` en un Supabase concreto, el endpoint
+  devolverá `probe_failed` (fail-closed), no datos falsos.
+- No se ejecutó contra un Supabase ni pg_cron reales: la evidencia es PGlite con
+  un stub de la API de pg_cron, más PostgreSQL 17 real donde 0023 aplica sin
+  pg_cron y reporta `pg_cron_unavailable`.
+- No se añadió alerta activa (Slack/PagerDuty): se expone la señal para que un
+  monitor la consuma.
+
+### Pendientes (actualizados, en orden)
+
+1. Supabase staging: aplicar `0003..0023`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links).
+3. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+4. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+5. (opcional) Publicar los `.well-known` en el host de la landing.

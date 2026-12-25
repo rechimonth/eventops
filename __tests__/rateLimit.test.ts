@@ -271,11 +271,51 @@ describe('/health probes (HITO 60)', () => {
       expect(res.status).toBe(503);
       expect(res.json).toEqual({ status: 'not_ready' });
     });
-
     const lying = serviceClientStub({ rpc: async () => ({ data: false, error: null }) });
     await withServer(baseDeps({ createServiceClient: () => lying }), async (port) => {
       const res = await request(port, 'GET', '/health/ready');
       expect(res.status).toBe(503);
+    });
+  });
+
+  it('/health/cron responde 200 y expone solo status+reason si el job está sano', async () => {
+    const calls: RpcCall[] = [];
+    const client = serviceClientStub({
+      calls,
+      rpc: async () => ({ data: { healthy: true, reason: 'ok', schedule: '*/15 * * * *', command: 'secret' }, error: null }),
+    });
+    await withServer(baseDeps({ createServiceClient: () => client }), async (port) => {
+      const res = await request(port, 'GET', '/health/cron');
+      expect(res.status).toBe(200);
+      expect(res.json).toEqual({ status: 'ok', reason: 'ok' });
+    });
+    expect(calls[0]?.fn).toBe('prune_job_health');
+  });
+
+  it('/health/cron responde 503 degradado con el motivo si el job falla o falta', async () => {
+    for (const reason of ['recent_failures', 'job_missing', 'pg_cron_unavailable', 'job_inactive']) {
+      const client = serviceClientStub({ rpc: async () => ({ data: { healthy: false, reason }, error: null }) });
+      await withServer(baseDeps({ createServiceClient: () => client }), async (port) => {
+        const res = await request(port, 'GET', '/health/cron');
+        expect(res.status).toBe(503);
+        expect(res.json).toEqual({ status: 'degraded', reason });
+      });
+    }
+  });
+
+  it('/health/cron responde 503 probe_failed si la RPC falla o no devuelve objeto', async () => {
+    const failing = serviceClientStub({ rpc: async () => ({ data: null, error: { message: 'down' } }) });
+    await withServer(baseDeps({ createServiceClient: () => failing }), async (port) => {
+      const res = await request(port, 'GET', '/health/cron');
+      expect(res.status).toBe(503);
+      expect(res.json).toEqual({ status: 'unknown', reason: 'probe_failed' });
+    });
+
+    const throwing = serviceClientStub({ rpc: async () => { throw new Error('boom'); } });
+    await withServer(baseDeps({ createServiceClient: () => throwing }), async (port) => {
+      const res = await request(port, 'GET', '/health/cron');
+      expect(res.status).toBe(503);
+      expect(res.json).toEqual({ status: 'unknown', reason: 'probe_failed' });
     });
   });
 });
