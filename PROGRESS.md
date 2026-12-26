@@ -6976,7 +6976,7 @@ correcta. Ahora solo agrega columnas que `TABLE_COLUMNS[table]` declara.
   vista invoker + grants).
 - Nuevo: `src/payments/format.ts` (puro: etiquetas del vocabulario cerrado e
   importe sin Intl), `src/payments/PaymentsPanel.tsx`.
-- Nuevo: `__tests__/payments.test.ts` (18), `__tests__/payments.wm.test.ts` (3,
+- Nuevo: `__tests__/payments.test.ts` (15), `__tests__/payments.wm.test.ts` (3,
   pull real con LokiJS).
 - Modificados: `src/db/watermelonSchema.ts` (v6), `src/db/migrations.ts` (v6),
   `src/db/models.ts` (`PaymentModel`), `src/db/repository.ts`
@@ -6993,9 +6993,9 @@ correcta. Ahora solo agrega columnas que `TABLE_COLUMNS[table]` declara.
 
 ### Verificación ejecutada
 
-- `npx jest --forceExit` → **65 suites / 1055 tests**, todo verde
-  (antes 63/1035).
-- `npm run test:logic` → **56 suites / 969 tests** (antes 55/952).
+- `npx jest --forceExit` → **65 suites / 1056 tests**, todo verde
+  (antes 63/1035; +2 suites/+21 tests).
+- `npm run test:logic` → **56 suites / 969 tests** (antes 55/952; la suite de pagos corre completa en `jest`).
 - `npm run test:sync:wm` → **86/86** en 9 suites (antes 83/83 en 8).
 - `npm run test:rls` (PGlite, roles reales) → **209/209** (antes 196: +13).
   Incluye: privilegios de la vista (SELECT sí, INSERT/UPDATE/DELETE no, anon
