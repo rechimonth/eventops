@@ -253,6 +253,7 @@ await db.exec(readSql('supabase/migrations/0022_audit_invite_rotation.sql'));
 await db.exec(readSql('supabase/migrations/0023_prune_job_observability.sql'));
 // HITO 71: dedupe persistente de entregas del webhook de pagos.
 await db.exec(readSql('supabase/migrations/0024_webhook_delivery_dedupe.sql'));
+await db.exec(readSql('supabase/migrations/0025_payments_ledger.sql'));
 
 const legacyRates = Object.fromEntries(
   (
@@ -1208,10 +1209,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0022_audit_invite_rotation.sql'));
   await db.exec(readSql('supabase/migrations/0023_prune_job_observability.sql'));
   await db.exec(readSql('supabase/migrations/0024_webhook_delivery_dedupe.sql'));
+  await db.exec(readSql('supabase/migrations/0025_payments_ledger.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0024 can be applied twice (idempotent)');
+ok(idempotent, '0003..0025 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (
@@ -1572,6 +1574,184 @@ await denied(
 await noAccess(
   () => as('authenticated', A, () => rows(`select request_id from private.webhook_events`)),
   'HITO 71: private.webhook_events is not readable by authenticated',
+);
+
+// ---- HITO 72: el webhook procesa el pago (libro privado, 0025) ------------
+// `record_payment` es service_role-only y aplica la regla LWW en SQL (único
+// punto seguro ante dos réplicas). El libro no se expone a la Data API.
+const payPrivs = (
+  await rows(
+    `select
+       has_function_privilege('authenticated', 'public.record_payment(text,text,numeric,text,text,text,boolean,timestamptz)', 'EXECUTE') as auth_rec,
+       has_function_privilege('anon', 'public.record_payment(text,text,numeric,text,text,text,boolean,timestamptz)', 'EXECUTE') as anon_rec,
+       has_function_privilege('service_role', 'public.record_payment(text,text,numeric,text,text,text,boolean,timestamptz)', 'EXECUTE') as svc_rec,
+       has_function_privilege('authenticated', 'public.release_webhook_delivery(text)', 'EXECUTE') as auth_rel,
+       has_function_privilege('anon', 'public.release_webhook_delivery(text)', 'EXECUTE') as anon_rel,
+       has_function_privilege('service_role', 'public.release_webhook_delivery(text)', 'EXECUTE') as svc_rel`,
+  )
+)[0];
+ok(
+  payPrivs.auth_rec === false && payPrivs.anon_rec === false && payPrivs.svc_rec === true,
+  'HITO 72: record_payment is service_role-only',
+);
+ok(
+  payPrivs.auth_rel === false && payPrivs.anon_rel === false && payPrivs.svc_rel === true,
+  'HITO 72: release_webhook_delivery is service_role-only',
+);
+
+const recordPayment = (args) =>
+  as('service_role', null, async () =>
+    (await rows(`select public.record_payment($1,$2,$3,$4,$5,$6,$7,$8) as applied`, args))[0].applied,
+  );
+
+const PAY_ID = '700100200300';
+const T1 = '2026-12-26T01:00:00.000Z';
+const T2 = '2026-12-26T02:00:00.000Z';
+
+const firstPayment = await recordPayment([PAY_ID, 'approved', 1500.5, 'accredited', 'ARS', evA1, false, T1]);
+const storedPayment = (
+  await rows(
+    `select mp_payment_id, event_id, status, status_detail, amount::text as amount, currency,
+            live_mode, mp_last_updated
+       from private.payments where mp_payment_id = $1`,
+    [PAY_ID],
+  )
+)[0];
+ok(firstPayment === true, 'HITO 72: a new payment is stored (applied = true)');
+ok(
+  storedPayment?.status === 'approved' &&
+    storedPayment.amount === '1500.50' &&
+    storedPayment.currency === 'ARS' &&
+    storedPayment.live_mode === false,
+  `HITO 72: the payment keeps amount/currency/status (got ${JSON.stringify(storedPayment)})`,
+);
+ok(
+  storedPayment?.event_id === evA1,
+  'HITO 72: external_reference pointing at an existing event links it',
+);
+ok(
+  new Date(storedPayment?.mp_last_updated).toISOString() === T1,
+  'HITO 72: the stored timestamp is the one Mercado Pago sent',
+);
+
+const olderNotice = await recordPayment([PAY_ID, 'pending', 1500.5, null, 'ARS', evA1, false, '2026-12-25T00:00:00.000Z']);
+const afterOlder = (
+  await rows(`select status from private.payments where mp_payment_id = $1`, [PAY_ID])
+)[0];
+ok(
+  olderNotice === false && afterOlder.status === 'approved',
+  'HITO 72: an older notification never downgrades a stored payment',
+);
+
+// Mismo timestamp: se acepta el avance a un estado final, no el retroceso.
+await recordPayment(['700100200301', 'pending', 100, null, 'ARS', null, false, T2]);
+const upgradeSameTs = await recordPayment(['700100200301', 'approved', 100, null, 'ARS', null, false, T2]);
+const downgradeSameTs = await recordPayment(['700100200301', 'pending', 100, null, 'ARS', null, false, T2]);
+const sameTsRow = (
+  await rows(`select status from private.payments where mp_payment_id = '700100200301'`)
+)[0];
+ok(
+  upgradeSameTs === true && sameTsRow.status === 'approved',
+  'HITO 72: same-second pending -> approved is applied (it used to be lost)',
+);
+ok(
+  downgradeSameTs === false && sameTsRow.status === 'approved',
+  'HITO 72: same-second approved -> pending is ignored',
+);
+
+const foreignRef = await recordPayment([
+  PAY_ID,
+  'approved',
+  1500.5,
+  'accredited',
+  'ARS',
+  'ffffffff-ffff-ffff-ffff-ffffffffffff',
+  false,
+  T2,
+]);
+const afterForeignRef = (
+  await rows(`select event_id, external_reference from private.payments where mp_payment_id = $1`, [PAY_ID])
+)[0];
+ok(foreignRef === true, 'HITO 72: an update with newer information is applied');
+ok(
+  afterForeignRef.event_id === evA1,
+  'HITO 72: an unresolvable external_reference never wipes the existing event link',
+);
+
+const unknownRef = await recordPayment(['700100200302', 'pending', 10, null, 'ARS', 'no-es-un-uuid', false, T1]);
+const unknownRefRow = (
+  await rows(`select event_id, external_reference from private.payments where mp_payment_id = '700100200302'`)
+)[0];
+ok(
+  unknownRef === true && unknownRefRow.event_id === null && unknownRefRow.external_reference === 'no-es-un-uuid',
+  'HITO 72: a non-uuid external_reference is stored but never invents an event',
+);
+
+const invalidStatus = await as('service_role', null, async () => {
+  try {
+    await rows(`select public.record_payment($1,$2,$3)`, ['700100200303', 'aprobado', 10]);
+    return 'no-error';
+  } catch (e) {
+    return e?.code ?? 'unknown';
+  }
+});
+ok(
+  invalidStatus === '22023',
+  `HITO 72: a status outside the closed vocabulary is rejected (got ${invalidStatus})`,
+);
+
+const invalidAmount = await as('service_role', null, async () => {
+  try {
+    await rows(`select public.record_payment($1,$2,$3)`, ['700100200304', 'approved', -5]);
+    return 'no-error';
+  } catch (e) {
+    return e?.code ?? 'unknown';
+  }
+});
+ok(
+  invalidAmount === '22023',
+  `HITO 72: a negative amount is rejected (got ${invalidAmount})`,
+);
+
+await denied(
+  () =>
+    as('authenticated', A, () =>
+      rows(`select public.record_payment($1,$2,$3)`, ['700100200305', 'approved', 10]),
+    ),
+  'HITO 72: authenticated cannot execute record_payment',
+);
+await denied(
+  () =>
+    as('anon', null, () =>
+      rows(`select public.record_payment($1,$2,$3)`, ['700100200306', 'approved', 10]),
+    ),
+  'HITO 72: anon cannot execute record_payment',
+);
+await denied(
+  () => as('authenticated', A, () => rows(`select public.release_webhook_delivery($1)`, ['rid-h72-x'])),
+  'HITO 72: authenticated cannot execute release_webhook_delivery',
+);
+await noAccess(
+  () => as('authenticated', A, () => rows(`select mp_payment_id from private.payments`)),
+  'HITO 72: private.payments is not readable by authenticated',
+);
+await noAccess(
+  () => as('anon', null, () => rows(`select mp_payment_id from private.payments`)),
+  'HITO 72: private.payments is not readable by anon',
+);
+
+// La marca de entrega se puede liberar: sin esto el reintento de Mercado Pago
+// con el mismo x-request-id se acusaba como duplicado y el pago no se procesaba.
+const claimed = await as('service_role', null, async () =>
+  (await rows(`select public.record_webhook_delivery($1) as is_new`, ['rid-h72-1']))[0].is_new,
+);
+await as('service_role', null, () => rows(`select public.release_webhook_delivery($1)`, ['rid-h72-1']));
+const reclaimed = await as('service_role', null, async () =>
+  (await rows(`select public.record_webhook_delivery($1) as is_new`, ['rid-h72-1']))[0].is_new,
+);
+ok(
+  claimed === true && reclaimed === true,
+  'HITO 72: releasing a delivery lets the same request-id be processed again',
 );
 
 await db.close();

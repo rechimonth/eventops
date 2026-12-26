@@ -141,6 +141,7 @@ await db.exec(readSql('supabase/migrations/0021_schedule_rate_limit_prune.sql'))
 await db.exec(readSql('supabase/migrations/0022_audit_invite_rotation.sql'));
 await db.exec(readSql('supabase/migrations/0023_prune_job_observability.sql'));
 await db.exec(readSql('supabase/migrations/0024_webhook_delivery_dedupe.sql'));
+await db.exec(readSql('supabase/migrations/0025_payments_ledger.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 

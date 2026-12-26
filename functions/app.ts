@@ -2,6 +2,13 @@ import express, { Request, Response, NextFunction } from 'express';
 import { createClient } from '@supabase/supabase-js';
 import { createHmac } from 'node:crypto';
 import { buildAppleAppSiteAssociation, buildAssetLinks, type AppLinkAssets } from './appLinks';
+import { fetchMercadoPagoPayment, isRetryablePaymentFailure, type FetchPaymentResult } from './mercadopagoClient';
+import {
+  parsePaymentNotification,
+  toRecordPaymentArgs,
+  type NormalisedPayment,
+  type RecordPaymentArgs,
+} from './mercadopagoPayment';
 import { normaliseSignaturePart, verifyMercadoPagoSignature } from './webhookSignature';
 
 // Ventana de frescura de la firma del webhook. Mercado Pago firma cada intento
@@ -62,6 +69,16 @@ export interface AppDeps {
    * para pruebas deterministas.
    */
   recordWebhookDelivery?(requestId: string): Promise<boolean>;
+  /**
+   * Libera la marca de la entrega cuando el procesamiento falló (HITO 72), para
+   * que el reintento de Mercado Pago con el mismo request-id no se descarte
+   * como duplicado.
+   */
+  releaseWebhookDelivery?(requestId: string): Promise<void>;
+  /** Consulta el pago en la API de Mercado Pago (HITO 72). */
+  fetchPayment?(paymentId: string): Promise<FetchPaymentResult>;
+  /** Persiste el pago en `private.payments` vía `record_payment` (HITO 72). */
+  recordPayment?(payment: NormalisedPayment): Promise<boolean>;
   /** LLM inyectable (Groq por defecto). */
   llm?(prompt: string, input: string): Promise<string>;
   fetchImpl?: typeof fetch;
@@ -460,11 +477,44 @@ export function createApp(deps: AppDeps): express.Express {
   // Webhook Mercado Pago (HITO 70): firma HMAC-SHA256 del formato vigente
   // (`x-signature: ts=…,v1=…` sobre `id:<data.id>;request-id:<rid>;ts:<ts>;`).
   // El secreto ya no se compara en claro: sin firma válida no hay respuesta 200.
+  // HITO 72: además de acusar recibo, lee el pago en la API y lo persiste.
+  const releaseWebhookDelivery =
+    deps.releaseWebhookDelivery ??
+    (async (requestId: string): Promise<void> => {
+      const { error } = await serviceClient().rpc('release_webhook_delivery', {
+        p_request_id: requestId,
+      });
+      if (error) throw new Error('WEBHOOK_RELEASE_FAILED');
+    });
+
+  const fetchPayment =
+    deps.fetchPayment ??
+    ((paymentId: string): Promise<FetchPaymentResult> =>
+      fetchMercadoPagoPayment({
+        paymentId,
+        accessToken: process.env.MERCADOPAGO_ACCESS_TOKEN,
+        fetchImpl: doFetch,
+      }));
+
+  const recordPayment =
+    deps.recordPayment ??
+    (async (payment: NormalisedPayment): Promise<boolean> => {
+      const args: RecordPaymentArgs = toRecordPaymentArgs(payment);
+      const { data, error } = await serviceClient().rpc('record_payment', args);
+      if (error) throw new Error('PAYMENT_STORAGE_FAILED');
+      if (typeof data !== 'boolean') throw new Error('PAYMENT_STORAGE_RESPONSE_INVALID');
+      return data;
+    });
+
   app.post('/webhooks/mercadopago', async (req: Request, res: Response) => {
+    const dataId = (req.query['data.id'] ?? req.query.data_id ?? req.query.id) as
+      | string
+      | string[]
+      | undefined;
     const verdict = verifyMercadoPagoSignature({
       xSignature: req.headers['x-signature'],
       xRequestId: req.headers['x-request-id'],
-      dataId: (req.query['data.id'] ?? req.query.data_id ?? req.query.id) as string | string[] | undefined,
+      dataId,
       secret: process.env.MERCADOPAGO_WEBHOOK_SECRET,
       toleranceSeconds: WEBHOOK_TOLERANCE_SECONDS,
       now: Date.now(),
@@ -487,7 +537,62 @@ export function createApp(deps: AppDeps): express.Express {
     // Reentrega de Mercado Pago: se acusa recibo (200) para cortar los reintentos;
     // responder 401 sólo lograba que reintentara durante horas.
     if (!isNew) return void res.json({ ok: true, duplicate: true });
-    res.json({ ok: true });
+
+    // A partir de aquí la marca está tomada: si algo falla hay que liberarla o
+    // el reintento de Mercado Pago se acusaría como duplicado y el pago no se
+    // procesaría nunca.
+    const abandon = async (returnReason: string) => {
+      try {
+        await releaseWebhookDelivery(rid);
+      } catch (error) {
+        // La marca queda tomada: el próximo reintento no se procesará. Se
+        // registra para que ops lo vea (no hay forma de arreglarlo desde aquí).
+        console.error(
+          '[webhooks/mercadopago] no se pudo liberar la entrega:',
+          error instanceof Error ? error.message : error,
+        );
+      }
+      res.status(503).json({ ok: false, retry: true, reason: returnReason });
+    };
+
+    const notification = parsePaymentNotification({ query: req.query, body: req.body });
+    if (notification.topic !== 'payment') {
+      // Otros tópicos (merchant_order, plan…) se acusan sin procesarlos: este
+      // endpoint sólo mantiene el libro de pagos.
+      return void res.json({ ok: true, ignored: notification.topic });
+    }
+
+    const paymentId = notification.dataId ?? normaliseSignaturePart(dataId);
+    if (!paymentId) {
+      // Sin `data.id` no hay recurso que consultar; reintentar no lo cambia.
+      console.warn('[webhooks/mercadopago] notificación de pago sin data.id');
+      return void res.json({ ok: true, ignored: 'missing_payment_id' });
+    }
+
+    const fetched = await fetchPayment(paymentId);
+    if (!fetched.ok) {
+      if (!isRetryablePaymentFailure(fetched.reason)) {
+        console.warn('[webhooks/mercadopago] pago no consultable:', fetched.reason, paymentId);
+        return void res.json({ ok: true, ignored: fetched.reason });
+      }
+      console.warn('[webhooks/mercadopago] fallo transitorio consultando el pago:', fetched.reason);
+      return void abandon(fetched.reason);
+    }
+
+    let applied: boolean;
+    try {
+      applied = await recordPayment(fetched.payment);
+    } catch (error) {
+      console.error(
+        '[webhooks/mercadopago] no se pudo guardar el pago:',
+        error instanceof Error ? error.message : error,
+      );
+      return void abandon('storage_failed');
+    }
+
+    // `applied: false` = la notificación era más vieja que lo guardado; es un
+    // resultado normal (llegan desordenadas), no un error.
+    res.json({ ok: true, applied });
   });
 
   // Handler final: nunca stack ni mensajes internos.

@@ -222,6 +222,25 @@ async function withWebhookServer(
     }),
     consumeRateLimit: async () => ({ allowed: true, remaining: 9, resetAt: new Date().toISOString() }),
     fetchImpl: (async () => ({ ok: true, json: async () => ({}) })) as any,
+    // HITO 72: la ruta ahora consulta el pago y lo persiste. Estos dos dobles
+    // dejan que las pruebas de firma/dedupe sigan aislando su propio contrato.
+    fetchPayment: async (paymentId: string) => ({
+      ok: true,
+      payment: {
+        id: paymentId,
+        status: 'approved',
+        statusDetail: 'accredited',
+        externalReference: null,
+        amount: 1500,
+        currency: 'ARS',
+        liveMode: false,
+        lastUpdated: '2026-12-26T00:00:00.000Z',
+      },
+    }),
+    recordPayment: async () => true,
+    releaseWebhookDelivery: async (requestId: string) => {
+      seen.delete(requestId);
+    },
     ...extraDeps,
   };
 
@@ -294,7 +313,7 @@ describe('POST /webhooks/mercadopago (ruta real)', () => {
         'x-request-id': RID,
       });
       expect(res.status).toBe(200);
-      expect(res.json).toEqual({ ok: true });
+      expect(res.json).toEqual({ ok: true, applied: true });
     });
   });
 
@@ -304,7 +323,7 @@ describe('POST /webhooks/mercadopago (ruta real)', () => {
       const headers = { 'x-signature': headerFor({ ts: now }), 'x-request-id': RID };
       const first = await post(port, PATH, headers);
       const second = await post(port, PATH, headers);
-      expect(first.json).toEqual({ ok: true });
+      expect(first.json).toEqual({ ok: true, applied: true });
       expect(second.status).toBe(200);
       expect(second.json).toEqual({ ok: true, duplicate: true });
     });
@@ -389,7 +408,7 @@ describe('POST /webhooks/mercadopago (ruta real)', () => {
           'x-request-id': RID,
         });
         expect(res.status).toBe(200);
-        expect(res.json).toEqual({ ok: true });
+        expect(res.json).toEqual({ ok: true, applied: true });
       },
       { recordWebhookDelivery: async () => true },
     );

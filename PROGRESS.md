@@ -6796,3 +6796,129 @@ que el almacén ya registró") y pasan 21/23. Restaurado y verde otra vez (23/23
    recién entonces procesar el pago (consultar la API y actualizar estado).
 4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+
+## HITO 72 — el webhook procesa el pago (deja de ser un acuse de recibo): COMPLETADO
+
+### Problema
+
+`POST /webhooks/mercadopago` (HITO 70/71) verificaba la firma, deduplicaba la
+entrega en `private.webhook_events` y respondía `200 {ok:true}`. El pago nunca se
+leía: si Mercado Pago aprobaba un cobro, EventOps no tenía forma de saberlo. El
+`MERCADOPAGO_ACCESS_TOKEN` estaba en `.env.example` sin uso.
+
+Al diseñar el procesamiento apareció un defecto del patrón anterior: la marca de
+entrega se tomaba **antes** de trabajar. Si el trabajo fallaba con 503, el
+reintento de Mercado Pago llegaba con el mismo `x-request-id`, se reconocía como
+"duplicado" y se acusaba con 200: la notificación se perdía para siempre. Tomar
+la marca primero sin liberarla es exactamente el bug.
+
+### Decisión
+
+- **Cliente mínimo, sin SDK**: `functions/mercadopagoClient.ts` hace `GET
+  /v1/payments/{id}` con `Authorization: Bearer`, timeout propio (8 s) y un
+  resultado que distingue lo terminal (`not_found`, `invalid_payment_id` → se
+  acusa recibo) de lo transitorio (`missing_token`, `upstream_error`,
+  `invalid_response`, `timeout` → 503 para que Mercado Pago reintente). El token
+  no se registra ni se devuelve.
+- **Normalización pura**: `functions/mercadopagoPayment.ts` valida el recurso
+  (`id` numérico, `status` presente, `transaction_amount` finito y en rango) y lo
+  reduce a un **vocabulario cerrado** de estados; lo que no está en la lista queda
+  `unknown`, nunca se aproxima a `approved`. También parsea el tópico
+  (`?type=payment&data.id=…` vigente, `?topic=…&id=…` IPN heredado, cuerpo como
+  respaldo) para no consultar la API por `merchant_order` u otros tópicos.
+- **Libro privado `private.payments` (migración `0025`)**: `mp_payment_id`
+  (PK), `event_id`, `external_reference`, `status` (check con el vocabulario),
+  `status_detail`, `amount numeric(12,2)`, `currency`, `live_mode`,
+  `mp_last_updated`, `received_at`, `updated_at`. Es privado porque la app aún no
+  muestra pagos: abrir una tabla de dinero sin UI que la consuma sólo agrega
+  superficie. `public.record_payment(...)` (`security definer`, service_role-only)
+  hace el upsert.
+- **Regla de aplicación en SQL, no en el proceso**: `excluded.mp_last_updated >
+  guardado` aplica siempre; con el **mismo** timestamp sólo se aplica el avance a
+  un estado final (`approved|refunded|charged_back`). Sin la primera rama una
+  reentrega vieja degradaba un pago aprobado; sin la segunda se perdía
+  `pending → approved` cuando Mercado Pago fechaba dos cambios en el mismo
+  segundo. Vive en SQL porque dos réplicas pueden procesar la misma notificación
+  a la vez.
+- **`external_reference` se resuelve, no se inventa**: sólo si es un uuid de un
+  evento existente se enlaza `event_id`; si no, queda `null` y la FK sigue válida.
+  En el `do update` se usa `coalesce`: un `external_reference` que no resuelve
+  nunca borra un enlace ya establecido.
+- **`public.release_webhook_delivery(text)` (0025)**: libera la marca de 0024
+  cuando el procesamiento falla. La ruta libera y responde 503; el reintento con
+  el mismo `x-request-id` se vuelve a procesar. Si la liberación misma falla se
+  registra en logs (queda como límite honesto: ese reintento se perdería).
+- La ruta responde `{ok:true, applied:true|false}` para pagos procesados,
+  `{ok:true, ignored:<motivo>}` para lo terminal y `{ok:false, retry:true,
+  reason}` con 503 para lo transitorio. `applied:false` es normal: las
+  notificaciones llegan desordenadas.
+
+### Archivos
+
+- Nuevo: `functions/mercadopagoPayment.ts` (puro), `functions/mercadopagoClient.ts`.
+- Nuevo: `__tests__/mercadopagoPayment.test.ts` (32 casos).
+- Nuevo: `supabase/migrations/0025_payments_ledger.sql`.
+- Modificados: `functions/app.ts` (deps `fetchPayment` / `recordPayment` /
+  `releaseWebhookDelivery` + ruta), `__tests__/webhookSignature.test.ts` (dobles
+  de pago y nueva forma de la respuesta), `supabase/tests/rls_isolation.mjs`
+  (aplica 0025 dos veces + 20 aserciones), `scripts/test-rls.sh`,
+  `supabase/tests/sync_two_users.mjs`, `package.json` (`test:logic`), `.env.example`,
+  `PROGRESS.md`.
+
+### Verificación ejecutada
+
+- `npx jest --forceExit` → **63 suites / 1035 tests**, todo verde.
+- `npm run test:logic` → **55 suites / 952 tests** (antes 54/920: +1 suite, +32).
+- `npm run test:rls` (PGlite, roles reales) → **196/196** (antes 176: +20 HITO 72).
+  Incluye: funciones service_role-only (authenticated/anon reciben 42501),
+  `private.payments` ilegible por ambos, alta, no-retroceso con notificación
+  vieja, avance con mismo timestamp, no-retroceso con mismo timestamp, enlace al
+  evento, `external_reference` no resoluble (ni uuid ni evento), rechazo de estado
+  fuera del vocabulario y de importe negativo (22023) y liberación de la marca.
+- `npm run test:rls:pg` sobre **PostgreSQL 17 real** (clúster temporal propio,
+  `0002..0025` aplicadas con psql) → `PASS`.
+- `npm run test:sync:pg` → 66/66. `npm run test:lww` → 28/28.
+  `npm run test:prune` → 22 + 20. `npm run test:sync:wm` → 83/83 (8 suites).
+- `npm run typecheck` → OK (hubo que declarar la firma de índice de
+  `RecordPaymentArgs`: la RPC recibe argumentos por nombre).
+
+### Control negativo
+
+1. Con `if (false) await releaseWebhookDelivery(rid)` en la ruta: fallan **2**
+   casos (`un fallo transitorio… libera la entrega`, `si el almacén de pagos
+   falla…`) y pasan 30/32. Restaurado y verde.
+2. Quitando la rama del mismo timestamp en `0025`: `test:rls` pasa de 196 a
+   **194** (fallan `same-second pending -> approved is applied` y
+   `same-second approved -> pending is ignored`). Restaurado y verde otra vez.
+
+### Límites honestos
+
+- **No hay entrega real de Mercado Pago en este sandbox**: el cliente se probó
+  con `fetch` falso y el formato del recurso sale de la documentación, no de una
+  respuesta capturada. La verificación pendiente es una notificación real del
+  panel.
+- El libro es **invisible para la app**: no hay UI ni pull de pagos. Exponerlo al
+  dueño (RLS por `event_id` + modelo WatermelonDB + pantalla) es un hito aparte.
+- No hay checkout propio: nadie crea preferencias, así que
+  `external_reference` normalmente llega `null` y el pago queda sin evento. El
+  enlace funciona en cuanto exista un checkout que lo fije.
+- `missing_token` responde 503. Es correcto (no se acusa recibo de algo que no se
+  pudo leer) pero con el token ausente Mercado Pago reintenta en vano: el aviso
+  real es el log de ops.
+- La regla LWW asume que `date_last_updated` de Mercado Pago es monótona. Si MP
+  reescribiera una fila con fecha vieja, ese cambio se ignoraría.
+- El importe se guarda redondeado a 2 decimales (igual que `numeric(12,2)`);
+  monedas sin decimales se almacenan con `.00`.
+
+### Pendientes (actualizados, en orden)
+
+1. Supabase staging: aplicar `0003..0025`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links).
+3. Una entrega real de Mercado Pago contra el webhook, con el token y el secreto
+   del panel; después, exponer el pago al dueño (RLS + modelo + pantalla).
+4. (opcional) Checkout propio que fije `external_reference = event_id`.
+5. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+6. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
