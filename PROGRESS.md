@@ -6703,3 +6703,96 @@ claro: `sig !== process.env.MERCADOPAGO_WEBHOOK_SECRET`. Tres defectos reales:
    recién entonces procesar el pago (consultar la API y actualizar estado).
 4. (opcional) Persistir el anti-replay si el backend corre con varias instancias.
 5. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+
+## HITO 71 — el anti-replay del webhook deja de vivir en la memoria del proceso: COMPLETADO
+
+### Problema
+
+`/webhooks/mercadopago` (HITO 70) deduplicaba las entregas por `x-request-id` en
+un `Map` en memoria (`const seenWebhooks = new Map<string, number>()` en
+`functions/app.ts`). Dos fallos reales de operación:
+
+1. **Con varias réplicas**, cada proceso tenía su propio mapa: una reentrega que
+   caía en otra instancia se volvía a procesar (hoy sólo se re-acusa recibo, pero
+   el mapa *era* el dedupe y no funcionaba entre procesos).
+2. **Tras un reinicio** el mapa se vacía: la primera reentrega post-deploy se
+   tomaba como nueva.
+
+La firma (HITO 70) acota esto a 5 min, pero dentro de esa ventana el dedupe
+seguía siendo frágil.
+
+### Decisión
+
+- Nueva migración `0024_webhook_delivery_dedupe.sql`: tabla
+  `private.webhook_events(request_id text primary key, received_at timestamptz)`.
+  El esquema `private` no lo expone la Data API (mismo patrón que
+  `private.api_rate_limits` de 0019).
+- `public.record_webhook_delivery(p_request_id text) returns boolean`
+  (`security definer`, `set search_path = pg_catalog, private`,
+  service_role-only): `insert … on conflict (request_id) do nothing returning
+  true`. Devuelve `true` si la entrega es nueva y `false` si es repetida; la
+  inserción es atómica, así dos réplicas concurrentes con el mismo request-id
+  dejan una sola fila y la segunda ve "duplicado".
+- **Retención sin pg_cron**: la firma sólo vale 5 min, así que una reentrega más
+  vieja ya se rechaza por `ts`. la marca se poda a las 24 h (holgadísimo) en el
+  camino de alta (el `DELETE` no se paga en reentregas).
+- `functions/app.ts`: se elimina el `Map`. La ruta pasa a `async` y llama a
+  `recordWebhookDelivery(rid)` (nuevo `AppDeps.recordWebhookDelivery?`,
+  inyectable). Por defecto hace `serviceClient().rpc('record_webhook_delivery')`.
+  Si el RPC falla o devuelve algo que no es boolean → **503** para que Mercado
+  Pago reintente; cuando la base vuelva, la marca se aplica. Se mantiene 400 sin
+  `x-request-id` y 401 con firma inválida.
+
+### Archivos
+
+- Nuevo: `supabase/migrations/0024_webhook_delivery_dedupe.sql`.
+- Modificado: `functions/app.ts` (dep inyectable + ruta async, sin `Map`).
+- Modificado: `__tests__/webhookSignature.test.ts` (mock de dedupe persistente por
+  servidor + 3 casos: duplicado del almacén, alta nueva, 503 si el almacén falla).
+- Modificado: `supabase/tests/rls_isolation.mjs` (aplica 0024 dos veces + 7
+  aserciones HITO 71 con roles reales).
+- Modificados: `scripts/test-rls.sh`, `supabase/tests/sync_two_users.mjs`
+  (listas de migraciones, exigidas por `migrationReplay.test.ts`).
+- `PROGRESS.md`.
+
+### Verificación ejecutada
+
+- `npx jest __tests__/webhookSignature.test.ts __tests__/migrationReplay.test.ts`
+  → 29/29.
+- `npm run test:logic` → **54 suites / 920 tests** (antes 54/917: +3 casos).
+- `npm run test:rls` (PGlite, roles reales) → **176/176** (antes 169: +7 HITO 71).
+  Incluye: función service_role-only (authenticated/anon reciben 42501), primera
+  entrega `true`, mismo `request-id` `false`, otro `request-id` `true`, y
+  `private.webhook_events` ilegible por `authenticated`.
+- `npm run test:sync:pg` (aplica 0024 en las dos listas) → 66/66.
+- `npm run typecheck` → OK.
+
+### Control negativo
+
+Con `if (false && !isNew)` en la ruta (ignorando el resultado del almacén):
+fallan **2** casos ("reentrega idempotente" y "marca como duplicada una entrega
+que el almacén ya registró") y pasan 21/23. Restaurado y verde otra vez (23/23).
+
+### Límites honestos
+
+- El endpoint sigue siendo un **acuse de recibo**: no consulta la API de Mercado
+  Pago ni actualiza el estado del pago. Este hito sólo hace fiable el dedupe.
+- Añade **una vuelta a la base por entrega**. El volumen de webhooks es bajo; se
+  aceptó el coste por corrección entre réplicas/reinicios.
+- La poda a 24 h es oportuna (en el alta), no un job programado: suficiente
+  porque la firma ya acota la ventana real a 5 min. Una tabla enorme sólo sería
+  posible con muchísimas altas por día, fuera del perfil esperado.
+- La marca es por `request-id`; si Mercado Pago reutilizara un `request-id` para
+  un pago distinto (no ocurre), se trataría como duplicado.
+
+### Pendientes (actualizados, en orden)
+
+1. Supabase staging: aplicar `0003..0024`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links).
+3. Verificar el webhook contra el panel real de Mercado Pago (una entrega real) y
+   recién entonces procesar el pago (consultar la API y actualizar estado).
+4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).

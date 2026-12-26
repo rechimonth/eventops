@@ -251,6 +251,8 @@ await db.exec(readSql('supabase/migrations/0022_audit_invite_rotation.sql'));
 
 // HITO 68: sonda de salud del job de poda del limitador.
 await db.exec(readSql('supabase/migrations/0023_prune_job_observability.sql'));
+// HITO 71: dedupe persistente de entregas del webhook de pagos.
+await db.exec(readSql('supabase/migrations/0024_webhook_delivery_dedupe.sql'));
 
 const legacyRates = Object.fromEntries(
   (
@@ -1205,10 +1207,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0021_schedule_rate_limit_prune.sql'));
   await db.exec(readSql('supabase/migrations/0022_audit_invite_rotation.sql'));
   await db.exec(readSql('supabase/migrations/0023_prune_job_observability.sql'));
+  await db.exec(readSql('supabase/migrations/0024_webhook_delivery_dedupe.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0023 can be applied twice (idempotent)');
+ok(idempotent, '0003..0024 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (
@@ -1526,6 +1529,49 @@ ok(
 ok(
   !JSON.stringify(insertAudit[0]?.diff ?? {}).includes('slug-a-fresh-9'),
   'HITO 67: the INSERT audit diff never leaks the fresh invite_slug',
+);
+
+// ---- HITO 71: dedupe persistente del webhook (service_role-only) ----------
+// El anti-replay vive en private.webhook_events y sólo se toca a través de la
+// función security definer `record_webhook_delivery`; anon/authenticated no
+// pueden ni ejecutarla ni leer la tabla privada.
+const dedupePrivs = await rows(
+  `select
+     has_function_privilege('authenticated', 'public.record_webhook_delivery(text)', 'EXECUTE') as auth_exec,
+     has_function_privilege('anon', 'public.record_webhook_delivery(text)', 'EXECUTE') as anon_exec,
+     has_function_privilege('service_role', 'public.record_webhook_delivery(text)', 'EXECUTE') as svc_exec`,
+);
+ok(
+  dedupePrivs[0].auth_exec === false &&
+    dedupePrivs[0].anon_exec === false &&
+    dedupePrivs[0].svc_exec === true,
+  'HITO 71: record_webhook_delivery is service_role-only',
+);
+
+const firstDelivery = await as('service_role', null, () =>
+  rows(`select public.record_webhook_delivery($1) as is_new`, ['rid-h71-1']),
+);
+const againDelivery = await as('service_role', null, () =>
+  rows(`select public.record_webhook_delivery($1) as is_new`, ['rid-h71-1']),
+);
+const otherDelivery = await as('service_role', null, () =>
+  rows(`select public.record_webhook_delivery($1) as is_new`, ['rid-h71-2']),
+);
+ok(firstDelivery[0].is_new === true, 'HITO 71: first delivery is new (true)');
+ok(againDelivery[0].is_new === false, 'HITO 71: a repeated request-id is a duplicate (false)');
+ok(otherDelivery[0].is_new === true, 'HITO 71: a distinct request-id is new again');
+
+await denied(
+  () => as('authenticated', A, () => rows(`select public.record_webhook_delivery($1)`, ['rid-h71-3'])),
+  'HITO 71: authenticated cannot execute record_webhook_delivery',
+);
+await denied(
+  () => as('anon', null, () => rows(`select public.record_webhook_delivery($1)`, ['rid-h71-4'])),
+  'HITO 71: anon cannot execute record_webhook_delivery',
+);
+await noAccess(
+  () => as('authenticated', A, () => rows(`select request_id from private.webhook_events`)),
+  'HITO 71: private.webhook_events is not readable by authenticated',
 );
 
 await db.close();

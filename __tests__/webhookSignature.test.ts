@@ -192,20 +192,37 @@ describe('verifyMercadoPagoSignature', () => {
 async function withWebhookServer(
   env: { secret?: string | undefined },
   fn: (port: number) => Promise<void>,
+  extraDeps: Partial<AppDeps> = {},
 ): Promise<void> {
   const previous = process.env.MERCADOPAGO_WEBHOOK_SECRET;
   if (env.secret === undefined) delete process.env.MERCADOPAGO_WEBHOOK_SECRET;
   else process.env.MERCADOPAGO_WEBHOOK_SECRET = env.secret;
 
+  // El dedupe real vive en PostgreSQL (private.webhook_events vía
+  // record_webhook_delivery). Aquí lo simulamos con un Set por servidor para
+  // ejercitar el camino persistente: primera entrega = nueva, repetida = duplicada.
+  const seen = new Set<string>();
   const deps: AppDeps = {
     supabaseUrl: 'http://localhost',
     supabaseAnonKey: 'anon',
     supabaseServiceKey: 'service',
     getUser: async () => null,
     createUserClient: () => ({ from: () => ({}), rpc: async () => ({ data: null, error: null }) }),
-    createServiceClient: () => ({ from: () => ({}), rpc: async () => ({ data: null, error: null }) }),
+    createServiceClient: () => ({
+      from: () => ({}),
+      rpc: async (name: string, args?: Record<string, unknown>) => {
+        if (name === 'record_webhook_delivery') {
+          const id = String(args?.p_request_id);
+          if (seen.has(id)) return { data: false, error: null };
+          seen.add(id);
+          return { data: true, error: null };
+        }
+        return { data: null, error: null };
+      },
+    }),
     consumeRateLimit: async () => ({ allowed: true, remaining: 9, resetAt: new Date().toISOString() }),
     fetchImpl: (async () => ({ ok: true, json: async () => ({}) })) as any,
+    ...extraDeps,
   };
 
   const server = createApp(deps).listen(0);
@@ -343,5 +360,58 @@ describe('POST /webhooks/mercadopago (ruta real)', () => {
       });
       expect(res.status).toBe(401);
     });
+  });
+
+  // HITO 71: el dedupe es persistente (PostgreSQL), no un Map por proceso.
+  it('marca como duplicada una entrega que el almacén ya registró', async () => {
+    await withWebhookServer(
+      { secret: SECRET },
+      async (port) => {
+        const now = Math.floor(Date.now() / 1000);
+        const res = await post(port, PATH, {
+          'x-signature': headerFor({ ts: now }),
+          'x-request-id': RID,
+        });
+        expect(res.status).toBe(200);
+        expect(res.json).toEqual({ ok: true, duplicate: true });
+      },
+      { recordWebhookDelivery: async () => false },
+    );
+  });
+
+  it('acusa recibo normal cuando el almacén reporta una entrega nueva', async () => {
+    await withWebhookServer(
+      { secret: SECRET },
+      async (port) => {
+        const now = Math.floor(Date.now() / 1000);
+        const res = await post(port, PATH, {
+          'x-signature': headerFor({ ts: now }),
+          'x-request-id': RID,
+        });
+        expect(res.status).toBe(200);
+        expect(res.json).toEqual({ ok: true });
+      },
+      { recordWebhookDelivery: async () => true },
+    );
+  });
+
+  it('responde 503 si no puede registrar la entrega (dedupe no fiable)', async () => {
+    await withWebhookServer(
+      { secret: SECRET },
+      async (port) => {
+        const now = Math.floor(Date.now() / 1000);
+        const res = await post(port, PATH, {
+          'x-signature': headerFor({ ts: now }),
+          'x-request-id': RID,
+        });
+        expect(res.status).toBe(503);
+        expect(res.json).toEqual({ ok: false });
+      },
+      {
+        recordWebhookDelivery: async () => {
+          throw new Error('db down');
+        },
+      },
+    );
   });
 });

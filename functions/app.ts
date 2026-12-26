@@ -56,6 +56,12 @@ export interface AppDeps {
   createServiceClient?(): SupabaseLike;
   /** Rate limiter compartido, inyectable para pruebas deterministas. */
   consumeRateLimit?(keyHash: string, limit: number, windowSeconds: number): Promise<RateLimitDecision>;
+  /**
+   * Dedupe persistente de entregas del webhook de pagos (HITO 71). Devuelve
+   * `true` si el request-id es nuevo y `false` si es una reentrega. Inyectable
+   * para pruebas deterministas.
+   */
+  recordWebhookDelivery?(requestId: string): Promise<boolean>;
   /** LLM inyectable (Groq por defecto). */
   llm?(prompt: string, input: string): Promise<string>;
   fetchImpl?: typeof fetch;
@@ -437,11 +443,24 @@ export function createApp(deps: AppDeps): express.Express {
     }
   });
 
+  // Anti-replay persistente (HITO 71): la marca de entregas vive en PostgreSQL
+  // (private.webhook_events) vía `record_webhook_delivery`, no en un Map por
+  // proceso. Así una reentrega no se re-procesa en otra réplica ni tras reiniciar.
+  const recordWebhookDelivery =
+    deps.recordWebhookDelivery ??
+    (async (requestId: string): Promise<boolean> => {
+      const { data, error } = await serviceClient().rpc('record_webhook_delivery', {
+        p_request_id: requestId,
+      });
+      if (error) throw new Error('WEBHOOK_DEDUPE_STORAGE_FAILED');
+      if (typeof data !== 'boolean') throw new Error('WEBHOOK_DEDUPE_RESPONSE_INVALID');
+      return data;
+    });
+
   // Webhook Mercado Pago (HITO 70): firma HMAC-SHA256 del formato vigente
   // (`x-signature: ts=…,v1=…` sobre `id:<data.id>;request-id:<rid>;ts:<ts>;`).
   // El secreto ya no se compara en claro: sin firma válida no hay respuesta 200.
-  const seenWebhooks = new Map<string, number>();
-  app.post('/webhooks/mercadopago', (req: Request, res: Response) => {
+  app.post('/webhooks/mercadopago', async (req: Request, res: Response) => {
     const verdict = verifyMercadoPagoSignature({
       xSignature: req.headers['x-signature'],
       xRequestId: req.headers['x-request-id'],
@@ -457,12 +476,17 @@ export function createApp(deps: AppDeps): express.Express {
     }
     const rid = normaliseSignaturePart(req.headers['x-request-id']);
     if (!rid) return void res.status(400).json({ ok: false });
-    const now = Date.now();
-    for (const [k, t] of seenWebhooks) if (now - t > 10 * 60 * 1000) seenWebhooks.delete(k);
+    let isNew: boolean;
+    try {
+      isNew = await recordWebhookDelivery(rid);
+    } catch {
+      // Sin poder registrar la entrega no hay dedupe fiable: 503 para que
+      // Mercado Pago reintente. Cuando la base vuelva, la marca se aplica.
+      return void res.status(503).json({ ok: false });
+    }
     // Reentrega de Mercado Pago: se acusa recibo (200) para cortar los reintentos;
     // responder 401 sólo lograba que reintentara durante horas.
-    if (seenWebhooks.has(rid)) return void res.json({ ok: true, duplicate: true });
-    seenWebhooks.set(rid, now);
+    if (!isNew) return void res.json({ ok: true, duplicate: true });
     res.json({ ok: true });
   });
 
