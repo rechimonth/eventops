@@ -9,6 +9,7 @@ import { LiveAIPanel } from '../../src/live/LiveAIPanel';
 import { QrCheckin } from '../../src/providers/QrCheckin';
 import { AuditList } from '../../src/audit/AuditList';
 import { PaymentsPanel } from '../../src/payments/PaymentsPanel';
+import { PaymentCheckoutForm } from '../../src/payments/PaymentCheckoutForm';
 import { GanttChart } from '../../src/components/GanttChart';
 import { BudgetBoard } from '../../src/components/BudgetBoard';
 import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
@@ -855,7 +856,8 @@ function DashboardMock() {
 }
 
 function DashboardLive() {
-  const { eventId, guests, providers, gantt, budget, advanceProvider, loading, error, createEvent } = useLiveDB();
+  const { eventId, events, guests, providers, gantt, budget, advanceProvider, loading, error, createEvent } = useLiveDB();
+  const eventName = events.find((event) => event.id === eventId)?.name;
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -919,6 +921,7 @@ function DashboardLive() {
           <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>
             COBROS
           </Text>
+          <PaymentCheckoutForm key={`checkout:${eventId}`} eventId={eventId} eventName={eventName} />
           <PaymentsPanel key={`payments:${eventId}`} eventId={eventId} />
           <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>
             AUDITORÍA

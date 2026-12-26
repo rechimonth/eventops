@@ -7210,3 +7210,88 @@ service_role).
    `initPoint`.
 5. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 6. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+
+## HITO 76 — "Generar cobro" en el panel: el organizador ya puede cobrar: COMPLETADO
+
+El HITO 75 dejó `POST /payments/checkout` funcionando, pero la app no tenía
+botón: el organizador no podía pedir un importe, crear la preferencia ni enviar
+el enlace. La capacidad existía y era inalcanzable. Este HITO la cablea de punta
+a punta desde la sección COBROS del dashboard. Code-only: probado con pruebas
+locales, sin staging ni API real de Mercado Pago.
+
+### Qué cambió
+
+- **`src/payments/checkout.ts` (nuevo, puro).**
+  - `parseAmountInput`: interpreta lo que se escribe a mano. Acepta `$`,
+    espacios y NBSP como ruido; `.` o `,` como decimal; agrupación de miles.
+    Reglas explícitas: con ambos separadores gana como decimal **el último**;
+    un separador único seguido de 3 dígitos es **miles** (`1.500` = 1500,
+    convención local); varios separadores iguales son siempre miles. Rechaza
+    más de dos decimales en vez de redondear en silencio, cero, negativos y
+    texto. Distingue `empty` de `invalid_amount` y separa `too_large`
+    (> `numeric(12,2)`).
+  - `buildCheckoutRequest`: valida uuid, importe, moneda ISO 4217 y título
+    (default `Cobro: <evento>`, ≤ 200) y devuelve el cuerpo del request.
+    **No escribe `external_reference`**: lo agrega el backend.
+  - `parseCheckoutResponse`: exige `initPoint` **https** (un `http://` se
+    rechaza: se compartiría un checkout inseguro). `sandboxInitPoint` mal
+    formado no invalida el principal.
+  - `buildCheckoutShare`: texto del menú del sistema con importe, evento y
+    enlace. `checkoutErrorMessage`: el motivo del 400 manda sobre el genérico.
+- **`src/lib/paymentsClient.ts` (nuevo, transporte).** `createPaymentCheckout`
+  manda `Authorization: Bearer <jwt>` a `/payments/checkout`, con timeout
+  propio y **un** reintento tras refrescar la sesión en 401 (igual que
+  `aiClient`). Mapea: 400 → `invalid_request` + `reason` del servidor, 403 →
+  `forbidden`, 429 → `rate_limited`, 502/503 → `unavailable` (MP caído o sin
+  token), 500 → `server`, otro 4xx → `client`, fetch rechazado → `network`,
+  abort → `timeout`, 201 sin `initPoint` https → `bad_response`.
+- **`src/hooks/usePaymentCheckout.ts` (nuevo).** Inyecta la sesión de Supabase
+  y `fetch` en el cliente puro; expone `loading`/`result`/`create`/`reset`.
+- **`src/payments/PaymentCheckoutForm.tsx` (nuevo).** Importe con
+  `keyboardType="decimal-pad"` y **preview** del importe interpretado antes de
+  cobrar, chips de moneda, botón "Generar cobro", error por código y, en éxito,
+  el enlace con "Compartir enlace" (`Share` del sistema). Avisa cuando el
+  importe no se pudo interpretar en vez de fallar mudo.
+- **`app/(organizer)/dashboard.tsx`.** El formulario se dibuja arriba del panel
+  de cobros; se pasa `eventName` para el título y el mensaje a compartir.
+
+### Verificación ejecutada
+
+- `npx jest --forceExit` → **69 suites / 1136 tests** verde (antes 67/1090;
+  +2 suites, +46 tests).
+- `npm run test:logic` → verde con los dos archivos nuevos incluidos.
+- `npm run typecheck` → OK.
+
+Tests nuevos: `__tests__/checkoutRequest.test.ts` (importes: enteros, coma,
+punto, agrupación mixta, "1.500" = 1500 con preview, >2 decimales, cero,
+negativos, techo `numeric(12,2)`; request: uuid/moneda/título y ausencia de
+`external_reference`; respuesta: https obligatorio, sandbox opcional; texto de
+share; precedencia del motivo 400) y `__tests__/paymentCheckoutClient.test.ts`
+(201 con header y cuerpo, sin base, sin sesión, 401 con y sin refresco, 403,
+400 con y sin cuerpo, 429, 502/503, 500, 404, 201 sin https, 201 sin JSON,
+network, abort y barra final del base).
+
+### Límites honestos
+
+- **No hay cobro real de punta a punta**: falta pagar en sandbox con
+  credenciales reales y ver el cobro aparecer en el panel.
+- **No hay verificación en dispositivo**: `Share` y `keyboardType` se prueban
+  en dev build, no en CI.
+- El importe se interpreta con reglas locales documentadas; si el organizador
+  escribe algo ambiguo, el **preview** lo muestra antes de confirmar.
+- Sigue sin haber selector de "concepto" ni cobros parciales por invitado: el
+  pago se enlaza al evento, no a una persona (0025).
+
+### Pendientes (actualizados)
+
+1. Supabase staging: aplicar `0003..0026`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`, `POST
+   /payments/checkout`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links, migración local v5→v6, panel COBROS
+   con totales, filtros y "Generar cobro").
+3. Una entrega real de Mercado Pago **de punta a punta**: generar el cobro desde
+   la app, pagar en sandbox y comprobar que aparece en el panel del evento.
+4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).

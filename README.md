@@ -158,6 +158,12 @@ Cuerpo: `{ eventId, amount, currency, title? }` (`amount` > 0, `currency` ISO
 `400` por cuerpo inválido, `403` si el evento no es del usuario, `502` si
 Mercado Pago falla y `503` si falta configuración.
 
+En la app, la sección **COBROS** del dashboard tiene el formulario "Generar
+cobro": importe escrito a mano (con vista previa de lo que se va a cobrar),
+moneda, y al confirmar comparte el `initPoint` por el menú del sistema. La
+interpretación del importe vive en `src/payments/checkout.ts` (puro): acepta
+`1.500`, `1500,50` o `$ 1.234.567,89`; nunca redondea en silencio.
+
 Variables de entorno del backend:
 
 - `MERCADOPAGO_ACCESS_TOKEN` — token de la cuenta que cobra. Sin él, el
