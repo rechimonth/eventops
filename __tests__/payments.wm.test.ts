@@ -13,7 +13,8 @@ import {
   TimelineNodeModel,
 } from '../src/db/models';
 import { buildTablePull } from '../src/sync/pullPlan';
-import { observePayments } from '../src/db/repository';
+import { observeEventPayments, observePayments } from '../src/db/repository';
+import { summarizePayments } from '../src/payments/summary';
 import type { RawRow } from '../src/sync/mapping';
 
 // HITO 73: el pull real (WatermelonDB + LokiJS) aplica los cobros de la vista
@@ -115,5 +116,28 @@ describe('cobros en WatermelonDB real', () => {
 
     const other = await firstValueFrom(observePayments(db, OTHER_EVENT));
     expect(other.map((r) => r.id)).toEqual(['p-other']);
+  });
+
+  test('observeEventPayments trae todos los cobros del evento y el resumen suma sólo aprobados', async () => {
+    const db = makeDb();
+    await pull(db, {
+      payments: [
+        paymentRow('a1', 5000, { status: 'approved', amount: 1000 }),
+        paymentRow('a2', 6000, { status: 'approved', amount: 250 }),
+        paymentRow('a3', 7000, { status: 'pending', amount: 999 }),
+        paymentRow('a4', 8000, { status: 'refunded', amount: 1000 }),
+        paymentRow('a5', 8500, { status: 'approved', amount: 500, event_id: OTHER_EVENT }),
+      ],
+    });
+
+    const mine = await firstValueFrom(observeEventPayments(db, EVENT));
+    expect(mine.map((r) => r.id)).toEqual(['a4', 'a3', 'a2', 'a1']);
+
+    const summary = summarizePayments(mine);
+    expect(summary.total).toBe(4);
+    expect(summary.approved).toBe(2);
+    expect(summary.approvedTotals).toEqual([{ currency: 'ARS', amount: 1250 }]);
+    expect(summary.counts.refunded).toBe(1);
+    expect(summary.counts.pending).toBe(1);
   });
 });

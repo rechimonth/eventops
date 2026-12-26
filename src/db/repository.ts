@@ -98,6 +98,17 @@ export function observePayments(
     .observe();
 }
 
+// HITO 74: el resumen (total cobrado y conteos por estado) debe cubrir todos
+// los cobros del evento, no sólo los primeros que muestra la lista. Los pagos
+// de un evento son acotados por la cantidad de transacciones, así que se leen
+// completos; la lista que se dibuja sí se limita.
+export function observeEventPayments(db: Database, eventId: string): Observable<PaymentModel[]> {
+  return db
+    .get<PaymentModel>('payments')
+    .query(Q.where('event_id', eventId), Q.sortBy('received_at', Q.desc))
+    .observe();
+}
+
 export interface NewEventInput {
   ownerId: string;
   name: string;

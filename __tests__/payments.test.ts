@@ -5,6 +5,11 @@ import {
   isFinalPaymentStatus,
   paymentStatusLabel,
 } from '../src/payments/format';
+import {
+  matchesPaymentFilter,
+  summarizePayments,
+  PAYMENT_FILTERS,
+} from '../src/payments/summary';
 import { remoteToLocal, localToRemote, splitRemoteRows, TABLE_COLUMNS } from '../src/sync/mapping';
 import { PULL_ONLY_TABLES, isPullOnlyTable, pushableChanges } from '../src/sync/tableScope';
 import { schema } from '../src/db/watermelonSchema';
@@ -146,5 +151,112 @@ describe('cobros: migración 0026', () => {
 
   test('el cursor del pull tiene índice', () => {
     expect(sql).toMatch(/payments_updated_idx on private\.payments \(updated_at\)/i);
+  });
+});
+
+describe('cobros: filtros y resumen (HITO 74)', () => {
+  const row = (status: string, amount: number, currency: string | null = 'ARS') => ({
+    status,
+    amount,
+    currency,
+  });
+
+  test('los filtros cubren todo el vocabulario real sin solaparse', () => {
+    const real = [
+      'approved',
+      'authorized',
+      'pending',
+      'in_process',
+      'in_mediation',
+      'rejected',
+      'cancelled',
+      'refunded',
+      'charged_back',
+    ];
+    for (const status of real) {
+      const hits = PAYMENT_FILTERS.filter(
+        (def) => def.key !== 'all' && def.key !== 'unknown' && matchesPaymentFilter(status, def.key),
+      );
+      expect(hits.map((def) => def.key)).toHaveLength(1);
+    }
+  });
+
+  test('cada filtro agrupa su vocabulario y no deja estados sueltos', () => {
+    expect(matchesPaymentFilter('approved', 'approved')).toBe(true);
+    expect(matchesPaymentFilter('pending', 'pending')).toBe(true);
+    expect(matchesPaymentFilter('in_process', 'pending')).toBe(true);
+    expect(matchesPaymentFilter('authorized', 'pending')).toBe(true);
+    expect(matchesPaymentFilter('in_mediation', 'in_mediation')).toBe(true);
+    expect(matchesPaymentFilter('rejected', 'rejected')).toBe(true);
+    expect(matchesPaymentFilter('cancelled', 'rejected')).toBe(true);
+    expect(matchesPaymentFilter('refunded', 'refunded')).toBe(true);
+    expect(matchesPaymentFilter('charged_back', 'refunded')).toBe(true);
+    expect(matchesPaymentFilter('approved', 'refunded')).toBe(false);
+  });
+
+  test('el filtro "todos" no recorta nada y "desconocidos" atrapa lo no reconocido', () => {
+    expect(matchesPaymentFilter('approved', 'all')).toBe(true);
+    expect(matchesPaymentFilter(null, 'all')).toBe(true);
+    expect(matchesPaymentFilter('unknown', 'unknown')).toBe(true);
+    expect(matchesPaymentFilter('aprobado', 'unknown')).toBe(true);
+    expect(matchesPaymentFilter(null, 'unknown')).toBe(true);
+    expect(matchesPaymentFilter('approved', 'unknown')).toBe(false);
+  });
+
+  test('sólo los aprobados suman al total cobrado, agrupados por moneda', () => {
+    const summary = summarizePayments([
+      row('approved', 1500.5),
+      row('approved', 99.5),
+      row('pending', 800),
+      row('refunded', 1500),
+      row('charged_back', 500),
+      row('rejected', 300),
+    ]);
+    expect(summary.total).toBe(6);
+    expect(summary.approved).toBe(2);
+    expect(summary.approvedTotals).toEqual([{ currency: 'ARS', amount: 1600 }]);
+    expect(summary.counts).toEqual({
+      all: 6,
+      approved: 2,
+      pending: 1,
+      in_mediation: 0,
+      rejected: 1,
+      refunded: 2,
+      unknown: 0,
+    });
+  });
+
+  test('nunca suma monedas distintas: una entrada por moneda', () => {
+    const summary = summarizePayments([
+      row('approved', 1000, 'ARS'),
+      row('approved', 10, 'USD'),
+      row('approved', 5, 'ARS'),
+    ]);
+    expect(summary.approvedTotals).toEqual([
+      { currency: 'ARS', amount: 1005 },
+      { currency: 'USD', amount: 10 },
+    ]);
+  });
+
+  test('un importe inválido no contamina el total ni el conteo de aprobados', () => {
+    const summary = summarizePayments([
+      { status: 'approved', amount: 'no-es-numero', currency: 'ARS' },
+      row('approved', 200),
+    ]);
+    expect(summary.approved).toBe(2);
+    expect(summary.approvedTotals).toEqual([{ currency: 'ARS', amount: 200 }]);
+  });
+
+  test('sin moneda válida el total queda en el cajón sin moneda', () => {
+    const summary = summarizePayments([row('approved', 50, 'ars')]);
+    expect(summary.approvedTotals).toEqual([{ currency: null, amount: 50 }]);
+  });
+
+  test('un evento sin cobros resume a ceros sin romperse', () => {
+    const summary = summarizePayments([]);
+    expect(summary.total).toBe(0);
+    expect(summary.approved).toBe(0);
+    expect(summary.approvedTotals).toEqual([]);
+    expect(summary.counts.all).toBe(0);
   });
 });

@@ -7050,3 +7050,69 @@ definer habría introducido.
 5. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 6. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
 7. (opcional) Total cobrado / filtros por estado en el panel de cobros.
+
+## HITO 74 — total cobrado y filtros por estado en el panel de cobros: COMPLETADO
+
+El panel de cobros (HITO 73) listaba hasta 50 pagos sin ningún agregado: el
+dueño no veía cuánto había cobrado ni podía separar lo aprobado de lo pendiente
+o devuelto. Este HITO agrega el resumen y los filtros, todo code-only y probado
+sin staging.
+
+### Qué cambió
+
+- **`src/payments/summary.ts` (nuevo, puro).** `PAYMENT_FILTERS` agrupa el
+  vocabulario cerrado de 0025 en seis filtros sin solaparse (Aprobados,
+  Pendientes, En mediación, Rechazados, Devueltos, Desconocidos) más `Todos`.
+  `matchesPaymentFilter` y `summarizePayments` calculan:
+  - el total **cobrado** sumando **sólo `approved`**, **agrupado por moneda**
+    (nunca se suman importes de monedas distintas; una moneda inválida cae en el
+    cajón `null` y se muestra sin símbolo);
+  - el conteo por filtro sobre **todos** los cobros del evento.
+  Un pago reembolsado/contracargado ya no está `approved` (LWW de 0025), así que
+  sale del total sin lógica extra.
+- **`src/db/repository.ts`.** Nuevo `observeEventPayments(db, eventId)`: observa
+  **todos** los cobros del evento (sin `take`). El resumen no puede calcularse
+  sobre los 50 que dibuja la lista; los pagos de un evento están acotados por
+  la cantidad de transacciones. `observePayments` (con tope) queda igual para la
+  lista paginada.
+- **`src/payments/PaymentsPanel.tsx`.** El encabezado muestra "Cobrado: <importe>"
+  por moneda y "N cobros · M aprobados". Chips horizontales (`ScrollView` +
+  `Pressable`) filtran la lista; los chips llevan `accessibilityRole`/`state`.
+  La lista sigue tope-ada a `limit` filas tras filtrar.
+
+### Verificación ejecutada
+
+- `npx jest --forceExit` → **65 suites / 1065 tests**, todo verde
+  (antes 65/1056; +9 tests).
+- `npm run test:rls` (PGlite, roles reales) → **209/209** (sin cambios; este
+  HITO no toca SQL ni RLS).
+- `npm run typecheck` → OK.
+
+Tests nuevos: `__tests__/payments.test.ts` (partición del vocabulario, `all`,
+`unknown`, suma sólo de aprobados, no mezcla de monedas, importe inválido, sin
+moneda, evento vacío) y `__tests__/payments.wm.test.ts` (el pull real llena el
+espejo; `observeEventPayments` separa por evento y `summarizePayments` sobre
+filas reales de WatermelonDB+LokiJS suma 1250 ARS de dos aprobados).
+
+### Límites honestos
+
+- **No hay verificación en dispositivo**: el panel se valida con LokiJS y
+  pruebas puras, no en un dev build (misma limitación que HITO 73).
+- Los **conteos por filtro** suman el total salvo que haya filas con estado
+  fuera del vocabulario; ésas caen en "Desconocidos" por diseño.
+- `observeEventPayments` lee todos los pagos del evento; un evento con miles de
+  transacciones traería todas a memoria. Hoy el volumen esperado es bajo.
+
+### Pendientes (actualizados)
+
+1. Supabase staging: aplicar `0003..0026`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links, migración local v5→v6, panel COBROS
+   con totales y filtros).
+3. Una entrega real de Mercado Pago contra el webhook, con el token y el secreto
+   del panel; comprobar que el cobro aparece en el panel del evento.
+4. (opcional) Checkout propio que fije `external_reference = event_id`.
+5. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+6. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
