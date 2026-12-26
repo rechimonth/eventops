@@ -6,11 +6,14 @@ import {
   createMercadoPagoPreference,
   fetchMercadoPagoPayment,
   isRetryablePaymentFailure,
+  searchMercadoPagoPayments,
   type CreatePreferenceResult,
   type FetchPaymentResult,
+  type SearchPaymentsResult,
 } from './mercadopagoClient';
 import { buildPreferencePayload, DEFAULT_PREFERENCE_TITLE } from './mercadopagoPreference';
 import {
+  looksLikeEventId,
   parsePaymentNotification,
   toRecordPaymentArgs,
   type NormalisedPayment,
@@ -94,6 +97,8 @@ export interface AppDeps {
   mercadopagoBackUrl?: string;
   /** Crea la preferencia de checkout (HITO 75), inyectable para pruebas. */
   createPreference?(payload: unknown): Promise<CreatePreferenceResult>;
+  /** Busca en Mercado Pago los pagos de un evento (HITO 77), inyectable. */
+  searchPayments?(externalReference: string): Promise<SearchPaymentsResult>;
   /** LLM inyectable (Groq por defecto). */
   llm?(prompt: string, input: string): Promise<string>;
   fetchImpl?: typeof fetch;
@@ -529,6 +534,18 @@ export function createApp(deps: AppDeps): express.Express {
       return data;
     });
 
+  // HITO 77: búsqueda en Mercado Pago de los pagos de un evento, para
+  // reconciliar entregas del webhook que se perdieron (sus reintentos son
+  // finitos). Reusa la normalización y `record_payment` del HITO 72.
+  const searchPayments =
+    deps.searchPayments ??
+    ((externalReference: string): Promise<SearchPaymentsResult> =>
+      searchMercadoPagoPayments({
+        externalReference,
+        accessToken: process.env.MERCADOPAGO_ACCESS_TOKEN,
+        fetchImpl: doFetch,
+      }));
+
   // HITO 75: checkout propio del organizador. Crea una preferencia de Mercado
   // Pago con `external_reference = event_id`, para que el pago que llegue luego
   // por webhook (HITO 72) se enlace solo al evento correcto.
@@ -576,6 +593,75 @@ export function createApp(deps: AppDeps): express.Express {
         preferenceId: created.preferenceId,
         initPoint: created.initPoint,
         sandboxInitPoint: created.sandboxInitPoint,
+      });
+    } catch {
+      return void res.status(500).json({ ok: false, error: 'internal' });
+    }
+  });
+
+  // HITO 77: reconciliar cobros perdidos.
+  //
+  // El webhook (HITO 72) sólo persiste un pago si Mercado Pago llega a
+  // notificar; sus reintentos son finitos. Aquí el dueño pide "revisá qué pagos
+  // tiene este evento" y los que falten se registran con el mismo
+  // `record_payment` (LWW y estados finales intactos).
+  //
+  // Autorización: JWT + RLS con el cliente del usuario, igual que el checkout.
+  // La búsqueda se filtra por `external_reference = event_id`, pero además se
+  // verifica pago por pago antes de escribirlo: un resultado ajeno que el
+  // upstream devuelva no se guarda. `service_role` sólo aparece en
+  // `record_payment`, que es su único escritor legítimo.
+  app.post('/payments/reconcile', limiter('reconcile', 10), requireUser, async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const eventId = typeof body.eventId === 'string' ? body.eventId : '';
+    if (!looksLikeEventId(eventId)) {
+      return void res.status(400).json({ ok: false, error: 'invalid_event_id' });
+    }
+
+    try {
+      const userClient = createUserClient(res.locals.token);
+      const { data: event, error } = await userClient
+        .from('events')
+        .select('id')
+        .eq('id', eventId)
+        .maybeSingle();
+      if (error) return void res.status(500).json({ ok: false, error: 'internal' });
+      if (!event) return void res.status(403).json({ ok: false, error: 'forbidden' });
+
+      const found = await searchPayments(eventId);
+      if (!found.ok) {
+        console.warn('[payments/reconcile] búsqueda fallida:', found.reason);
+        return void res
+          .status(found.reason === 'missing_token' ? 503 : 502)
+          .json({ ok: false, error: 'reconcile_unavailable' });
+      }
+
+      let applied = 0;
+      let failed = 0;
+      let foreign = 0;
+      for (const payment of found.payments) {
+        if (payment.externalReference !== eventId) {
+          foreign += 1;
+          continue;
+        }
+        try {
+          if (await recordPayment(payment)) applied += 1;
+        } catch (error) {
+          failed += 1;
+          console.error(
+            '[payments/reconcile] no se pudo guardar un pago:',
+            error instanceof Error ? error.message : error,
+          );
+        }
+      }
+
+      return void res.status(200).json({
+        ok: true,
+        found: found.payments.length,
+        applied,
+        failed,
+        foreign,
+        skipped: found.skipped,
       });
     } catch {
       return void res.status(500).json({ ok: false, error: 'internal' });

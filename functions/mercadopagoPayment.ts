@@ -234,3 +234,36 @@ export function toRecordPaymentArgs(payment: NormalisedPayment): RecordPaymentAr
 export function looksLikeEventId(value: string | null | undefined): boolean {
   return typeof value === 'string' && UUID.test(value);
 }
+
+export type ParsePaymentSearchResult =
+  | { ok: true; payments: NormalisedPayment[]; skipped: number; total: number | null }
+  | { ok: false; reason: 'invalid_body' };
+
+/**
+ * Valida `/v1/payments/search` (HITO 77). `results` tiene que ser un array; cada
+ * elemento se valida con `parseMercadoPagoPayment`. Un registro corrupto se
+ * descarta y se cuenta en `skipped` en vez de tumbar la conciliación: un pago
+ * mal formado no debe impedir registrar los demás, y nunca se inventa un pago.
+ * `total` viene de `paging.total` solo si es un entero ≥ 0.
+ */
+export function parseMercadoPagoPaymentSearch(raw: unknown): ParsePaymentSearchResult {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, reason: 'invalid_body' };
+  }
+  const body = raw as Record<string, unknown>;
+  if (!Array.isArray(body.results)) return { ok: false, reason: 'invalid_body' };
+
+  const payments: NormalisedPayment[] = [];
+  let skipped = 0;
+  for (const item of body.results) {
+    const parsed = parseMercadoPagoPayment(item);
+    if (parsed.ok) payments.push(parsed.payment);
+    else skipped += 1;
+  }
+
+  const rawTotal = pick(pick(body, 'paging'), 'total');
+  const total =
+    typeof rawTotal === 'number' && Number.isInteger(rawTotal) && rawTotal >= 0 ? rawTotal : null;
+
+  return { ok: true, payments, skipped, total };
+}

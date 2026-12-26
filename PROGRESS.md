@@ -7295,3 +7295,91 @@ network, abort y barra final del base).
    la app, pagar en sandbox y comprobar que aparece en el panel del evento.
 4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+
+## HITO 77 — reconciliar cobros perdidos: el organizador recupera lo que el webhook no trajo: COMPLETADO
+
+### Problema
+
+El webhook (HITO 72) sólo persiste un pago si Mercado Pago llega a notificar. Sus
+reintentos son **finitos**: una entrega perdida (o un pago creado antes de que el
+webhook estuviera sano) deja el dinero cobrado en Mercado Pago e invisible para
+siempre en el panel. El panel mostraba lo que llegaba por webhook y nada más; no
+había forma de **preguntarle a Mercado Pago** qué pagos tiene un evento.
+
+### Qué cambió
+
+- **`functions/mercadopagoPayment.ts`.** `parseMercadoPagoPaymentSearch`: valida
+  `/v1/payments/search`. Exige `results` array; cada elemento se valida con el
+  mismo `parseMercadoPagoPayment` del HITO 72. Un registro corrupto se **descarta
+  y se cuenta** (`skipped`) en vez de tumbar la conciliación o inventar un pago.
+  `total` sale de `paging.total` sólo si es entero ≥ 0.
+- **`functions/mercadopagoClient.ts`.** `searchMercadoPagoPayments`: `GET
+  /v1/payments/search?external_reference=<uuid>&sort=date_last_updated&criteria=desc&limit=N`
+  con token por `Authorization`, timeout propio (10 s) y `limit` acotado a 1..100
+  (por defecto 50). Vocabulario de fallos: `missing_token`,
+  `invalid_external_reference`, `upstream_error` (incluye 401/404/5xx),
+  `invalid_response`, `timeout`. Sin red si falta token o el uuid es inválido.
+- **`functions/app.ts`.** `POST /payments/reconcile` (`limiter('reconcile', 10)`,
+  `requireUser`). Autorización **idéntica al checkout**: JWT + RLS con el cliente
+  del usuario (`events.select id`); si el evento no es visible → 403 y no se
+  busca. `service_role` aparece **sólo** en `record_payment` (su único escritor
+  legítimo), nunca en la lectura disparada por el cliente. Además, aun cuando el
+  upstream ya filtra por `external_reference`, se **verifica pago por pago**
+  antes de escribir: un resultado ajeno se cuenta como `foreign` y no se guarda.
+  Un pago que falla (`record_payment` lanza) se cuenta en `failed` y **no corta**
+  el resto. Respuesta 200: `{ ok, found, applied, failed, foreign, skipped }`.
+  Códigos: 400 `invalid_event_id` · 401 sin JWT · 403 no es dueño · 429 rate
+  limit · 500 error interno · 502 upstream caído · 503 sin token configurado.
+- **Deps inyectables.** `AppDeps.searchPayments` para pruebas deterministas; el
+  camino real usa `MERCADOPAGO_ACCESS_TOKEN` + `fetchImpl`.
+
+### Verificación ejecutada
+
+- `npx jest --forceExit` → **71 suites / 1157 tests** verde (antes 69/1136;
+  +2 suites, +21 tests).
+- `npm run test:logic` → **62 suites / 1070 tests** verde (los dos archivos
+  nuevos agregados a la lista).
+- `npm run typecheck` → OK.
+- `node scripts/preflight-branch.mjs` → OK (HEAD = origin de la rama).
+
+Tests nuevos: `__tests__/mercadopagoPaymentSearch.test.ts` (parser: resultados
+válidos+corruptos, array vacío, `results` ausente, `paging.total` sólo entero ≥ 0;
+cliente con fetch inyectado: sin token y uuid inválido no tocan la red, URL y
+headers correctos, `limit` acotado, upstream 401/404/500/503, JSON ilegible,
+cuerpo sin `results`, `AbortError` → `timeout`, error de red → `upstream_error`)
+y `__tests__/paymentReconcile.test.ts` (ruta por HTTP: 401 sin JWT, 400 uuid,
+403 no visible, 500 error de consulta, 200 del dueño con `found/applied/foreign/
+skipped`, `applied=false` no cuenta pero no rompe, un pago que falla no corta al
+resto, 503 sin token, 502 upstream, 429; y que sólo se registran los pagos con
+`external_reference = event_id`, con autorización por cliente del usuario y
+`service_role` sin usar para leer).
+
+### Límites honestos
+
+- **No hay llamada real a la API de Mercado Pago en CI**: el cliente se prueba con
+  `fetch` inyectado; el flujo contra sandbox queda para staging.
+- **Todavía no hay botón en la app**: el panel no dispara la conciliación. Es el
+  siguiente HITO (UI + cliente + hook), igual que el patrón 75 → 76.
+- **Sólo reconcilia pagos con `external_reference = event_id`**, es decir los que
+  nacieron del checkout propio (HITO 75). Un pago creado por fuera del checkout de
+  EventOps no tiene cómo atribuirse a un evento.
+- **Sin paginar**: la búsqueda pide como máximo 100 (por defecto 50) por
+  `date_last_updated` desc. Un evento con más de 100 pagos concilia los más
+  recientes; el resto requiere paginación (pendiente explícito).
+
+### Pendientes (actualizados)
+
+1. **Panel: botón "Conciliar cobros"** que llame a `POST /payments/reconcile` y
+   muestre `found/applied` (cliente + hook + UI, patrón HITO 75→76). Siguiente.
+2. Paginación de la búsqueda de Mercado Pago para eventos con >100 pagos.
+3. Supabase staging: aplicar `0003..0026`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`, `POST
+   /payments/checkout` y `POST /payments/reconcile`.
+4. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links, migración local v5→v6, panel COBROS
+   con totales, filtros, "Generar cobro" y "Conciliar cobros").
+5. Una entrega real de Mercado Pago **de punta a punta**, incluida una conciliación
+   real de un pago perdido.
+6. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+7. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).

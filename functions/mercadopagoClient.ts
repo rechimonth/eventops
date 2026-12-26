@@ -5,7 +5,11 @@
 // preguntar" (transitorio, el webhook responde 503 para que Mercado Pago
 // reintente). El token nunca se registra ni se devuelve.
 
-import { parseMercadoPagoPayment, type NormalisedPayment } from './mercadopagoPayment';
+import {
+  parseMercadoPagoPayment,
+  parseMercadoPagoPaymentSearch,
+  type NormalisedPayment,
+} from './mercadopagoPayment';
 
 export const MERCADOPAGO_API_BASE = 'https://api.mercadopago.com';
 
@@ -179,4 +183,97 @@ export async function createMercadoPagoPreference({
     initPoint,
     sandboxInitPoint: sandbox || null,
   };
+}
+
+// ── HITO 77: reconciliar cobros perdidos ─────────────────────────────────
+//
+// El webhook (HITO 72) sólo persiste el pago si Mercado Pago llega a notificar.
+// Sus reintentos son finitos: si la entrega se pierde, el dinero queda cobrado
+// en Mercado Pago pero invisible en el panel. Esta búsqueda permite al dueño
+// preguntar "¿qué pagos tiene este evento?" y registrarlos con `record_payment`.
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DEFAULT_SEARCH_LIMIT = 50;
+const MAX_SEARCH_LIMIT = 100;
+
+export type SearchPaymentsFailureReason =
+  | 'missing_token'
+  | 'invalid_external_reference'
+  | 'upstream_error'
+  | 'invalid_response'
+  | 'timeout';
+
+export type SearchPaymentsResult =
+  | { ok: true; payments: NormalisedPayment[]; skipped: number; total: number | null }
+  | { ok: false; reason: SearchPaymentsFailureReason };
+
+export interface SearchPaymentsInput {
+  /** `external_reference` con el que se creó el checkout: el uuid del evento. */
+  externalReference: string;
+  accessToken?: string | null;
+  fetchImpl?: typeof fetch;
+  apiBase?: string;
+  timeoutMs?: number;
+  limit?: number;
+}
+
+/**
+ * Llama a `GET /v1/payments/search` filtrando por `external_reference`.
+ * Deliberadamente acota el resultado: ordena por `date_last_updated` desc y
+ * pide como máximo `limit` (≤ 100). El llamador debe verificar además que cada
+ * pago pertenece al evento pedido — este filtro es del upstream, no una
+ * garantía de autorización.
+ */
+export async function searchMercadoPagoPayments({
+  externalReference,
+  accessToken,
+  fetchImpl,
+  apiBase = MERCADOPAGO_API_BASE,
+  timeoutMs = 10000,
+  limit = DEFAULT_SEARCH_LIMIT,
+}: SearchPaymentsInput): Promise<SearchPaymentsResult> {
+  const token = accessToken?.trim();
+  if (!token) return { ok: false, reason: 'missing_token' };
+  if (!UUID.test(externalReference ?? '')) {
+    return { ok: false, reason: 'invalid_external_reference' };
+  }
+
+  const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), MAX_SEARCH_LIMIT);
+  const query =
+    `external_reference=${encodeURIComponent(externalReference)}` +
+    `&sort=date_last_updated&criteria=desc&limit=${safeLimit}`;
+
+  const doFetch = fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let response: Response;
+  try {
+    response = await doFetch(`${apiBase}/v1/payments/search?${query}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+  } catch (error) {
+    const aborted = (error as { name?: string })?.name === 'AbortError';
+    return { ok: false, reason: aborted ? 'timeout' : 'upstream_error' };
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!response.ok) return { ok: false, reason: 'upstream_error' };
+
+  let raw: unknown;
+  try {
+    raw = await response.json();
+  } catch {
+    return { ok: false, reason: 'invalid_response' };
+  }
+
+  const parsed = parseMercadoPagoPaymentSearch(raw);
+  if (!parsed.ok) return { ok: false, reason: 'invalid_response' };
+  return { ok: true, payments: parsed.payments, skipped: parsed.skipped, total: parsed.total };
 }
