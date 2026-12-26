@@ -1,6 +1,6 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-25
+Actualizado: 2026-12-26
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
@@ -6922,3 +6922,131 @@ la marca primero sin liberarla es exactamente el bug.
 4. (opcional) Checkout propio que fije `external_reference = event_id`.
 5. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 6. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+
+## HITO 73 — el dueño ve los cobros de su evento: COMPLETADO
+
+### Problema
+
+El webhook de Mercado Pago ya procesaba el pago (HITO 72) pero el libro
+`private.payments` era invisible: no había forma de que el organizador supiera
+si el cobro entró. 0025 lo había dejado privado a propósito y anotó el paso
+siguiente: "cuando la app necesite leerlos, será una migración con RLS por
+`event_id` como el resto".
+
+### Decisión
+
+- **Una sola fuente de verdad**: la tabla sigue en `private.payments`. No se
+  mueve a `public` ni se duplica. Se publica una **vista** `public.payments`.
+- **`security_invoker = true`**, no una vista definer. Una vista normal corre
+  como su dueño y saltearía RLS: la única defensa sería un `WHERE` escrito a
+  mano. Con `security_invoker` la RLS de la tabla base se evalúa como el usuario
+  que consulta. Es la diferencia exacta entre "aislado por Postgres" y "aislado
+  porque el SQL se ve bien".
+- **Política por dueño, no por miembro**: `event_id is not null and exists
+  (events e where e.id = event_id and e.owner_id = auth.uid())`. Un pago sin
+  evento enlazado no es visible para nadie (no hay a quién pertenece) y un
+  manager del evento tampoco lo ve: el dinero es del dueño.
+- **Consecuencia técnica explícita**: la vista invoker expande la tabla como el
+  invocador, así que `authenticated` necesita USAGE sobre `private` y SELECT
+  sobre `private.payments`. El USAGE no abre ningún otro objeto del esquema
+  (siguen sin privilegios) y PostgREST no expone `private`. Se documenta en la
+  migración porque es el precio real de no usar una vista definer.
+- **Solo lectura**: `revoke all` sobre la vista para `public, anon,
+  authenticated, service_role` y `grant select` solo a `authenticated`. Los
+  pagos los sigue escribiendo únicamente `record_payment` (security definer,
+  service_role-only).
+- **Vista angosta**: nueve columnas (`id, event_id, status, status_detail,
+  amount, currency, mp_last_updated, received_at, updated_at`). No se expone
+  `external_reference` ni `live_mode`: la app no los usa y no agregan superficie.
+- **Espejo local pull-only** (schema WatermelonDB v6 + modelo + mapping +
+  repositorio) y **panel COBROS** en el dashboard. `payments` nunca se empuja;
+  la RLS y los grants lo rechazarían.
+
+### Defecto encontrado de paso
+
+`localToRemote()` agregaba `last_write_at` (y `last_writer`) a cualquier tabla
+cuando se pasaba el reloj del push, aunque la tabla no los espeje. Para las
+pull-only eso inventaba columnas: un upsert contra la vista fallaba con `42703`
+(columna inexistente) en vez de `42501` (sin privilegio), que es la señal
+correcta. Ahora solo agrega columnas que `TABLE_COLUMNS[table]` declara.
+
+### Archivos
+
+- Nuevo: `supabase/migrations/0026_payments_owner_read.sql` (RLS + índices +
+  vista invoker + grants).
+- Nuevo: `src/payments/format.ts` (puro: etiquetas del vocabulario cerrado e
+  importe sin Intl), `src/payments/PaymentsPanel.tsx`.
+- Nuevo: `__tests__/payments.test.ts` (18), `__tests__/payments.wm.test.ts` (3,
+  pull real con LokiJS).
+- Modificados: `src/db/watermelonSchema.ts` (v6), `src/db/migrations.ts` (v6),
+  `src/db/models.ts` (`PaymentModel`), `src/db/repository.ts`
+  (`observePayments`), `src/db/database.ts`, `src/sync/mapping.ts` (tabla,
+  columnas, fechas, reloj del push), `src/sync/tableScope.ts`,
+  `src/sync/pushOrder.ts`, `app/(organizer)/dashboard.tsx`,
+  `__tests__/storage.test.ts`, los 8 `*.wm.test.ts` (registrar el modelo),
+  `package.json` (`test:logic`, `test:sync:wm`),
+  `supabase/tests/rls_isolation.mjs` (0026 + 14 aserciones nuevas),
+  `supabase/tests/rls_isolation.sql` (+3 bloques con roles reales),
+  `supabase/tests/seed.sql` (un pago por inquilino),
+  `supabase/tests/sync_two_users.mjs` (pull de pagos + push rechazado),
+  `scripts/test-rls.sh` (0026).
+
+### Verificación ejecutada
+
+- `npx jest --forceExit` → **65 suites / 1055 tests**, todo verde
+  (antes 63/1035).
+- `npm run test:logic` → **56 suites / 969 tests** (antes 55/952).
+- `npm run test:sync:wm` → **86/86** en 9 suites (antes 83/83 en 8).
+- `npm run test:rls` (PGlite, roles reales) → **209/209** (antes 196: +13).
+  Incluye: privilegios de la vista (SELECT sí, INSERT/UPDATE/DELETE no, anon
+  sin nada), columnas expuestas exactas, `security_invoker=true` en
+  `pg_class.reloptions`, una sola policy SELECT, A/B aislados, pago sin evento
+  invisible, RLS también en la tabla base, y escrituras rechazadas con 42501.
+- `npm run test:rls:pg` sobre **PostgreSQL 17 real** (clúster temporal propio,
+  `0002..0026` + `seed.sql` + `rls_isolation.sql`) → **PASS**, con los tres
+  bloques nuevos (A, B y anon).
+- `npm run test:sync:pg` → **69/69** (antes 66): A y B hacen pull solo de su
+  pago; un push de pagos falla con 42501.
+- `npm run test:lww` → 28/28. `npm run test:prune` → 22 + 20.
+- `npm run typecheck` → OK.
+
+### Control negativo
+
+`security_invoker = false` en la vista (todo lo demás igual) → `test:rls` baja a
+**204/209**: fallan 5 aserciones y, entre ellas, A ve los pagos de B y el pago
+sin evento (`700100200300,700100200301,700100200302,700100200310`). Restaurado
+y verde otra vez. Es la prueba de que la suite detecta la fuga que la vista
+definer habría introducido.
+
+### Límites honestos
+
+- **No hay verificación en dispositivo**: el panel y el pull están probados con
+  LokiJS y PGlite, no en un dev build. La migración local v5→v6 se valida de
+  forma estática (la suite compara el paso `create_table` con el esquema), no
+  abriendo una base vieja en un teléfono.
+- **El dinero no se cifra en reposo** en el espejo local (igual que
+  `budget_items.amount`): `fieldCrypto` sella PII, no importes, y cifrar un
+  número rompería orden y sumas.
+- **`authenticated` tiene USAGE sobre `private`** por la vista invoker. Ningún
+  otro objeto del esquema gana privilegios, pero es una superficie mayor que
+  "esquema inalcanzable"; queda documentado y cubierto por tests.
+- **Sin UI de detalle ni paginación**: el panel muestra hasta 50 cobros del
+  evento, sin filtros ni total cobrado.
+- Sigue sin haber **entrega real de Mercado Pago** en este sandbox (el pago se
+  inserta con `record_payment` en las pruebas).
+- RLS limita a eventos propios: un manager no ve cobros. Si el producto necesita
+  que un planner los vea, es una decisión de permisos aparte (y no se tomó).
+
+### Pendientes (actualizados, en orden)
+
+1. Supabase staging: aplicar `0003..0026`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links, migración local v5→v6, panel COBROS).
+3. Una entrega real de Mercado Pago contra el webhook, con el token y el secreto
+   del panel; comprobar que el cobro aparece en el panel del evento.
+4. (opcional) Checkout propio que fije `external_reference = event_id`.
+5. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+6. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+7. (opcional) Total cobrado / filtros por estado en el panel de cobros.

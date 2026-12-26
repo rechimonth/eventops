@@ -8,6 +8,7 @@ import { LiveMembersPanel } from '../../src/live/LiveMembersPanel';
 import { LiveAIPanel } from '../../src/live/LiveAIPanel';
 import { QrCheckin } from '../../src/providers/QrCheckin';
 import { AuditList } from '../../src/audit/AuditList';
+import { PaymentsPanel } from '../../src/payments/PaymentsPanel';
 import { GanttChart } from '../../src/components/GanttChart';
 import { BudgetBoard } from '../../src/components/BudgetBoard';
 import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
@@ -915,6 +916,10 @@ function DashboardLive() {
           <LiveMembersPanel key={`members:${eventId}`} />
           <LiveAIPanel key={`ai:${eventId}`} />
           <QrCheckin key={`qr:${eventId}`} eventId={eventId} />
+          <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>
+            COBROS
+          </Text>
+          <PaymentsPanel key={`payments:${eventId}`} eventId={eventId} />
           <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>
             AUDITORÍA
           </Text>

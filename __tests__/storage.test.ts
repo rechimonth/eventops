@@ -39,8 +39,8 @@ describe('espejo local del esquema remoto', () => {
 
   const writableTables = SYNC_TABLES.filter((table) => !isPullOnlyTable(table));
 
-  test('v5 y migraciones cubren la actualización desde v3', () => {
-    expect(schema.version).toBe(5);
+  test('v6 y migraciones cubren la actualización desde v3', () => {
+    expect(schema.version).toBe(6);
     expect(migrations.maxVersion).toBe(schema.version);
     expect(migrations.minVersion).toBe(3);
   });
@@ -62,5 +62,17 @@ describe('espejo local del esquema remoto', () => {
 
   test('events incluye owner_id (raíz de propiedad)', () => {
     expect(columnsOf('events')).toContain('owner_id');
+  });
+
+  test('la migración v6 crea el espejo de pagos con las mismas columnas', () => {
+    type Step = { type: string; schema?: { name: string; columnArray: { name: string }[] } };
+    const spec = migrations as unknown as {
+      sortedMigrations: { toVersion: number; steps: Step[] }[];
+    };
+    const step = spec.sortedMigrations.find((m) => m.toVersion === 6)!.steps.find(
+      (s) => s.type === 'create_table',
+    );
+    expect(step?.schema?.name).toBe('payments');
+    expect(step?.schema?.columnArray.map((c) => c.name)).toEqual(columnsOf('payments'));
   });
 });

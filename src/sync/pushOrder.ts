@@ -27,6 +27,8 @@ export const TABLE_DEPENDENCIES: Record<SyncTable, readonly SyncTable[]> = {
   timeline_nodes: ['events', 'providers'],
   // Pull-only: nunca se empuja (ver tableScope). Sin dependencias.
   audit_logs: [],
+  // Pull-only: cobros escritos por el webhook de Mercado Pago (0026).
+  payments: [],
 };
 
 /**

@@ -3,6 +3,7 @@ import LokiJSAdapter from '@nozbe/watermelondb/adapters/lokijs';
 import { schema } from '../src/db/watermelonSchema';
 import {
   AuditLogModel,
+  PaymentModel,
   BudgetItemModel,
   EventModel,
   GuestModel,
@@ -29,6 +30,7 @@ function makeDb(): Database {
       BudgetItemModel,
       TimelineNodeModel,
       AuditLogModel,
+      PaymentModel,
     ],
   });
 }

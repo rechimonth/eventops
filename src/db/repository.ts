@@ -10,6 +10,7 @@ import {
   BudgetItemModel,
   EventModel,
   GuestModel,
+  PaymentModel,
   ProviderModel,
   TimelineNodeModel,
 } from './models';
@@ -77,6 +78,23 @@ export function observeAuditLogs(
   return db
     .get<AuditLogModel>('audit_logs')
     .query(Q.where('event_id', eventId), Q.sortBy('updated_at', Q.desc), Q.take(capped))
+    .observe();
+}
+
+/**
+ * HITO 73: cobros del evento, más recientes primero. Los llena el pull desde la
+ * vista `public.payments` (pull-only) y RLS ya limita a los eventos del dueño.
+ * Acá solo se lee.
+ */
+export function observePayments(
+  db: Database,
+  eventId: string,
+  limit = 50,
+): Observable<PaymentModel[]> {
+  const capped = Math.max(1, Math.min(Math.floor(limit) || 50, 200));
+  return db
+    .get<PaymentModel>('payments')
+    .query(Q.where('event_id', eventId), Q.sortBy('received_at', Q.desc), Q.take(capped))
     .observe();
 }
 

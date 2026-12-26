@@ -12,6 +12,7 @@ import {
   BudgetItemModel,
   TimelineNodeModel,
   AuditLogModel,
+  PaymentModel,
 } from './models';
 
 const DB_NAME = 'eventops';
@@ -76,5 +77,6 @@ export const database = new Database({
     BudgetItemModel,
     TimelineNodeModel,
     AuditLogModel,
+    PaymentModel,
   ],
 });

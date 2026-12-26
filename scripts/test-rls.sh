@@ -92,6 +92,7 @@ admin_psql "$DB_NAME" -f supabase/migrations/0022_audit_invite_rotation.sql >/de
 admin_psql "$DB_NAME" -f supabase/migrations/0023_prune_job_observability.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0024_webhook_delivery_dedupe.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0025_payments_ledger.sql >/dev/null
+admin_psql "$DB_NAME" -f supabase/migrations/0026_payments_owner_read.sql >/dev/null
 
 echo "[rls] cargando fixtures (2 inquilinos)"
 admin_psql "$DB_NAME" -f supabase/tests/seed.sql >/dev/null

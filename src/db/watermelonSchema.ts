@@ -7,8 +7,9 @@ import { appSchema, tableSchema } from '@nozbe/watermelondb';
 // v4: se agregaron is_deleted, last_write_at, last_writer, owner_id y
 // timestamps que faltaban (ver src/db/migrations.ts).
 // v5: audit_logs (pull-only: la escribe el trigger en Postgres, nunca la app).
+// v6: payments (pull-only: los escribe el webhook en Postgres, nunca la app).
 export const schema = appSchema({
-  version: 5,
+  version: 6,
   tables: [
     tableSchema({ name: 'events', columns: [
       { name: 'owner_id', type: 'string', isIndexed: true },
@@ -93,9 +94,23 @@ export const schema = appSchema({
       { name: 'created_at', type: 'number' },
       { name: 'updated_at', type: 'number' },
     ]}),
+    // Cobros: solo lectura local. Los escribe el webhook de Mercado Pago en
+    // Postgres; la app nunca los empuja. `amount` llega como number y
+    // `mp_last_updated` / `received_at` son timestamptz.
+    tableSchema({ name: 'payments', columns: [
+      { name: 'event_id', type: 'string', isIndexed: true, isOptional: true },
+      { name: 'status', type: 'string' },
+      { name: 'status_detail', type: 'string', isOptional: true },
+      { name: 'amount', type: 'number' },
+      { name: 'currency', type: 'string', isOptional: true },
+      { name: 'mp_last_updated', type: 'number' },
+      { name: 'received_at', type: 'number' },
+      { name: 'updated_at', type: 'number' },
+    ]}),
   ],
 });
 
 export const SYNC_TABLES = [
   'events', 'guests', 'providers', 'budget_items', 'timeline_nodes', 'audit_logs',
+  'payments',
 ] as const;

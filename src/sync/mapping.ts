@@ -20,11 +20,12 @@ export const SYNC_TABLES = [
   'budget_items',
   'timeline_nodes',
   'audit_logs',
+  'payments',
 ] as const;
 
 export type SyncTable = (typeof SYNC_TABLES)[number];
 
-// Columnas por tabla: exactamente las del esquema local (schema v5).
+// Columnas por tabla: exactamente las del esquema local (schema v6).
 export const TABLE_COLUMNS: Record<SyncTable, readonly string[]> = {
   events: [
     'id', 'owner_id', 'name', 'event_date', 'venue', 'venue_lat', 'venue_lng',
@@ -54,6 +55,12 @@ export const TABLE_COLUMNS: Record<SyncTable, readonly string[]> = {
     'id', 'event_id', 'actor', 'action', 'entity', 'entity_id', 'diff',
     'created_at', 'updated_at',
   ],
+  // Pull-only: espejo de la vista public.payments (0026). Sin is_deleted ni
+  // last_write_at: los cobros no se editan ni se borran desde la app.
+  payments: [
+    'id', 'event_id', 'status', 'status_detail', 'amount', 'currency',
+    'mp_last_updated', 'received_at', 'updated_at',
+  ],
 };
 
 // Columnas timestamptz en Supabase que localmente son epoch ms (number).
@@ -65,6 +72,8 @@ export const DATE_COLUMNS: ReadonlySet<string> = new Set([
   'created_at',
   'updated_at',
   'last_write_at',
+  'mp_last_updated',
+  'received_at',
 ]);
 
 // Columnas numéricas que no son fechas (numeric/int/double).
@@ -168,16 +177,21 @@ export function localToRemote(table: SyncTable, row: RawRow, clock: PushClock = 
       out[column] = coerce(column, plain[column]);
     }
   }
-  if (clock.now) {
+  // Solo se agregan columnas que la tabla realmente espeja: las pull-only
+  // (`audit_logs`, `payments`) no tienen reloj LWW ni autor de escritura, y
+  // inventarlos hacía que un upsert contra su vista fallara por columna
+  // inexistente en vez de por falta de privilegio.
+  const columns = TABLE_COLUMNS[table];
+  if (clock.now && columns.includes('updated_at')) {
     out.updated_at = clock.now;
     // `last_write_at` es el reloj de EDICIÓN (LWW), no el de push: se conserva
     // el que puso el repositorio al escribir. Pisarlo con el reloj del push
     // hacía que una edición offline vieja ganara por sincronizar más tarde.
-    if (out.last_write_at === undefined || out.last_write_at === null) {
+    if (columns.includes('last_write_at') && (out.last_write_at === undefined || out.last_write_at === null)) {
       out.last_write_at = clock.now;
     }
   }
-  if (clock.writer !== undefined) out.last_writer = clock.writer;
+  if (clock.writer !== undefined && columns.includes('last_writer')) out.last_writer = clock.writer;
   return out;
 }
 

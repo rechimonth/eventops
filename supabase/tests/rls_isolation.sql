@@ -782,6 +782,63 @@ begin
   raise notice 'HITO 58: sin borrado físico de datos de evento OK';
 end $$;
 
+-- ===========================================================================
+-- HITO 73: el dueño lee los pagos de su evento (vista public.payments, 0026)
+-- ===========================================================================
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"11111111-1111-1111-1111-111111111111","role":"authenticated"}';
+
+do $$
+declare n int;
+begin
+  select count(*) into n from public.payments;
+  if n <> 1 then raise exception 'A: esperaba 1 pago propio en public.payments, vio %', n; end if;
+
+  select count(*) into n from public.payments where id = '922222222222';
+  if n <> 0 then raise exception 'A: fuga del pago de B por la vista'; end if;
+
+  select count(*) into n from private.payments where mp_payment_id = '922222222222';
+  if n <> 0 then raise exception 'A: fuga del pago de B en la tabla base'; end if;
+
+  -- Sin privilegio de escritura: la vista es de solo lectura.
+  begin
+    update public.payments set status = 'approved' where id = '911111111111';
+    raise exception 'A: pudo actualizar un pago';
+  exception when insufficient_privilege then null;
+  end;
+
+  raise notice 'HITO 73: A lee solo sus pagos OK';
+end $$;
+
+set local request.jwt.claims = '{"sub":"22222222-2222-2222-2222-222222222222","role":"authenticated"}';
+
+do $$
+declare n int;
+begin
+  select count(*) into n from public.payments;
+  if n <> 1 then raise exception 'B: esperaba 1 pago propio, vio %', n; end if;
+
+  select count(*) into n from public.payments where id = '911111111111';
+  if n <> 0 then raise exception 'B: fuga del pago de A por la vista'; end if;
+
+  raise notice 'HITO 73: B lee solo sus pagos OK';
+end $$;
+
+set local role anon;
+set local request.jwt.claims = '';
+
+do $$
+begin
+  begin
+    perform 1 from public.payments;
+    raise exception 'anon: pudo leer public.payments';
+  exception when insufficient_privilege then null;
+  end;
+  raise notice 'HITO 73: anon no lee pagos OK';
+end $$;
+
+reset role;
+
 rollback;
 
 \echo 'RLS isolation suite: PASS'

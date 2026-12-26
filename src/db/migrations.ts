@@ -82,5 +82,24 @@ export const migrations = schemaMigrations({
         }),
       ],
     },
+    {
+      // HITO 73: espejo local de los cobros (pull-only).
+      toVersion: 6,
+      steps: [
+        createTable({
+          name: 'payments',
+          columns: [
+            { name: 'event_id', type: 'string', isIndexed: true, isOptional: true },
+            { name: 'status', type: 'string' },
+            { name: 'status_detail', type: 'string', isOptional: true },
+            { name: 'amount', type: 'number' },
+            { name: 'currency', type: 'string', isOptional: true },
+            { name: 'mp_last_updated', type: 'number' },
+            { name: 'received_at', type: 'number' },
+            { name: 'updated_at', type: 'number' },
+          ],
+        }),
+      ],
+    },
   ],
 });

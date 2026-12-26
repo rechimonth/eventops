@@ -5,6 +5,7 @@ import { filter } from 'rxjs/operators';
 import { schema } from '../src/db/watermelonSchema';
 import {
   AuditLogModel,
+  PaymentModel,
   BudgetItemModel,
   EventModel,
   GuestModel,
@@ -35,6 +36,7 @@ function makeDb(): Database {
       BudgetItemModel,
       TimelineNodeModel,
       AuditLogModel,
+      PaymentModel,
     ],
   });
 }

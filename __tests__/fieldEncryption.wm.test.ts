@@ -4,6 +4,7 @@ import { synchronize } from '@nozbe/watermelondb/sync';
 import { schema, SYNC_TABLES } from '../src/db/watermelonSchema';
 import {
   AuditLogModel,
+  PaymentModel,
   BudgetItemModel,
   EventModel,
   GuestModel,
@@ -49,6 +50,7 @@ function makeDb(): Database {
       BudgetItemModel,
       TimelineNodeModel,
       AuditLogModel,
+      PaymentModel,
     ],
   });
 }

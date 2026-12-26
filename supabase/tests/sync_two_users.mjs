@@ -142,6 +142,8 @@ await db.exec(readSql('supabase/migrations/0022_audit_invite_rotation.sql'));
 await db.exec(readSql('supabase/migrations/0023_prune_job_observability.sql'));
 await db.exec(readSql('supabase/migrations/0024_webhook_delivery_dedupe.sql'));
 await db.exec(readSql('supabase/migrations/0025_payments_ledger.sql'));
+// HITO 73: lectura de pagos por el dueño (vista + RLS).
+await db.exec(readSql('supabase/migrations/0026_payments_owner_read.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
@@ -354,6 +356,16 @@ function localGuest(id, eventId, fullName, iso, overrides = {}) {
 
 const ids = (list) => list.map((r) => r.id).sort();
 
+// HITO 73: un pago por inquilino en el libro privado. La app los lee por la
+// vista `public.payments` (security_invoker + RLS).
+await db.query(
+  `insert into private.payments
+     (mp_payment_id, event_id, status, amount, currency, mp_last_updated, received_at, updated_at)
+   values ('900000000001', $1, 'approved', 100, 'ARS', $3, $3, $3),
+          ('900000000002', $2, 'pending', 200, 'ARS', $3, $3, $3)`,
+  [evA, evB, T0],
+);
+
 // ---- Pull isolation --------------------------------------------------------
 const pullA = await pushPull(pgClient(A), 'guests', [], {});
 ok(ids(pullA.pulled).join() === gA, 'A pulls only its own guest');
@@ -364,6 +376,28 @@ ok(ids(pullB.pulled).join() === gB, 'B pulls only its own guest');
 
 const eventsA = await pushPull(pgClient(A), 'events', [], {});
 ok(ids(eventsA.pulled).join() === evA, 'A pulls only its own events');
+
+// HITO 73: el pull de pagos también queda acotado por RLS (vista 0026).
+const payA = await pushPull(pgClient(A), 'payments', [], {});
+ok(ids(payA.pulled).join() === '900000000001', 'A pulls only its own payment');
+const payB = await pushPull(pgClient(B), 'payments', [], {});
+ok(ids(payB.pulled).join() === '900000000002', 'B pulls only its own payment');
+
+// La app nunca empuja pagos; si lo intentara, no tiene privilegio (42501).
+const pushPaymentError = await (async () => {
+  try {
+    await pushPull(
+      pgClient(A),
+      'payments',
+      [{ id: '900000000009', event_id: evA, status: 'approved', amount: 1, mp_last_updated: ms(T0), received_at: ms(T0), updated_at: ms(T0), last_write_at: ms(T0) }],
+      { now: T0, writer: A },
+    );
+    return null;
+  } catch (error) {
+    return error?.code ?? error?.message ?? 'unknown';
+  }
+})();
+ok(pushPaymentError === '42501', `HITO 73: a client cannot push payments (got ${pushPaymentError})`);
 
 // ---- A can push into its own tenant ---------------------------------------
 const newGuest = randomUUID();

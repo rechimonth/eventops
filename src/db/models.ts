@@ -101,3 +101,18 @@ export class AuditLogModel extends Model {
   @readonly @date('created_at') createdAt!: Date;
   @readonly @date('updated_at') updatedAt!: Date;
 }
+
+// Cobros de Mercado Pago: pull-only (los escribe el webhook, nunca la app).
+// `mpLastUpdated` se conserva en ms porque es el reloj de Mercado Pago, no una
+// fecha de presentación.
+export class PaymentModel extends Model {
+  static table = 'payments';
+  @field('event_id') eventId?: string;
+  @field('status') status!: string;
+  @field('status_detail') statusDetail?: string;
+  @field('amount') amount!: number;
+  @field('currency') currency?: string;
+  @field('mp_last_updated') mpLastUpdated!: number;
+  @readonly @date('received_at') receivedAt!: Date;
+  @readonly @date('updated_at') updatedAt!: Date;
+}

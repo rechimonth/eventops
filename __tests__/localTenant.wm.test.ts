@@ -7,6 +7,7 @@ jest.mock('@react-native-async-storage/async-storage', () =>
 import { schema } from '../src/db/watermelonSchema';
 import {
   AuditLogModel,
+  PaymentModel,
   BudgetItemModel,
   EventModel,
   GuestModel,
@@ -42,6 +43,7 @@ function makeDb(): Database {
       BudgetItemModel,
       TimelineNodeModel,
       AuditLogModel,
+      PaymentModel,
     ],
   });
 }

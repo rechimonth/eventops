@@ -254,6 +254,8 @@ await db.exec(readSql('supabase/migrations/0023_prune_job_observability.sql'));
 // HITO 71: dedupe persistente de entregas del webhook de pagos.
 await db.exec(readSql('supabase/migrations/0024_webhook_delivery_dedupe.sql'));
 await db.exec(readSql('supabase/migrations/0025_payments_ledger.sql'));
+// HITO 73: el dueño puede leer los pagos de sus eventos (vista + RLS).
+await db.exec(readSql('supabase/migrations/0026_payments_owner_read.sql'));
 
 const legacyRates = Object.fromEntries(
   (
@@ -1210,10 +1212,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0023_prune_job_observability.sql'));
   await db.exec(readSql('supabase/migrations/0024_webhook_delivery_dedupe.sql'));
   await db.exec(readSql('supabase/migrations/0025_payments_ledger.sql'));
+  await db.exec(readSql('supabase/migrations/0026_payments_owner_read.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0025 can be applied twice (idempotent)');
+ok(idempotent, '0003..0026 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (
@@ -1731,9 +1734,17 @@ await denied(
   () => as('authenticated', A, () => rows(`select public.release_webhook_delivery($1)`, ['rid-h72-x'])),
   'HITO 72: authenticated cannot execute release_webhook_delivery',
 );
-await noAccess(
-  () => as('authenticated', A, () => rows(`select mp_payment_id from private.payments`)),
-  'HITO 72: private.payments is not readable by authenticated',
+// HITO 73: con la vista publicada, `authenticated` tiene SELECT sobre la tabla
+// base (lo exige la vista security_invoker) pero la RLS lo acota a sus eventos:
+// ve su pago y no el pago sin evento enlazado.
+const authLedger = await as('authenticated', A, () =>
+  rows(`select mp_payment_id from private.payments order by mp_payment_id`),
+);
+ok(
+  authLedger.length === 1 && authLedger[0].mp_payment_id === PAY_ID,
+  `HITO 73: authenticated only sees its own payments in the private ledger (got ${authLedger
+    .map((r) => r.mp_payment_id)
+    .join(',')})`,
 );
 await noAccess(
   () => as('anon', null, () => rows(`select mp_payment_id from private.payments`)),
@@ -1752,6 +1763,119 @@ const reclaimed = await as('service_role', null, async () =>
 ok(
   claimed === true && reclaimed === true,
   'HITO 72: releasing a delivery lets the same request-id be processed again',
+);
+
+// ==========================================================================
+// HITO 73: el dueño lee los pagos de su evento (vista public.payments, 0026)
+// ==========================================================================
+// La tabla sigue en `private` (una sola fuente de verdad) y se publica una
+// vista `security_invoker`: la RLS de la tabla base decide las filas. Se
+// verifican privilegios, columnas expuestas y aislamiento real entre A y B.
+const PAY_B = '700100200310';
+await recordPayment([PAY_B, 'pending', 250, null, 'ARS', evB1, true, T2]);
+
+const viewPrivs = (
+  await rows(
+    `select
+       has_table_privilege('authenticated', 'public.payments', 'SELECT') as auth_sel,
+       has_table_privilege('authenticated', 'public.payments', 'INSERT') as auth_ins,
+       has_table_privilege('authenticated', 'public.payments', 'UPDATE') as auth_upd,
+       has_table_privilege('authenticated', 'public.payments', 'DELETE') as auth_del,
+       has_table_privilege('anon', 'public.payments', 'SELECT') as anon_sel`,
+  )
+)[0];
+ok(
+  viewPrivs.auth_sel === true &&
+    viewPrivs.auth_ins === false &&
+    viewPrivs.auth_upd === false &&
+    viewPrivs.auth_del === false,
+  'HITO 73: authenticated has SELECT and no write privilege on public.payments',
+);
+ok(viewPrivs.anon_sel === false, 'HITO 73: anon has no privilege on public.payments');
+
+const viewColumns = (
+  await rows(
+    `select column_name from information_schema.columns
+      where table_schema = 'public' and table_name = 'payments'
+      order by ordinal_position`,
+  )
+).map((r) => r.column_name);
+ok(
+  viewColumns.join(',') ===
+    'id,event_id,status,status_detail,amount,currency,mp_last_updated,received_at,updated_at',
+  `HITO 73: the view exposes only the app columns (got ${viewColumns.join(',')})`,
+);
+
+const viewOptions = (
+  await rows(
+    `select c.reloptions from pg_class c
+       join pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = 'public' and c.relname = 'payments'`,
+  )
+)[0]?.reloptions ?? [];
+ok(
+  viewOptions.includes('security_invoker=true'),
+  `HITO 73: the view runs with the caller's privileges (got ${viewOptions.join(',')})`,
+);
+
+const payPolicy = await rows(
+  `select cmd from pg_policies
+    where schemaname = 'private' and tablename = 'payments' and policyname = 'payments_owner_select'`,
+);
+ok(
+  payPolicy.length === 1 && payPolicy[0].cmd === 'SELECT',
+  'HITO 73: the ledger has exactly one owner-only SELECT policy',
+);
+
+const viewA = await as('authenticated', A, () =>
+  rows(`select id, event_id from public.payments order by id`),
+);
+ok(
+  viewA.length === 1 && viewA[0].id === PAY_ID && viewA[0].event_id === evA1,
+  `HITO 73: owner A sees only its own payment (got ${viewA.map((r) => r.id).join(',')})`,
+);
+ok(
+  !viewA.some((r) => r.id === PAY_B) && !viewA.some((r) => r.id === '700100200302'),
+  'HITO 73: A sees neither B\'s payment nor the payment with no event',
+);
+
+const viewB = await as('authenticated', B, () => rows(`select id from public.payments`));
+ok(
+  viewB.length === 1 && viewB[0].id === PAY_B,
+  `HITO 73: owner B sees only its own payment (got ${viewB.map((r) => r.id).join(',')})`,
+);
+
+const crossView = await as('authenticated', A, () =>
+  rows(`select id from public.payments where id = $1`, [PAY_B]),
+);
+ok(crossView.length === 0, "HITO 73: A cannot read B's payment by id");
+
+await denied(
+  () =>
+    as('authenticated', A, () =>
+      rows(`update public.payments set status = 'approved' where id = $1`, [PAY_ID]),
+    ),
+  'HITO 73: authenticated cannot update payments',
+);
+await denied(
+  () =>
+    as('authenticated', A, () =>
+      rows(
+        `insert into public.payments
+           (id, event_id, status, amount, mp_last_updated, received_at, updated_at)
+         values ('999', $1, 'approved', 1, now(), now(), now())`,
+        [evA1],
+      ),
+    ),
+  'HITO 73: authenticated cannot insert payments',
+);
+await denied(
+  () => as('authenticated', A, () => rows(`delete from public.payments where id = $1`, [PAY_ID])),
+  'HITO 73: authenticated cannot delete payments',
+);
+await denied(
+  () => as('anon', null, () => rows(`select id from public.payments`)),
+  'HITO 73: anon cannot read the payments view',
 );
 
 await db.close();

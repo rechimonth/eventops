@@ -16,6 +16,16 @@ values
   ('a1000000-0000-0000-0000-000000000001', 'a0000000-0000-0000-0000-000000000001', 'A Guest', 'pending'),
   ('b1000000-0000-0000-0000-000000000001', 'b0000000-0000-0000-0000-000000000001', 'B Guest', 'pending');
 
+-- HITO 73: un pago por inquilino en el libro privado. La app los lee por la
+-- vista public.payments; acá se insertan como superusuario (bypass de setup).
+insert into private.payments
+  (mp_payment_id, event_id, status, amount, currency, mp_last_updated, received_at, updated_at)
+values
+  ('911111111111', 'a0000000-0000-0000-0000-000000000001', 'approved', 1000.00, 'ARS',
+   '2027-01-01T18:00:00Z', '2027-01-01T18:00:00Z', '2027-01-01T18:00:00Z'),
+  ('922222222222', 'b0000000-0000-0000-0000-000000000001', 'pending', 2000.00, 'ARS',
+   '2027-03-01T18:00:00Z', '2027-03-01T18:00:00Z', '2027-03-01T18:00:00Z');
+
 insert into public.providers (id, event_id, category, name, qr_token, status)
 values
   ('a2000000-0000-0000-0000-000000000001', 'a0000000-0000-0000-0000-000000000001', 'catering', 'A Catering', 'qr-a1', 'confirmed'),
