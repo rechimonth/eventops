@@ -2,7 +2,14 @@ import express, { Request, Response, NextFunction } from 'express';
 import { createClient } from '@supabase/supabase-js';
 import { createHmac } from 'node:crypto';
 import { buildAppleAppSiteAssociation, buildAssetLinks, type AppLinkAssets } from './appLinks';
-import { fetchMercadoPagoPayment, isRetryablePaymentFailure, type FetchPaymentResult } from './mercadopagoClient';
+import {
+  createMercadoPagoPreference,
+  fetchMercadoPagoPayment,
+  isRetryablePaymentFailure,
+  type CreatePreferenceResult,
+  type FetchPaymentResult,
+} from './mercadopagoClient';
+import { buildPreferencePayload, DEFAULT_PREFERENCE_TITLE } from './mercadopagoPreference';
 import {
   parsePaymentNotification,
   toRecordPaymentArgs,
@@ -79,6 +86,14 @@ export interface AppDeps {
   fetchPayment?(paymentId: string): Promise<FetchPaymentResult>;
   /** Persiste el pago en `private.payments` vía `record_payment` (HITO 72). */
   recordPayment?(payment: NormalisedPayment): Promise<boolean>;
+  /** Access token de Mercado Pago para crear preferencias de checkout (HITO 75). */
+  mercadopagoAccessToken?: string;
+  /** URL https pública a la que Mercado Pago notifica los pagos (HITO 75). */
+  mercadopagoNotificationUrl?: string;
+  /** URL https de retorno tras pagar (HITO 75). */
+  mercadopagoBackUrl?: string;
+  /** Crea la preferencia de checkout (HITO 75), inyectable para pruebas. */
+  createPreference?(payload: unknown): Promise<CreatePreferenceResult>;
   /** LLM inyectable (Groq por defecto). */
   llm?(prompt: string, input: string): Promise<string>;
   fetchImpl?: typeof fetch;
@@ -169,6 +184,14 @@ export function createApp(deps: AppDeps): express.Express {
   const createServiceClient = deps.createServiceClient ?? defaultCreateServiceClient(deps);
   const llm = deps.llm ?? defaultLlm(deps);
   const doFetch = deps.fetchImpl ?? fetch;
+  const createPreference =
+    deps.createPreference ??
+    ((payload: unknown): Promise<CreatePreferenceResult> =>
+      createMercadoPagoPreference({
+        payload,
+        accessToken: deps.mercadopagoAccessToken,
+        fetchImpl: doFetch,
+      }));
   const limitSecret = deps.rateLimitSecret || deps.supabaseServiceKey;
 
   let cachedServiceClient: SupabaseLike | undefined;
@@ -505,6 +528,59 @@ export function createApp(deps: AppDeps): express.Express {
       if (typeof data !== 'boolean') throw new Error('PAYMENT_STORAGE_RESPONSE_INVALID');
       return data;
     });
+
+  // HITO 75: checkout propio del organizador. Crea una preferencia de Mercado
+  // Pago con `external_reference = event_id`, para que el pago que llegue luego
+  // por webhook (HITO 72) se enlace solo al evento correcto.
+  //
+  // Autorización: JWT del usuario + RLS. La pertenencia se comprueba con el
+  // cliente del usuario (anon + su JWT): si el evento no es visible, RLS no
+  // devuelve la fila y se responde 403. Nunca se usa service_role aquí.
+  app.post('/payments/checkout', limiter('checkout', 20), requireUser, async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const eventId = typeof body.eventId === 'string' ? body.eventId : '';
+    const rawTitle = typeof body.title === 'string' ? body.title : '';
+    const built = buildPreferencePayload({
+      eventId,
+      title: rawTitle.trim() ? rawTitle : DEFAULT_PREFERENCE_TITLE,
+      amount: body.amount,
+      currency: typeof body.currency === 'string' ? body.currency : '',
+      notificationUrl: deps.mercadopagoNotificationUrl,
+      backUrl: deps.mercadopagoBackUrl,
+    });
+    if (!built.ok) return void res.status(400).json({ ok: false, error: built.reason });
+
+    try {
+      const userClient = createUserClient(res.locals.token);
+      const { data: event, error } = await userClient
+        .from('events')
+        .select('id')
+        .eq('id', eventId)
+        .maybeSingle();
+      if (error) return void res.status(500).json({ ok: false, error: 'internal' });
+      if (!event) return void res.status(403).json({ ok: false, error: 'forbidden' });
+
+      const created = await createPreference(built.payload);
+      if (!created.ok) {
+        // `missing_token` es configuración del servidor (no del request): 503
+        // para que un reintento tras arreglar el token funcione. El resto es
+        // fallo del upstream → 502. No se filtra el motivo crudo al cliente.
+        console.warn('[payments/checkout] no se pudo crear la preferencia:', created.reason);
+        return void res
+          .status(created.reason === 'missing_token' ? 503 : 502)
+          .json({ ok: false, error: 'checkout_unavailable' });
+      }
+
+      return void res.status(201).json({
+        ok: true,
+        preferenceId: created.preferenceId,
+        initPoint: created.initPoint,
+        sandboxInitPoint: created.sandboxInitPoint,
+      });
+    } catch {
+      return void res.status(500).json({ ok: false, error: 'internal' });
+    }
+  });
 
   app.post('/webhooks/mercadopago', async (req: Request, res: Response) => {
     const dataId = (req.query['data.id'] ?? req.query.data_id ?? req.query.id) as

@@ -85,3 +85,98 @@ export async function fetchMercadoPagoPayment({
   if (!parsed.ok) return { ok: false, reason: 'invalid_response' };
   return { ok: true, payment: parsed.payment };
 }
+
+// ── HITO 75: crear una preferencia de checkout ───────────────────────────
+//
+// Misma disciplina que la lectura de pagos: sin SDK, token por `Authorization`,
+// timeout propio y un resultado que distingue "mal configurado" (sin token) de
+// "no pude crear la preferencia" (transitorio → 502/503 en la ruta). El token
+// nunca se registra ni se devuelve.
+
+export type CreatePreferenceFailureReason =
+  | 'missing_token'
+  | 'upstream_error'
+  | 'invalid_response'
+  | 'timeout';
+
+export type CreatePreferenceResult =
+  | { ok: true; preferenceId: string; initPoint: string; sandboxInitPoint: string | null }
+  | { ok: false; reason: CreatePreferenceFailureReason };
+
+export interface CreatePreferenceInput {
+  payload: unknown;
+  accessToken?: string | null;
+  fetchImpl?: typeof fetch;
+  apiBase?: string;
+  timeoutMs?: number;
+}
+
+const asId = (value: unknown): string | null => {
+  if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return null;
+};
+
+/**
+ * Llama a `POST /checkout/preferences`. Devuelve `id` e `init_point`; un
+ * `init_point` ausente se trata como respuesta inválida (la app no tendría a
+ * dónde mandar al invitado).
+ */
+export async function createMercadoPagoPreference({
+  payload,
+  accessToken,
+  fetchImpl,
+  apiBase = MERCADOPAGO_API_BASE,
+  timeoutMs = 10000,
+}: CreatePreferenceInput): Promise<CreatePreferenceResult> {
+  const token = accessToken?.trim();
+  if (!token) return { ok: false, reason: 'missing_token' };
+
+  const doFetch = fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let response: Response;
+  try {
+    response = await doFetch(`${apiBase}/checkout/preferences`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload ?? {}),
+      signal: controller.signal,
+    });
+  } catch (error) {
+    const aborted = (error as { name?: string })?.name === 'AbortError';
+    return { ok: false, reason: aborted ? 'timeout' : 'upstream_error' };
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!response.ok) return { ok: false, reason: 'upstream_error' };
+
+  let raw: unknown;
+  try {
+    raw = await response.json();
+  } catch {
+    return { ok: false, reason: 'invalid_response' };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, reason: 'invalid_response' };
+  }
+
+  const body = raw as Record<string, unknown>;
+  const preferenceId = asId(body.id);
+  const initPoint = typeof body.init_point === 'string' ? body.init_point.trim() : '';
+  if (!preferenceId || !initPoint) return { ok: false, reason: 'invalid_response' };
+
+  const sandbox = typeof body.sandbox_init_point === 'string' ? body.sandbox_init_point.trim() : '';
+  return {
+    ok: true,
+    preferenceId,
+    initPoint,
+    sandboxInitPoint: sandbox || null,
+  };
+}

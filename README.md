@@ -143,6 +143,32 @@ la pantalla de RSVP en vez de en el navegador (`src/live/appLinks.ts`,
   `INVITE_BASE_URL`. Si falta un dato o no tiene formato válido, responde **404**:
   nunca se publica un documento con relleno.
 
+## Cobros con Mercado Pago (organizador)
+
+El organizador genera un cobro para su evento con `POST /payments/checkout`
+(JWT del usuario). El backend comprueba la pertenencia con el cliente del usuario
+(RLS, nunca `service_role`), crea una preferencia de Mercado Pago con
+`external_reference = event_id` y devuelve `initPoint` (checkout) y
+`sandboxInitPoint`. Cuando el invitado paga, Mercado Pago notifica
+`POST /webhooks/mercadopago`; el pago queda enlazado a ese evento por
+`external_reference` y aparece en el panel de COBROS del dueño.
+
+Cuerpo: `{ eventId, amount, currency, title? }` (`amount` > 0, `currency` ISO
+4217, `title` opcional). Respuestas: `201` con `preferenceId`/`initPoint`,
+`400` por cuerpo inválido, `403` si el evento no es del usuario, `502` si
+Mercado Pago falla y `503` si falta configuración.
+
+Variables de entorno del backend:
+
+- `MERCADOPAGO_ACCESS_TOKEN` — token de la cuenta que cobra. Sin él, el
+  endpoint responde `503` (no inventa preferencias).
+- `MERCADOPAGO_NOTIFICATION_URL` — URL https pública del webhook. Sin ella el
+  pago se crea pero Mercado Pago no avisa (se usa el webhook de la cuenta).
+- `MERCADOPAGO_BACK_URL` — URL https de retorno para el invitado tras pagar
+  (opcional; activa `auto_return = approved`).
+- `MERCADOPAGO_WEBHOOK_SECRET` — secreto de firma del panel (ya requerido por
+  el webhook, HITO 70).
+
 ## Módulos
 
 | Módulo | Qué hace |

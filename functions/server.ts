@@ -9,6 +9,7 @@ const {
   GROQ_API_KEY, GROQ_MODEL, LANDING_ORIGIN, PORT,
   RATE_LIMIT_SECRET, TRUST_PROXY_HOPS,
   APPLE_TEAM_ID, APPLE_BUNDLE_ID, ANDROID_PACKAGE, ANDROID_CERT_SHA256, INVITE_BASE_URL,
+  MERCADOPAGO_ACCESS_TOKEN, MERCADOPAGO_NOTIFICATION_URL, MERCADOPAGO_BACK_URL,
 } = process.env;
 
 for (const [k, v] of Object.entries({ SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_ANON_KEY })) {
@@ -37,6 +38,9 @@ const app = createApp({
   rateLimitSecret: RATE_LIMIT_SECRET,
   trustProxyHops: Number.isFinite(parsedProxyHops) && parsedProxyHops > 0 ? parsedProxyHops : 0,
   appLinks,
+  mercadopagoAccessToken: MERCADOPAGO_ACCESS_TOKEN,
+  mercadopagoNotificationUrl: MERCADOPAGO_NOTIFICATION_URL,
+  mercadopagoBackUrl: MERCADOPAGO_BACK_URL,
 });
 
 app.listen(Number(PORT ?? 8787), () => console.log('AI ops listo'));

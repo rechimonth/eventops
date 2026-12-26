@@ -7116,3 +7116,97 @@ filas reales de WatermelonDB+LokiJS suma 1250 ARS de dos aprobados).
 4. (opcional) Checkout propio que fije `external_reference = event_id`.
 5. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 6. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+
+## HITO 75 — checkout propio: el cobro nace con `external_reference = event_id`: COMPLETADO
+
+Hasta aquí el webhook (HITO 72) sólo enlazaba un pago a un evento si
+`external_reference` ya era el uuid del evento, pero **nada lo generaba**: el
+lazo de cobros no podía cerrarse solo. Este HITO agrega el checkout que el
+organizador crea para su evento, con `external_reference = event_id`, para que
+el pago que llegue por webhook se asocie al evento correcto. Code-only,
+probado sin staging ni red real.
+
+### Qué cambió
+
+- **`functions/mercadopagoPreference.ts` (nuevo, puro).**
+  `buildPreferencePayload` valida y arma el cuerpo de `POST /checkout/preferences`:
+  - `eventId` debe ser uuid (`invalid_event_id`);
+  - `amount` > 0 y ≤ techo `numeric(12,2)` (`invalid_amount`), redondeado a 2
+    decimales y aceptando número o string numérico;
+  - `currency` ISO 4217 en mayúsculas (`invalid_currency`);
+  - `title` no vacío y ≤ 200 (`invalid_title`);
+  - `notificationUrl`/`backUrl` opcionales pero, si vienen, **https**
+    (`invalid_notification_url`/`invalid_back_url`). Con `backUrl` se agregan
+    `back_urls` + `auto_return: 'approved'`.
+  El payload lleva siempre `external_reference = event_id` y un único ítem
+  (`quantity: 1`).
+- **`functions/mercadopagoClient.ts`.** Nuevo `createMercadoPagoPreference`:
+  mismo patrón que la lectura de pagos (sin SDK, `Authorization: Bearer`,
+  timeout propio). Sin token no toca la red (`missing_token`); mapea no-2xx a
+  `upstream_error`, catch a `upstream_error`/`timeout` y una respuesta sin `id`
+  o sin `init_point` a `invalid_response`. Devuelve `preferenceId`, `initPoint`
+  y `sandboxInitPoint` (o `null`).
+- **`functions/app.ts`.** Nueva ruta `POST /payments/checkout`
+  (`limiter('checkout', 20)` + `requireUser`):
+  1. valida el cuerpo con `buildPreferencePayload` → 400 con el motivo;
+  2. comprueba pertenencia con el **cliente del usuario** (`from('events')
+     .select('id').eq('id', eventId).maybeSingle()`): sin fila → 403. **Nunca
+     `service_role`**, igual que `/ai/rsvp-chase` (HITO 47);
+  3. crea la preferencia; `missing_token` → 503 (config del servidor),
+     resto → 502. No se filtra el motivo crudo al cliente.
+  `AppDeps` gana `mercadopagoAccessToken`, `mercadopagoNotificationUrl`,
+  `mercadopagoBackUrl` y `createPreference` (inyectable).
+- **`functions/server.ts`.** Pasa `MERCADOPAGO_ACCESS_TOKEN`,
+  `MERCADOPAGO_NOTIFICATION_URL`, `MERCADOPAGO_BACK_URL` desde el entorno.
+- **`README.md`.** Sección "Cobros con Mercado Pago (organizador)" con el
+  contrato del endpoint y las variables de entorno.
+- **`package.json`.** `test:logic` incluye los dos archivos nuevos (CI corre
+  `test:logic`, no `jest` completo).
+
+### Verificación ejecutada
+
+- `npx jest --forceExit` → **67 suites / 1090 tests**, todo verde
+  (antes 65/1065; +2 suites, +25 tests).
+- `npm run test:logic` → **58 suites / 1003 tests** verde.
+- `npm run test:rls` (PGlite, roles reales) → **209/209** (sin cambios; este
+  HITO no toca SQL/RLS).
+- `npm run typecheck` → OK. `node scripts/preflight-branch.mjs --self-test` →
+  9/9.
+
+Tests nuevos: `__tests__/mercadopagoPreference.test.ts` (payload válido con
+`external_reference`, redondeo, uuid/importe/moneda/título/URLs inválidos,
+`notification_url`/`back_urls`, y el cliente con fetch inyectado:
+éxito/no-2xx/fetch que lanza/abort/respuesta sin `init_point`/sin token) y
+`__tests__/checkout.test.ts` (401 sin JWT, 400 por cuerpo inválido, 403 si el
+evento no es visible sin crear preferencia, 500 si falla la consulta, 201 del
+dueño con `external_reference` y URLs, título por defecto, 502 upstream, 503
+sin token, 429 rate-limited; además afirma que **no** se instancia el cliente
+service_role).
+
+### Límites honestos
+
+- **No hay verificación en staging ni contra la API real de Mercado Pago**: el
+  cliente se prueba con `fetch` inyectado. Una entrega real sigue pendiente
+  (ver abajo).
+- **No hay botón en la app**: este HITO es la capacidad de backend. El panel de
+  COBROS sigue siendo de lectura; cablear un "Generar cobro" (pedir importe,
+  abrir `initPoint`, compartir el enlace) es trabajo de UI posterior.
+- El pago se enlaza al **evento**, no a un invitado concreto: `private.payments`
+  sólo guarda `event_id` (0025).
+
+### Pendientes (actualizados)
+
+1. Supabase staging: aplicar `0003..0026`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`, `POST
+   /payments/checkout`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links, migración local v5→v6, panel COBROS
+   con totales y filtros).
+3. Una entrega real de Mercado Pago **de punta a punta**: crear un checkout con
+   el token/secreto del panel, pagar en sandbox y comprobar que el cobro aparece
+   en el panel del evento.
+4. (siguiente, code-only) Botón "Generar cobro" en el panel + compartir el
+   `initPoint`.
+5. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+6. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
