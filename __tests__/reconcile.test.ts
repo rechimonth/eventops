@@ -41,7 +41,25 @@ describe('parseReconcileResponse', () => {
   test('200 completo devuelve los conteos', () => {
     expect(parseReconcileResponse(full)).toEqual({
       ok: true,
-      data: { found: 5, applied: 2, failed: 1, foreign: 0, skipped: 1 },
+      data: { found: 5, applied: 2, failed: 1, foreign: 0, skipped: 1, truncated: false },
+    });
+  });
+
+  test('200 con revisión incompleta (HITO 79) marca truncated', () => {
+    expect(parseReconcileResponse({ ...full, truncated: true })).toMatchObject({
+      ok: true,
+      data: { truncated: true },
+    });
+  });
+
+  test.each([
+    ['string', 'true'],
+    ['número', 1],
+    ['null', null],
+  ])('truncated %s → bad_response', (_label, value) => {
+    expect(parseReconcileResponse({ ...full, truncated: value })).toMatchObject({
+      ok: false,
+      code: 'bad_response',
     });
   });
 
@@ -80,7 +98,14 @@ describe('parseReconcileResponse', () => {
 });
 
 describe('reconcileSummaryText', () => {
-  const base: ReconcileResult = { found: 0, applied: 0, failed: 0, foreign: 0, skipped: 0 };
+  const base: ReconcileResult = {
+    found: 0,
+    applied: 0,
+    failed: 0,
+    foreign: 0,
+    skipped: 0,
+    truncated: false,
+  };
 
   test('sin pagos en Mercado Pago', () => {
     expect(reconcileSummaryText(base)).toBe('Sin pagos nuevos en Mercado Pago.');
@@ -99,7 +124,14 @@ describe('reconcileSummaryText', () => {
   });
 
   test('muestra errores, ilegibles y ajenos si existen', () => {
-    const text = reconcileSummaryText({ found: 4, applied: 1, failed: 1, foreign: 1, skipped: 1 });
+    const text = reconcileSummaryText({
+      ...base,
+      found: 4,
+      applied: 1,
+      failed: 1,
+      foreign: 1,
+      skipped: 1,
+    });
     expect(text).toContain('4 pagos revisados');
     expect(text).toContain('1 nuevo');
     expect(text).toContain('1 con error');
@@ -110,6 +142,18 @@ describe('reconcileSummaryText', () => {
   test('revisados pero ninguno nuevo no finge éxito total', () => {
     expect(reconcileSummaryText({ ...base, found: 2, applied: 0 })).toBe(
       '2 pagos revisados · 0 nuevos',
+    );
+  });
+
+  test('revisión incompleta avisa que quedaron pagos sin revisar', () => {
+    const text = reconcileSummaryText({ ...base, found: 100, applied: 100, truncated: true });
+    expect(text).toContain('100 pagos revisados');
+    expect(text).toContain('quedaron pagos sin revisar');
+  });
+
+  test('sin pagos pero incompleta tampoco se declara completa', () => {
+    expect(reconcileSummaryText({ ...base, truncated: true })).toBe(
+      'Sin pagos nuevos en Mercado Pago. · quedaron pagos sin revisar: volvé a conciliar',
     );
   });
 });

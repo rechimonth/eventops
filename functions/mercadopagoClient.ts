@@ -195,6 +195,8 @@ export async function createMercadoPagoPreference({
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_SEARCH_LIMIT = 50;
 const MAX_SEARCH_LIMIT = 100;
+/** Techo de la conciliación paginada (HITO 79): 10 páginas de 100. */
+const DEFAULT_MAX_SEARCH_PAYMENTS = 1000;
 
 export type SearchPaymentsFailureReason =
   | 'missing_token'
@@ -204,7 +206,14 @@ export type SearchPaymentsFailureReason =
   | 'timeout';
 
 export type SearchPaymentsResult =
-  | { ok: true; payments: NormalisedPayment[]; skipped: number; total: number | null }
+  | {
+      ok: true;
+      payments: NormalisedPayment[];
+      skipped: number;
+      total: number | null;
+      /** Sólo en la búsqueda paginada: quedaron páginas sin pedir. */
+      truncated?: boolean;
+    }
   | { ok: false; reason: SearchPaymentsFailureReason };
 
 export interface SearchPaymentsInput {
@@ -215,6 +224,8 @@ export interface SearchPaymentsInput {
   apiBase?: string;
   timeoutMs?: number;
   limit?: number;
+  /** Filas a saltear (HITO 79); se acota a ≥ 0. */
+  offset?: number;
 }
 
 /**
@@ -231,6 +242,7 @@ export async function searchMercadoPagoPayments({
   apiBase = MERCADOPAGO_API_BASE,
   timeoutMs = 10000,
   limit = DEFAULT_SEARCH_LIMIT,
+  offset = 0,
 }: SearchPaymentsInput): Promise<SearchPaymentsResult> {
   const token = accessToken?.trim();
   if (!token) return { ok: false, reason: 'missing_token' };
@@ -238,10 +250,13 @@ export async function searchMercadoPagoPayments({
     return { ok: false, reason: 'invalid_external_reference' };
   }
 
-  const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), MAX_SEARCH_LIMIT);
+  const safeLimit = Number.isFinite(limit)
+    ? Math.min(Math.max(1, Math.trunc(limit)), MAX_SEARCH_LIMIT)
+    : DEFAULT_SEARCH_LIMIT;
+  const safeOffset = Number.isFinite(offset) ? Math.max(0, Math.trunc(offset)) : 0;
   const query =
     `external_reference=${encodeURIComponent(externalReference)}` +
-    `&sort=date_last_updated&criteria=desc&limit=${safeLimit}`;
+    `&sort=date_last_updated&criteria=desc&limit=${safeLimit}&offset=${safeOffset}`;
 
   const doFetch = fetchImpl ?? fetch;
   const controller = new AbortController();
@@ -276,4 +291,83 @@ export async function searchMercadoPagoPayments({
   const parsed = parseMercadoPagoPaymentSearch(raw);
   if (!parsed.ok) return { ok: false, reason: 'invalid_response' };
   return { ok: true, payments: parsed.payments, skipped: parsed.skipped, total: parsed.total };
+}
+
+export interface SearchAllPaymentsInput
+  extends Omit<SearchPaymentsInput, 'limit' | 'offset'> {
+  /** Filas por página; se acota a 1..100. */
+  pageSize?: number;
+  /** Tope de pagos a recorrer; al menos una página. */
+  maxPayments?: number;
+}
+
+export type SearchAllPaymentsResult =
+  | {
+      ok: true;
+      payments: NormalisedPayment[];
+      skipped: number;
+      total: number | null;
+      /** `true` si se alcanzó `maxPayments` con páginas todavía pendientes. */
+      truncated: boolean;
+    }
+  | { ok: false; reason: SearchPaymentsFailureReason };
+
+/**
+ * Recorre `/v1/payments/search` por `offset` hasta agotar los resultados
+ * (HITO 79). Una sola página dejaba invisibles los pagos de un evento con más
+ * de 100 cobros; este barrido los trae todos hasta `maxPayments`.
+ *
+ * Cualquier fallo de cualquier página aborta el barrido completo: devolver una
+ * lista parcial haría que el panel dijera "N revisados" cuando en realidad
+ * quedaron pagos sin mirar. `record_payment` es idempotente, así que reintentar
+ * es barato.
+ *
+ * Los pagos se deduplican por `id`: la paginación ordenada por
+ * `date_last_updated` puede repetir una fila si se actualiza entre páginas.
+ */
+export async function searchAllMercadoPagoPayments({
+  pageSize = MAX_SEARCH_LIMIT,
+  maxPayments = DEFAULT_MAX_SEARCH_PAYMENTS,
+  ...input
+}: SearchAllPaymentsInput): Promise<SearchAllPaymentsResult> {
+  const size = Number.isFinite(pageSize)
+    ? Math.min(Math.max(1, Math.trunc(pageSize)), MAX_SEARCH_LIMIT)
+    : MAX_SEARCH_LIMIT;
+  const cap = Math.max(
+    size,
+    Number.isFinite(maxPayments) ? Math.trunc(maxPayments) : DEFAULT_MAX_SEARCH_PAYMENTS,
+  );
+
+  const seen = new Set<string>();
+  const payments: NormalisedPayment[] = [];
+  let skipped = 0;
+  let total: number | null = null;
+  let offset = 0;
+
+  for (;;) {
+    const page = await searchMercadoPagoPayments({ ...input, limit: size, offset });
+    if (!page.ok) return page;
+    if (page.total !== null) total = page.total;
+
+    for (const payment of page.payments) {
+      if (seen.has(payment.id)) continue;
+      seen.add(payment.id);
+      payments.push(payment);
+    }
+    skipped += page.skipped;
+    // La paginación avanza por filas crudas: un pago corrupto también ocupa
+    // lugar en la página y no contarlo volvería a pedir filas ya vistas.
+    const rows = page.payments.length + page.skipped;
+    offset += rows;
+
+    if (rows < size) {
+      return { ok: true, payments, skipped, total, truncated: false };
+    }
+    if (total !== null && offset >= total) {
+      return { ok: true, payments, skipped, total, truncated: false };
+    }
+    if (offset >= cap) {
+      return { ok: true, payments, skipped, total, truncated: true };
+    }
+  }
 }

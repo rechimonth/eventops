@@ -6,7 +6,7 @@ import {
   createMercadoPagoPreference,
   fetchMercadoPagoPayment,
   isRetryablePaymentFailure,
-  searchMercadoPagoPayments,
+  searchAllMercadoPagoPayments,
   type CreatePreferenceResult,
   type FetchPaymentResult,
   type SearchPaymentsResult,
@@ -540,7 +540,7 @@ export function createApp(deps: AppDeps): express.Express {
   const searchPayments =
     deps.searchPayments ??
     ((externalReference: string): Promise<SearchPaymentsResult> =>
-      searchMercadoPagoPayments({
+      searchAllMercadoPagoPayments({
         externalReference,
         accessToken: process.env.MERCADOPAGO_ACCESS_TOKEN,
         fetchImpl: doFetch,
@@ -662,6 +662,9 @@ export function createApp(deps: AppDeps): express.Express {
         failed,
         foreign,
         skipped: found.skipped,
+        // HITO 79: el barrido tiene un techo. Si quedaron páginas sin pedir se
+        // dice explícitamente; nunca se presenta como una revisión completa.
+        ...(found.truncated === true ? { truncated: true } : {}),
       });
     } catch {
       return void res.status(500).json({ ok: false, error: 'internal' });

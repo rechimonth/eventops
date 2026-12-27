@@ -48,11 +48,16 @@ function fakeUserClient(opts: {
   };
 }
 
-const okSearch = (payments: NormalisedPayment[], skipped = 0): SearchPaymentsResult => ({
+const okSearch = (
+  payments: NormalisedPayment[],
+  skipped = 0,
+  truncated?: boolean,
+): SearchPaymentsResult => ({
   ok: true,
   payments,
   skipped,
   total: payments.length + skipped,
+  ...(truncated ? { truncated: true } : {}),
 });
 
 interface Harness {
@@ -303,6 +308,31 @@ describe('POST /payments/reconcile', () => {
         expect(res.status).toBe(429);
         expect(res.json).toEqual({ error: 'rate_limited' });
         expect(h.searchCalls).toHaveLength(0);
+      },
+    );
+  });
+
+  it('un barrido truncado se informa, no se presenta como revisión completa', async () => {
+    await withServer(
+      {
+        event: { id: EVENT_ID },
+        searchResult: okSearch([payment('100', EVENT_ID)], 0, true),
+      },
+      async (h) => {
+        const res = await post(h.port, '/payments/reconcile', { eventId: EVENT_ID }, AUTH);
+        expect(res.status).toBe(200);
+        expect(res.json).toMatchObject({ ok: true, found: 1, applied: 1, truncated: true });
+      },
+    );
+  });
+
+  it('un barrido completo no manda `truncated`', async () => {
+    await withServer(
+      { event: { id: EVENT_ID }, searchResult: okSearch([payment('100', EVENT_ID)]) },
+      async (h) => {
+        const res = await post(h.port, '/payments/reconcile', { eventId: EVENT_ID }, AUTH);
+        expect(res.status).toBe(200);
+        expect(res.json).not.toHaveProperty('truncated');
       },
     );
   });

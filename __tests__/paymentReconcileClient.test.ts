@@ -56,13 +56,21 @@ describe('reconcileEventPayments', () => {
 
     expect(result).toEqual({
       ok: true,
-      data: { found: 5, applied: 2, failed: 1, foreign: 0, skipped: 1 },
+      data: { found: 5, applied: 2, failed: 1, foreign: 0, skipped: 1, truncated: false },
     });
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe(`${BASE}/payments/reconcile`);
     expect(calls[0].init.method).toBe('POST');
     expect((calls[0].init.headers as Record<string, string>).Authorization).toBe(`Bearer ${TOKEN}`);
     expect(JSON.parse(String(calls[0].init.body))).toEqual(BODY);
+  });
+
+  test('200 truncado: la revisión incompleta llega a la UI', async () => {
+    const { deps } = makeDeps({
+      fetch: async () => reply(200, { ...OK, truncated: true }),
+    });
+    const result = await reconcileEventPayments(deps, BODY);
+    expect(result).toMatchObject({ ok: true, data: { truncated: true } });
   });
 
   test('sin backend configurado no toca la red', async () => {

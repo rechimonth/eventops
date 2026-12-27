@@ -7454,3 +7454,90 @@ plural, visibilidad de errores/ilegibles/ajenos) y
    exitosa (disparar un pull o escribir los pagos aplicados en local).
 6. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 7. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+
+## HITO 79 — Conciliar TODOS los cobros: búsqueda paginada en Mercado Pago: COMPLETADO
+
+### Por qué
+
+El HITO 77 dejó la conciliación pidiendo **una sola página** de
+`GET /v1/payments/search` (50 por defecto, 100 como techo). Un evento con más
+cobros que eso conciliaba sólo los más recientes por `date_last_updated desc` y
+**no lo decía**: el panel mostraba "N revisados" como si el barrido hubiera
+terminado. El dinero de los pagos viejos seguía invisible.
+
+### Qué cambió
+
+- **`functions/mercadopagoClient.ts`.**
+  - `searchMercadoPagoPayments` acepta `offset` y lo manda en la query; se acota
+    a ≥ 0 y un valor no finito cae en 0. `limit` no finito ahora cae en el
+    default (antes podía viajar como `limit=NaN`).
+  - **`searchAllMercadoPagoPayments`** (nuevo barrido): pide páginas de 100
+    (configurable, acotado a 1..100) avanzando por `offset` hasta agotar
+    resultados, con tope de 1000 pagos (10 páginas).
+    - Avanza por **filas crudas** (`payments.length + skipped`): un pago
+      corrupto ocupa lugar en la página y no contarlo volvería a pedir filas ya
+      vistas (bucle/latencia).
+    - Corta cuando la página viene corta, cuando alcanzó `paging.total`, o
+      cuando llegó al tope — en este último caso devuelve `truncated: true`.
+    - Deduplica por `id`: paginar por `date_last_updated` puede repetir una fila
+      si se actualiza entre páginas.
+    - **Cualquier fallo de cualquier página aborta el barrido completo** con el
+      motivo original (`upstream_error`/`timeout`/…): una lista parcial haría
+      decir "N revisados" cuando quedaron pagos sin mirar. `record_payment` es
+      idempotente, así que reintentar es barato.
+- **`functions/app.ts`.** `POST /payments/reconcile` usa el barrido paginado por
+  defecto y agrega `truncated: true` a la respuesta **sólo** cuando el barrido
+  se cortó por tope (las respuestas completas no cambian de forma).
+- **`src/payments/reconcile.ts`.** `ReconcileResult` incorpora `truncated`;
+  `parseReconcileResponse` lo trata como opcional (`undefined` → `false`) pero
+  si viene tiene que ser booleano (`"true"` string es `bad_response`).
+  `reconcileSummaryText` agrega "quedaron pagos sin revisar: volvé a conciliar".
+- **`src/payments/PaymentsReconcile.tsx`.** El resumen se pinta en ámbar cuando
+  `truncated` en vez de verde: una revisión incompleta no es un éxito total.
+
+### Verificación ejecutada
+
+- `npm run typecheck` → OK.
+- `npx jest --forceExit` → **74 suites / 1220 tests** verde (antes 73/1195;
+  +1 suite, +25 tests).
+- `npm run test:logic` → **65 suites / 1133 tests** verde.
+- `node scripts/preflight-branch.mjs` → OK.
+- `npx jest __tests__/mercadopagoSearchPagination.test.ts` → 16/16.
+
+Tests nuevos: `__tests__/mercadopagoSearchPagination.test.ts` (offset por
+defecto/explícito/acotado; barrido de varias páginas con offsets y límites
+exactos; página corta; corte por `total`; deduplicación entre páginas; ilegibles
+acumulados y avance por filas crudas incluso con páginas sólo corruptas; fallo y
+timeout en página posterior abortan sin lista parcial; tope → `truncated`; tope
+menor que la página; acotado de `pageSize`; `pageSize` no finito). Ampliados:
+`reconcile.test.ts` (parseo de `truncated` y resumen incompleto),
+`paymentReconcileClient.test.ts` (truncado llega a la UI) y
+`paymentReconcile.test.ts` (la ruta propaga `truncated` sólo cuando aplica).
+
+### Límites honestos
+
+- **Tope de 1000 pagos por conciliación.** Un evento que lo supere recibe
+  `truncated: true` y debe volver a conciliar; no hay cursor persistente todavía.
+- **Latencia:** hasta 10 requests secuenciales a Mercado Pago (timeout 10 s cada
+  uno). En el peor caso la ruta puede tardar ~100 s; el hosting debe tolerarlo.
+- Sin llamada real a Mercado Pago en CI: el barrido se prueba con `fetch`
+  inyectado. La verificación contra sandbox sigue pendiente para staging.
+
+### Pendientes (actualizados)
+
+1. Supabase staging: aplicar `0003..0026`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`, `POST
+   /payments/checkout` y `POST /payments/reconcile` (incluido un evento con
+   >100 pagos para ver el barrido real).
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links, migración local v5→v6, panel COBROS
+   con totales, filtros, "Generar cobro" y "Conciliar cobros").
+3. Una entrega real de Mercado Pago **de punta a punta**, incluida una
+   conciliación real de un pago perdido.
+4. (opcional) Refrescar el espejo local inmediatamente tras una conciliación
+   exitosa (disparar un pull o escribir los pagos aplicados en local).
+5. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+6. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+7. (opcional) Cursor persistente para conciliar eventos con >1000 pagos sin
+   repetir el barrido completo.

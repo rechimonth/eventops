@@ -72,6 +72,8 @@ export interface ReconcileResult {
   failed: number;
   foreign: number;
   skipped: number;
+  /** HITO 79: el servidor barrió hasta su tope y quedaron pagos sin revisar. */
+  truncated: boolean;
 }
 
 export type ReconcileResponseParse =
@@ -89,29 +91,39 @@ export function parseReconcileResponse(raw: unknown): ReconcileResponseParse {
   const failed = count(body.failed);
   const foreign = count(body.foreign);
   const skipped = count(body.skipped);
+  // `truncated` es opcional (respuestas anteriores al HITO 79 no lo mandan),
+  // pero si viene tiene que ser booleano: un `"true"` string no es un aviso.
+  const truncated = body.truncated === undefined ? false : body.truncated;
   if (
     found === null ||
     applied === null ||
     failed === null ||
     foreign === null ||
-    skipped === null
+    skipped === null ||
+    typeof truncated !== 'boolean'
   ) {
     return { ok: false, code: 'bad_response', message: RECONCILE_ERROR_TEXT.bad_response };
   }
-  return { ok: true, data: { found, applied, failed, foreign, skipped } };
+  return { ok: true, data: { found, applied, failed, foreign, skipped, truncated } };
 }
 
 /** Resumen del organizador: qué revisó Mercado Pago y cuánto se registró. */
 export function reconcileSummaryText(result: ReconcileResult): string {
-  if (result.found === 0) return 'Sin pagos nuevos en Mercado Pago.';
-  const parts = [
-    `${result.found} pago${result.found === 1 ? '' : 's'} revisado${result.found === 1 ? '' : 's'}`,
-    `${result.applied} nuevo${result.applied === 1 ? '' : 's'}`,
-  ];
+  const parts: string[] = [];
+  if (result.found === 0) {
+    parts.push('Sin pagos nuevos en Mercado Pago.');
+  } else {
+    parts.push(
+      `${result.found} pago${result.found === 1 ? '' : 's'} revisado${result.found === 1 ? '' : 's'}`,
+      `${result.applied} nuevo${result.applied === 1 ? '' : 's'}`,
+    );
+  }
   if (result.failed > 0) parts.push(`${result.failed} con error`);
   if (result.skipped > 0) parts.push(`${result.skipped} ilegible${result.skipped === 1 ? '' : 's'}`);
   // `foreign` no debería aparecer (el upstream filtra por event_id), pero si
   // surge es una señal de que algo devolvió pagos ajenos: se muestra, no se oculta.
   if (result.foreign > 0) parts.push(`${result.foreign} ajeno${result.foreign === 1 ? '' : 's'}`);
+  // Revisión incompleta: hay más pagos de los que entraron en el barrido.
+  if (result.truncated) parts.push('quedaron pagos sin revisar: volvé a conciliar');
   return parts.join(' · ');
 }

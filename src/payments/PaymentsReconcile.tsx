@@ -49,7 +49,13 @@ export function PaymentsReconcile({ eventId }: { eventId: string }) {
       ) : null}
 
       {successText ? (
-        <Text style={{ fontFamily: 'monospace', color: '#3FB950', marginTop: 4 }}>
+        <Text
+          style={{
+            fontFamily: 'monospace',
+            color: result?.ok && result.data.truncated ? '#D29922' : '#3FB950',
+            marginTop: 4,
+          }}
+        >
           {successText}
         </Text>
       ) : null}
