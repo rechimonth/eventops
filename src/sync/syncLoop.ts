@@ -1,5 +1,6 @@
 import { createSingleFlight } from './singleFlight';
 import type { SyncFailure, SyncFailureStatus } from './syncErrors';
+import type { ConflictSummary } from './conflicts';
 
 /**
  * HITO 26: un solo bucle de sincronización para toda la app.
@@ -28,11 +29,17 @@ export interface SyncLoopState {
   pending?: number;
   dead?: number;
   message?: string | null;
+  /** HITO 85: resumen de conflictos del último pull, o `null` si no hubo. */
+  conflicts?: ConflictSummary | null;
 }
 
 export interface SyncLoopDeps {
   /** Ciclo de sincronización. No debe lanzar: devuelve el resultado. */
-  sync(): Promise<{ status: Exclude<SyncLoopStatus, 'syncing'>; failure?: SyncFailure }>;
+  sync(): Promise<{
+    status: Exclude<SyncLoopStatus, 'syncing'>;
+    failure?: SyncFailure;
+    conflicts?: ConflictSummary;
+  }>;
   /** Drenaje de la cola de reintentos. No debe lanzar. */
   drain(): Promise<void>;
   counts(): Promise<SyncLoopCounts>;
@@ -106,10 +113,14 @@ export function createSyncLoop(deps: SyncLoopDeps): SyncLoop {
       await drainOnce();
       try {
         const outcome = await deps.sync();
-        deps.publish({
+        const next: SyncLoopState = {
           state: outcome.status,
           message: outcome.status === 'ok' ? null : outcome.failure?.message ?? null,
-        });
+        };
+        // HITO 85: sólo un pull exitoso redefine los conflictos; un error no borra
+        // el último resumen conocido.
+        if (outcome.status === 'ok') next.conflicts = outcome.conflicts ?? null;
+        deps.publish(next);
       } catch (error) {
         deps.publish({
           state: 'error',

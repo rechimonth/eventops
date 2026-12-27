@@ -21,6 +21,7 @@ import {
 } from './syncErrors';
 import { createSingleFlight } from './singleFlight';
 import { createSerialQueue } from './serialQueue';
+import { createConflictCollector, type ConflictSummary } from './conflicts';
 
 // FASE 9/HITO 3: sync() real bidireccional con WatermelonDB.
 // - pullChanges: trae TODAS las tablas (incluida la raíz `events`) desde
@@ -41,6 +42,8 @@ export type SyncStatus = 'syncing' | 'ok' | SyncFailureStatus;
 export interface SyncOutcome {
   status: Exclude<SyncStatus, 'syncing'>;
   failure?: SyncFailure;
+  /** HITO 85: fusiones LWW detectadas en este pull (sólo si hubo alguna). */
+  conflicts?: ConflictSummary;
 }
 
 async function currentUserId(): Promise<string | undefined> {
@@ -84,6 +87,8 @@ async function runSync(scope: PullScope = null): Promise<SyncOutcome> {
         fetchDeletedIds: () => database.adapter.getDeletedRecords(table),
       }),
     };
+
+    const collector = createConflictCollector();
 
     await synchronize({
       database,
@@ -135,8 +140,17 @@ async function runSync(scope: PullScope = null): Promise<SyncOutcome> {
             );
           }
         : undefined,
+      // HITO 85: hook de WatermelonDB para observar cada fusión. Se devuelve
+      // `resolved` sin tocar (comportamiento por defecto) y sólo se anota la
+      // tabla + columnas locales que ganaron. Con `payments` (pull-only) no hay
+      // cambios locales, así que nunca aporta conflictos.
+      conflictResolver: (table, local, _remote, resolved) => {
+        collector.resolve(String(table), local);
+        return resolved;
+      },
     });
-    return { status: 'ok' };
+    const conflicts = collector.summary();
+    return conflicts.total > 0 ? { status: 'ok', conflicts } : { status: 'ok' };
   } catch (error) {
     // HITO 5: no todo fallo es "offline". Se clasifica la causa real (red, JWT,
     // RLS, esquema) y se expone para que la UI deje de ocultarla.

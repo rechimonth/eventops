@@ -20,6 +20,7 @@ import { drainRetryQueue } from './retryDrain';
 import { createSupabaseRetryClient } from './retryClient';
 import { createSyncLoop, type SyncLoop } from './syncLoop';
 import { recordLastSyncAt } from './lastSync';
+import { recordConflicts } from './conflicts';
 
 let sharedLoop: SyncLoop | null = null;
 
@@ -56,6 +57,11 @@ export function getSharedLoop(): SyncLoop {
       if (next.state === 'ok') {
         const now = Date.now();
         void recordLastSyncAt(now);
+        // HITO 85: si este pull fusionó ediciones, se persiste el resumen acotado
+        // para que sobreviva al cierre y se muestre en el semáforo.
+        if (next.conflicts && next.conflicts.total > 0) {
+          void recordConflicts(next.conflicts);
+        }
         useSyncUI.getState().set({ ...next, lastSyncAt: now });
         return;
       }

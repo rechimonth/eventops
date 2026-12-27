@@ -9,6 +9,7 @@ import {
 import type { RetryRecord } from './retryDrain';
 import { getSharedLoop } from './sharedLoop';
 import { readLastSyncAt, formatLastSync } from './lastSync';
+import { readConflicts } from './conflicts';
 
 // FASE 9/HITO 4: semáforo + NetInfo + drenaje EFECTIVO de la cola de reintentos.
 // HITO 26: el bucle vive en un coordinador único por proceso (sharedLoop). El
@@ -22,10 +23,12 @@ import { readLastSyncAt, formatLastSync } from './lastSync';
 const monospace = { fontFamily: 'monospace' as const };
 
 export function SyncSemaphore() {
-  const { state, pending, dead, message, lastSyncAt } = useSyncUI();
+  const { state, pending, dead, message, lastSyncAt, conflicts } = useSyncUI();
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<RetryRecord[]>([]);
   const [busy, setBusy] = useState(false);
+  // HITO 85: detalle de las fusiones del último pull (tabla · id · columnas).
+  const [showConflicts, setShowConflicts] = useState(false);
   // HITO 84: `now` sólo para que "hace N min" envejezca sin esperar a que cambie
   // el estado del sync. 30 s es suficiente y barato.
   const [now, setNow] = useState(() => Date.now());
@@ -50,6 +53,21 @@ export function SyncSemaphore() {
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 30 * 1000);
     return () => clearInterval(timer);
+  }, []);
+
+  // HITO 85: al montar se recupera el último resumen de conflictos persistido,
+  // para que no desaparezca al reabrir la app (sólo si no hay uno más nuevo ya).
+  useEffect(() => {
+    let alive = true;
+    void readConflicts().then((summary) => {
+      if (!alive || summary === null) return;
+      if (useSyncUI.getState().conflicts === null) {
+        useSyncUI.getState().set({ conflicts: summary });
+      }
+    });
+    return () => {
+      alive = false;
+    };
   }, []);
 
   const refresh = useCallback(async () => {
@@ -143,6 +161,36 @@ export function SyncSemaphore() {
             🧯 {dead} en cuarentena · {open ? 'ocultar' : 'revisar'}
           </Text>
         </Pressable>
+      ) : null}
+
+      {conflicts && conflicts.total > 0 ? (
+        <View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Ver ${conflicts.total} conflictos resueltos`}
+            onPress={() => setShowConflicts((v) => !v)}
+          >
+            <Text style={[monospace, { color: '#8250DF' }]}>
+              🔀 {conflicts.total}{' '}
+              {conflicts.total === 1 ? 'conflicto resuelto' : 'conflictos resueltos'} ·{' '}
+              {showConflicts ? 'ocultar' : 'ver'}
+            </Text>
+          </Pressable>
+          {showConflicts ? (
+            <View style={{ paddingVertical: 4 }}>
+              {conflicts.items.map((c, i) => (
+                <Text key={`${c.table}-${c.id}-${i}`} numberOfLines={1} style={[monospace]}>
+                  {c.table} · {c.id.slice(0, 8)} · {c.columns.join(', ')}
+                </Text>
+              ))}
+              {conflicts.total > conflicts.items.length ? (
+                <Text style={[monospace, { color: '#666' }]}>
+                  y {conflicts.total - conflicts.items.length} más…
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
       ) : null}
 
       {open && dead > 0 ? (

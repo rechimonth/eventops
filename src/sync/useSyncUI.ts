@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { ConflictSummary } from './conflicts';
 
 // HITO 5: semáforo global de red para la UI.
 // 🟢 Sincronizado | 🟡 Guardado Local (offline) | 🔐 Sesión | ⛔ RLS |
@@ -19,6 +20,8 @@ interface SyncUI {
   message: string | null;
   /** HITO 84: instante (ms) del último pull completo exitoso, o null si nunca. */
   lastSyncAt: number | null;
+  /** HITO 85: fusiones LWW del último pull exitoso, o null si no hubo. */
+  conflicts: ConflictSummary | null;
   set: (s: Partial<SyncUI>) => void;
 }
 
@@ -28,6 +31,7 @@ export const useSyncUI = create<SyncUI>((set) => ({
   dead: 0,
   message: null,
   lastSyncAt: null,
+  conflicts: null,
   set: (s) => set(s),
 }));
 

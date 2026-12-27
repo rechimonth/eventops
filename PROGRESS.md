@@ -5,6 +5,24 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 85)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- La rama de trabajo **no** estaba en el clon: arrancó en `main` @ `9687a8e`
+  (shallow). PASO 0 antes de tocar nada:
+  `git fetch --depth=50 origin openhands/eventops-sync-hardening` → **`1d310a9`
+  (HITOS 1–84)**, `git checkout -B openhands/eventops-sync-hardening FETCH_HEAD`,
+  `node scripts/preflight-branch.mjs` → OK. No se creó otra rama.
+- `node_modules` **no existía**: `npm ci --prefer-offline --no-audit --no-fund
+  --legacy-peer-deps` → OK.
+- Línea base verificada antes de escribir código: `npx jest --forceExit` →
+  **80 suites / 1295 tests** verde. `npm run test:logic` → 70/1203.
+  `npm run test:sync:wm` → 10/92. `npm run typecheck` → OK.
+- Este hito no toca SQL: no se instaló PostgreSQL ni hubo cambios en migraciones
+  ni en RLS (HITO 1 sigue cerrado desde `0003..0027`).
+- Verificación final: `npx jest` → **82 suites / 1311 tests**, `test:logic` →
+  71/1217, `test:sync:wm` → 11/94, `typecheck` → OK.
+
 ## Estado del entorno (ejecución HITO 81)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -8103,3 +8121,90 @@ formato (nunca, reloj adelantado, segundos, min, h, d) y ciclo real de disco
 4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
 
+
+## HITO 85 — Conflictos LWW visibles: la app deja de fusionar en silencio: COMPLETADO
+
+### Por qué
+
+WatermelonDB resuelve los conflictos de **pull** por columna
+(`sync/impl/helpers.js#resolveConflict`): si un registro tiene cambios locales
+sin subir y además llega una versión remota, gana la columna cambiada
+localmente, las demás columnas se toman de la versión remota y la fila queda
+"sucia" para empujarse en la misma corrida. El resultado (una fusión) es
+correcto, pero hasta ahora era **invisible**: dos dispositivos editaban el mismo
+evento/invitado y el organizador nunca sabía qué edición local había
+prevalecido. Es el último hueco funcional del eje "resolución de conflictos" de
+la misión; los pendientes restantes del PROGRESS son de staging/dispositivo o de
+operación (no de lógica).
+
+### Qué cambió
+
+- **`src/sync/conflicts.ts` (nuevo, casi todo puro).** `createConflictCollector()`
+  acumula `{table, id, columnas}` por cada fusión; replica **exactamente** la
+  condición de WatermelonDB (sólo `_status` `created`/`updated` **y**
+  `_changed` no vacío) para no inventar conflictos. `summary()` devuelve copias
+  (mutar el resultado no contamina al colector) y acota el detalle a
+  `MAX_CONFLICT_ITEMS=50` **sin** acotar `total`. `normalizeConflictSummary()`
+  es defensiva (basura → vacío), `formatConflictSummary()` arma el texto del
+  semáforo y `readConflicts()/recordConflicts()` persisten el resumen en
+  AsyncStorage (`@eventops/sync-conflicts`, dentro de `TENANT_STORAGE_KEYS`).
+  **Nunca se guardan valores: sólo tabla, id y nombres de columna** (sin PII ni
+  campos cifrados).
+- **`src/sync/syncEngine.ts`.** Se pasa a `synchronize` un `conflictResolver`
+  que **devuelve `resolved` sin tocar** (comportamiento por defecto intacto) y
+  sólo anota en el colector. `SyncOutcome` gana `conflicts?` (sólo si hubo ≥1).
+- **`src/sync/syncLoop.ts`.** `publish` incluye `conflicts` **sólo** cuando el
+  ciclo termina `ok`; un error no borra el último resumen conocido.
+- **`src/sync/useSyncUI.ts` / `sharedLoop.ts`.** `conflicts` en el estado; al
+  `ok` con conflictos se persiste el resumen (`recordConflicts`) y se publica.
+- **`src/sync/SyncSemaphore.tsx`.** Línea "🔀 N conflicto(s) resuelto(s) · ver"
+  con detalle expandible (`tabla · id-corto · columnas`), hidratada desde disco
+  al montar para sobrevivir al cierre.
+- **`src/db/localTenant.ts`.** `CONFLICTS_KEY` agregada al aislamiento local: no
+  sobrevive a un cambio de usuario.
+
+### Pruebas
+
+- `__tests__/conflicts.test.ts` (+14): colector (sin `_changed`, estados no
+  válidos, conteo por tabla, tope de detalle vs total, entradas corruptas,
+  copias defensivas), `normalizeConflictSummary` (basura, conteos inválidos,
+  columnas no-string), `formatConflictSummary` (singular/plural, sin conflictos)
+  y el ciclo real de disco (guardar/leer, vacío no persiste, corrupción → null,
+  clave en `TENANT_STORAGE_KEYS`).
+- `__tests__/conflicts.wm.test.ts` (+2, **WatermelonDB real**): un cambio local +
+  uno remoto se reporta como conflicto y **la edición local gana** mientras las
+  columnas no tocadas se fusionan desde el remoto y el cambio local igual se
+  empuja; una actualización remota sin cambios locales pendientes **no** es
+  conflicto. Este test usa el mismo `conflictResolver` que el motor, así que
+  prueba el cableado real y que el comportamiento por defecto no cambió.
+- `test:logic` y `test:sync:wm` incluyen ambos archivos.
+
+### Límites honestos
+
+- **Un conflicto es "se fusionó una fila con cambios locales"**, no "se perdió la
+  edición". Con el algoritmo por columna, la edición local gana; el remoto aporta
+  las demás columnas. Si ambos editaron **la misma** columna, gana la local (y la
+  remota se descarta hasta que este dispositivo la sobreescriba al empujar). El
+  semáforo avisa la fusión; no intenta adivinar "quién tenía razón" por reloj.
+- **Sólo se reporta en `ok`.** Un pull que aplicó fusiones pero cuya fase de push
+  falló no publica el resumen; el cursor no avanza y la próxima corrida exitosa
+  lo vuelve a detectar (idempotente).
+- **`refreshPayments`/`refreshSync`** no publican en el semáforo global (mismo
+  criterio que HITO 80); el modo dirigido de `payments` es pull-only y nunca
+  aporta cambios locales, así que no genera conflictos.
+- Sin verificar en dispositivo/dev build: la línea y el despliegue del detalle no
+  se probaron en UI real (sólo typecheck + lógica + integración con LokiJS).
+
+### Pendientes (sin cambios respecto del HITO 84)
+
+1. Supabase staging: aplicar `0003..0027`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`,
+   `/health/ready`, `/health/cron`, `/.well-known/*`, `POST /payments/checkout`,
+   `POST /payments/reconcile`.
+2. Verificación en dispositivo/dev build (SecureStore, WatermelonDB **incl.
+   migración local v5→v6**, cámara, cifrado, Share, deep link, app links, panel
+   COBROS, semáforo con "Sincronizar ahora"/"Última" y la nueva línea de
+   conflictos).
+3. Una entrega real de Mercado Pago de punta a punta.
+4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
