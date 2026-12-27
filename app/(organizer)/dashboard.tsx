@@ -10,6 +10,7 @@ import { QrCheckin } from '../../src/providers/QrCheckin';
 import { AuditList } from '../../src/audit/AuditList';
 import { PaymentsPanel } from '../../src/payments/PaymentsPanel';
 import { PaymentCheckoutForm } from '../../src/payments/PaymentCheckoutForm';
+import { PaymentsReconcile } from '../../src/payments/PaymentsReconcile';
 import { GanttChart } from '../../src/components/GanttChart';
 import { BudgetBoard } from '../../src/components/BudgetBoard';
 import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
@@ -922,6 +923,7 @@ function DashboardLive() {
             COBROS
           </Text>
           <PaymentCheckoutForm key={`checkout:${eventId}`} eventId={eventId} eventName={eventName} />
+          <PaymentsReconcile key={`reconcile:${eventId}`} eventId={eventId} />
           <PaymentsPanel key={`payments:${eventId}`} eventId={eventId} />
           <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 16 }}>
             AUDITORÍA

@@ -15,6 +15,14 @@ import {
   type CheckoutLink,
   type CheckoutRequestBody,
 } from '../payments/checkout';
+import {
+  RECONCILE_ERROR_TEXT,
+  RECONCILE_PATH,
+  parseReconcileResponse,
+  type ReconcileErrorCode,
+  type ReconcileRequestBody,
+  type ReconcileResult,
+} from '../payments/reconcile';
 
 export type CheckoutSuccess = { ok: true; data: CheckoutLink };
 export type CheckoutFailure = {
@@ -154,6 +162,110 @@ export async function createPaymentCheckout(
   if (!attemptResult.result.ok && attemptResult.result.code === 'unauthorized') {
     const fresh = await refreshedToken(deps);
     if (fresh && fresh !== token) attemptResult = await attempt(deps, url, fresh, body);
+  }
+
+  return attemptResult.result;
+}
+
+// HITO 78: transporte de `POST /payments/reconcile`. Mismo borde que el checkout
+// (JWT + refresco único en 401) pero clasificado con el vocabulario de
+// conciliación y validado con `parseReconcileResponse`.
+
+export type ReconcileClientSuccess = { ok: true; data: ReconcileResult };
+export type ReconcileClientFailure = {
+  ok: false;
+  code: ReconcileErrorCode;
+  message: string;
+  status?: number;
+};
+export type ReconcileClientResult = ReconcileClientSuccess | ReconcileClientFailure;
+
+function reconcileFailure(code: ReconcileErrorCode, status?: number): ReconcileClientFailure {
+  return {
+    ok: false,
+    code,
+    message: RECONCILE_ERROR_TEXT[code],
+    ...(status !== undefined ? { status } : {}),
+  };
+}
+
+function reconcileHttpFailure(status: number): ReconcileClientFailure {
+  if (status === 401) return reconcileFailure('unauthorized', status);
+  if (status === 403) return reconcileFailure('forbidden', status);
+  if (status === 400) return reconcileFailure('invalid_event_id', status);
+  if (status === 429) return reconcileFailure('rate_limited', status);
+  // 502 (upstream) y 503 (sin token de MP) son "reintentá más tarde".
+  if (status === 502 || status === 503) return reconcileFailure('unavailable', status);
+  if (status >= 500) return reconcileFailure('server', status);
+  return reconcileFailure('client', status);
+}
+
+interface ReconcileAttempt {
+  status: number;
+  result: ReconcileClientResult;
+}
+
+async function reconcileAttempt(
+  deps: CheckoutDeps,
+  url: string,
+  token: string,
+  body: ReconcileRequestBody,
+): Promise<ReconcileAttempt> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => controller.abort(), deps.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+    : null;
+
+  let response: CheckoutResponse;
+  try {
+    response = await deps.fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch (error) {
+    const aborted = (error as { name?: string } | null)?.name === 'AbortError';
+    return { status: 0, result: reconcileFailure(aborted ? 'timeout' : 'network') };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  if (!response.ok) {
+    return { status: response.status, result: reconcileHttpFailure(response.status) };
+  }
+
+  let raw: unknown;
+  try {
+    raw = await response.json();
+  } catch {
+    return { status: response.status, result: reconcileFailure('bad_response', response.status) };
+  }
+
+  const parsed = parseReconcileResponse(raw);
+  if (!parsed.ok) {
+    return { status: response.status, result: reconcileFailure(parsed.code, response.status) };
+  }
+  return { status: response.status, result: { ok: true, data: parsed.data } };
+}
+
+/** Pide al backend que concilie los pagos del evento. Nunca lanza. */
+export async function reconcileEventPayments(
+  deps: CheckoutDeps,
+  body: ReconcileRequestBody,
+): Promise<ReconcileClientResult> {
+  const base = deps.apiBase.trim().replace(/\/+$/, '');
+  if (!base) return reconcileFailure('no_backend');
+
+  const token = await deps.getToken();
+  if (!token) return reconcileFailure('no_session');
+
+  const url = `${base}${RECONCILE_PATH}`;
+  let attemptResult = await reconcileAttempt(deps, url, token, body);
+
+  if (!attemptResult.result.ok && attemptResult.result.code === 'unauthorized') {
+    const fresh = await refreshedToken(deps);
+    if (fresh && fresh !== token) attemptResult = await reconcileAttempt(deps, url, fresh, body);
   }
 
   return attemptResult.result;

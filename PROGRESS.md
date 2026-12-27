@@ -7383,3 +7383,74 @@ resto, 503 sin token, 502 upstream, 429; y que sólo se registran los pagos con
    real de un pago perdido.
 6. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 7. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+
+## HITO 78 — "Conciliar cobros" en el panel: el organizador recupera lo que el webhook no trajo: COMPLETADO
+
+### Por qué
+
+El HITO 77 dejó `POST /payments/reconcile` funcionando en el servidor, pero el
+panel no lo disparaba: la conciliación era inalcanzable desde la app, igual que el
+checkout antes del 76. Este HITO cierra el mismo lazo 77 → 78.
+
+### Qué cambió
+
+- **`src/payments/reconcile.ts`** (puro, sin React ni red). `buildReconcileRequest`
+  valida el uuid con el mismo patrón que `looksLikeEventId` y arma `{ eventId }`.
+  `parseReconcileResponse` exige `found/applied/failed/foreign/skipped` como
+  enteros ≥ 0: un 200 incompleto es `bad_response`, nunca un "0 nuevos" silencioso.
+  `reconcileSummaryText` compone el resumen del organizador ("N pagos revisados ·
+  A nuevos") y **muestra** `failed`, `skipped` y `foreign` cuando existen en vez de
+  esconderlos.
+- **`src/lib/paymentsClient.ts`.** `reconcileEventPayments`: mismo borde que el
+  checkout (JWT, refresco único en 401, timeout con AbortController, barra final
+  normalizada) pero clasificado con el vocabulario de conciliación. 400 →
+  `invalid_event_id`; 403 → `forbidden`; 429 → `rate_limited`; 502/503 →
+  `unavailable`; 5xx → `server`; otro 4xx → `client`.
+- **`src/hooks/usePaymentReconcile.ts`.** Inyecta sesión y `fetch`, expone
+  `{ loading, result, reconcile, reset }`, igual que `usePaymentCheckout`.
+- **`src/payments/PaymentsReconcile.tsx`.** Botón "Conciliar cobros" con spinner,
+  error por código y resumen verde con los conteos. Se monta en la sección COBROS
+  del dashboard entre "Generar cobro" y la lista de cobros.
+
+### Verificación ejecutada
+
+- `npm run typecheck` → OK.
+- `npx jest --forceExit` → **73 suites / 1195 tests** verde (antes 71/1157;
+  +2 suites, +38 tests).
+- `npm run test:logic` → **64 suites / 1108 tests** verde (los dos archivos nuevos
+  agregados a la lista).
+- `node scripts/preflight-branch.mjs` → OK.
+
+Tests nuevos: `__tests__/reconcile.test.ts` (validación de evento, parseo de
+conteos válidos/incompletos/negativos/decimales/strings/null, resumen singular y
+plural, visibilidad de errores/ilegibles/ajenos) y
+`__tests__/paymentReconcileClient.test.ts` (200 con JWT/URL/body correctos,
+`no_backend`/`no_session` sin red, 401 refresca una vez, 403/400/429/502/503/500/
+404, 200 con cuerpo incompleto o sin JSON, `network`, `timeout`, barra final).
+
+### Límites honestos
+
+- **El panel no se refresca solo tras conciliar**: `payments` es pull-only y el
+  espejo local se llena en el siguiente pull (≥ 60 s o al volver a primer plano).
+  El resumen de la respuesta confirma lo aplicado; la lista se actualiza después.
+- **Sin llamada real a Mercado Pago en CI**: el cliente se prueba con `fetch`
+  inyectado; el flujo contra sandbox sigue pendiente para staging.
+- **Sigue sin paginar** (heredado del HITO 77): un evento con >100 pagos concilia
+  los más recientes por `date_last_updated desc`.
+
+### Pendientes (actualizados)
+
+1. Supabase staging: aplicar `0003..0026`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`, `POST
+   /payments/checkout` y `POST /payments/reconcile`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links, migración local v5→v6, panel COBROS
+   con totales, filtros, "Generar cobro" y "Conciliar cobros").
+3. Una entrega real de Mercado Pago **de punta a punta**, incluida una conciliación
+   real de un pago perdido.
+4. Paginación de la búsqueda de Mercado Pago para eventos con >100 pagos.
+5. (opcional) Refrescar el espejo local inmediatamente tras una conciliación
+   exitosa (disparar un pull o escribir los pagos aplicados en local).
+6. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+7. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
