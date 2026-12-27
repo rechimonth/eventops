@@ -1,6 +1,8 @@
 // HITO 78: hook que inyecta sesión y `fetch` en `reconcileEventPayments`.
 // HITO 80: después de conciliar con cobros nuevos, refresca el espejo local
-// (`refreshSync`) para que el panel los muestre sin esperar al pull periódico.
+// (`refreshPayments`) para que el panel los muestre sin esperar al pull periódico.
+// HITO 81: el refresco es dirigido a `payments` (una tabla, sin push) en vez de
+// un ciclo completo.
 //
 // La lógica vive en `lib/paymentsClient` y `payments/refresh` (puras y
 // testeadas); acá sólo se obtiene el access token, se encadena el pull y se
@@ -18,7 +20,7 @@ import {
   shouldRefreshAfterReconcile,
   type RefreshOutcome,
 } from '../payments/refresh';
-import { refreshSync } from '../sync/syncEngine';
+import { refreshPayments } from '../sync/syncEngine';
 import { supabase } from '../lib/supabase';
 
 const API_BASE = process.env.EXPO_PUBLIC_API_URL ?? process.env.EXPO_PUBLIC_AI_API ?? '';
@@ -68,9 +70,9 @@ export function usePaymentReconcile() {
         if (next.ok && shouldRefreshAfterReconcile(next.data)) {
           setRefreshing(true);
           try {
-            setRefresh(refreshOutcomeOf(await refreshSync()));
+            setRefresh(refreshOutcomeOf(await refreshPayments()));
           } catch (error) {
-            // `refreshSync` no debería lanzar (clasifica el fallo), pero un
+            // `refreshPayments` no debería lanzar (clasifica el fallo), pero un
             // error inesperado no puede dejar el panel sin explicación.
             setRefresh({
               ok: false,

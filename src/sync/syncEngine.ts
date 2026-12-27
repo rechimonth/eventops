@@ -2,19 +2,17 @@ import { synchronize } from '@nozbe/watermelondb/sync';
 import type { SyncPullResult } from '@nozbe/watermelondb/sync';
 import { database } from '../db/database';
 import { fieldEncryptionReady } from '../db/keyStore';
-import { SYNC_TABLES } from '../db/watermelonSchema';
 import { supabase } from '../lib/supabase';
 import { enqueueFailed, RetryRecord } from '../sync/RetryQueue';
-import { type TableChanges } from './mapping';
 import { pushAllChanges, type ChangeSet, type PushAllClient } from './pushAll';
-import { buildTablePull } from './pullPlan';
-import { pullSinceMs } from './cursor';
 import {
-  cappedMaxUpdatedAtMs,
-  makePullPageSource,
-  pullTablePaged,
-  type PullTableQuery,
-} from './pullPager';
+  buildPullCycle,
+  readLastPulledAt,
+  type LocalCursorStore,
+  type PullCycleDeps,
+} from './pullCycle';
+import { canScopePull, PAYMENTS_SCOPE, shouldPushInScope, type PullScope } from './pullScope';
+import { makePullPageSource, type PullTableQuery } from './pullPager';
 import {
   classifySyncError,
   statusForFailure,
@@ -34,6 +32,9 @@ import { createSerialQueue } from './serialQueue';
 // - Timestamps: Supabase entrega timestamptz como ISO string; Watermelon los
 //   guarda como epoch ms. mapping.ts convierte en ambos sentidos.
 // - Conflictos: Last-Write-Wins por last_write_at (reloj LWW) + updated_at.
+// - HITO 81: el armado del pull vive en `pullCycle` y acepta un alcance por
+//   tabla. `refreshPayments()` refresca sólo `payments` (lo que necesita el
+//   panel de cobros) sin avanzar el cursor global y sin empujar.
 
 export type SyncStatus = 'syncing' | 'ok' | SyncFailureStatus;
 
@@ -51,7 +52,7 @@ async function currentUserId(): Promise<string | undefined> {
   }
 }
 
-async function runSync(): Promise<SyncOutcome> {
+async function runSync(scope: PullScope = null): Promise<SyncOutcome> {
   try {
     // HITO 54: sin la llave instalada, un pull escribiría en claro lo que debe
     // quedar cifrado. Se espera la decisión (idempotente) antes de sincronizar.
@@ -59,72 +60,81 @@ async function runSync(): Promise<SyncOutcome> {
     if (crypto.status !== 'enabled') {
       console.warn(`[sync] cifrado en reposo ${crypto.status}: ${crypto.message ?? ''}`.trim());
     }
+
+    // HITO 81: el modo dirigido se decide ANTES de `synchronize` porque también
+    // decide si se declara la fase de push (ver pullScope.ts).
+    const lastPulledAtBefore =
+      scope === null
+        ? null
+        : await readLastPulledAt(database.adapter as unknown as LocalCursorStore);
+    const scoped = scope !== null && canScopePull(scope, lastPulledAtBefore);
+    const effectiveScope: PullScope = scoped ? scope : null;
+
+    const cycleDeps: PullCycleDeps = {
+      // HITO 23: el pull va paginado. Un `select('*')` sin `.range()` se corta
+      // en `db-max-rows` (1000 en Supabase) y el cursor avanzaba por encima de
+      // las filas no recibidas.
+      pageSource: makePullPageSource(
+        (table) => supabase.from(table) as unknown as PullTableQuery,
+      ),
+      // `fetchIds()` excluye los borrados locales; `buildTablePull` los recupera
+      // aparte para que el pull no resucite (ver pullPlan.ts).
+      localStateFor: (table) => ({
+        fetchLocalIds: () => database.get(table).query().fetchIds(),
+        fetchDeletedIds: () => database.adapter.getDeletedRecords(table),
+      }),
+    };
+
     await synchronize({
       database,
       pullChanges: async ({ lastPulledAt }): Promise<SyncPullResult> => {
-        const pullStartedAtMs = Date.now();
-        const sinceMs = lastPulledAt ?? 0;
-        // HITO 8: ventana de solape. `updated_at = now()` no garantiza orden de
-        // commit; releer `cursor - overlap` recupera filas que commiteó tarde.
-        const windowStartMs = pullSinceMs(sinceMs);
-        const changes: Record<string, TableChanges> = {};
-        let watermark = sinceMs;
-
-        // HITO 23: el pull va paginado. Un `select('*')` sin `.range()` se corta
-        // en `db-max-rows` (1000 en Supabase) y el cursor avanzaba por encima de
-        // las filas no recibidas.
-        const source = makePullPageSource(
-          (table) => supabase.from(table) as unknown as PullTableQuery,
-        );
-
-        for (const table of SYNC_TABLES) {
-          const { rows } = await pullTablePaged(table, source, { sinceMs: windowStartMs });
-          // `fetchIds()` excluye los borrados locales; buildTablePull los
-          // recupera aparte para que el pull no los resucite (ver pullPlan.ts).
-          changes[table] = await buildTablePull(table, rows, {
-            fetchLocalIds: () => database.get(table).query().fetchIds(),
-            fetchDeletedIds: () => database.adapter.getDeletedRecords(table),
-          });
-          watermark = Math.max(watermark, cappedMaxUpdatedAtMs(rows, pullStartedAtMs));
-        }
-
-        return { changes, timestamp: watermark } as SyncPullResult;
+        const cycle = await buildPullCycle(cycleDeps, {
+          lastPulledAt: lastPulledAt ?? null,
+          scope: effectiveScope,
+          startedAtMs: Date.now(),
+        });
+        return { changes: cycle.changes, timestamp: cycle.timestamp } as SyncPullResult;
       },
-      pushChanges: async ({ changes }) => {
-        const userId = await currentUserId();
-        const nowIso = new Date().toISOString();
-        const pushClient: PushAllClient = {
-          upsert: (table, rows) =>
-            supabase.from(table).upsert(rows) as unknown as Promise<{ error: unknown }>,
-          softDelete: (target, ids, patch) =>
-            supabase
-              .from(target)
-              .update(patch)
-              .in('id', ids) as unknown as Promise<{ error: unknown }>,
-        };
+      // Sin fase de push en modo dirigido: declarar `pushChanges` —aun vacía—
+      // haría que WatermelonDB marque como sincronizado lo que nunca se subió.
+      pushChanges: shouldPushInScope(effectiveScope)
+        ? async ({ changes }) => {
+            const userId = await currentUserId();
+            const nowIso = new Date().toISOString();
+            const pushClient: PushAllClient = {
+              upsert: (table, rows) =>
+                supabase.from(table).upsert(rows) as unknown as Promise<{ error: unknown }>,
+              softDelete: (target, ids, patch) =>
+                supabase
+                  .from(target)
+                  .update(patch)
+                  .in('id', ids) as unknown as Promise<{ error: unknown }>,
+            };
 
-        // HITO 42: el push va ordenado padre → hijo (events antes que sus hijos)
-        // y filtra audit_logs (pull-only). Antes, el orden dependía del orden de
-        // las colecciones: si un hijo se empujaba primero, la FK abortaba el
-        // sync completo y el ciclo siguiente repetía el mismo orden (livelock).
-        await pushAllChanges(
-          changes as unknown as Record<string, ChangeSet>,
-          pushClient,
-          {
-            now: nowIso,
-            writer: userId,
-            userId,
-            enqueue: async (record) => {
-              const rec: RetryRecord = {
-                ...record,
-                attempts: 0,
-                nextRetryAt: Date.now(),
-              };
-              await enqueueFailed(rec);
-            },
-          },
-        );
-      },
+            // HITO 42: el push va ordenado padre → hijo (events antes que sus
+            // hijos) y filtra audit_logs (pull-only). Antes, el orden dependía
+            // del orden de las colecciones: si un hijo se empujaba primero, la
+            // FK abortaba el sync completo y el ciclo siguiente repetía el mismo
+            // orden (livelock).
+            await pushAllChanges(
+              changes as unknown as Record<string, ChangeSet>,
+              pushClient,
+              {
+                now: nowIso,
+                writer: userId,
+                userId,
+                enqueue: async (record) => {
+                  const rec: RetryRecord = {
+                    ...record,
+                    attempts: 0,
+                    nextRetryAt: Date.now(),
+                  };
+                  await enqueueFailed(rec);
+                },
+              },
+            );
+          }
+        : undefined,
     });
     return { status: 'ok' };
   } catch (error) {
@@ -184,3 +194,21 @@ export function refreshSync(): Promise<SyncOutcome> {
   return syncQueue.run(() => runSync());
 }
 
+/**
+ * HITO 81: refresco dirigido de `payments`.
+ *
+ * Es lo único que necesita el panel COBROS después de conciliar, y cuesta una
+ * tabla en vez de siete. Dos garantías que lo hacen seguro:
+ *
+ * - **No avanza el cursor global.** Si lo moviera a "ahora" habiendo leído sólo
+ *   `payments`, los cambios de las otras seis tablas entre el cursor viejo y el
+ *   nuevo nunca se pedirían (hueco permanente en el espejo local).
+ * - **No empuja.** WatermelonDB marca TODO cambio local como sincronizado apenas
+ *   `pushChanges` devuelve, aunque no haya subido nada; por eso en modo dirigido
+ *   la fase de push no se declara y el trabajo pendiente sigue pendiente.
+ *
+ * Sin cursor previo (primer sync) no hay ventana "desde": cae al ciclo completo.
+ */
+export function refreshPayments(): Promise<SyncOutcome> {
+  return syncQueue.run(() => runSync(PAYMENTS_SCOPE));
+}

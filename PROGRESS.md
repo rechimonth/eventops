@@ -5,6 +5,21 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 81)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- La rama de trabajo **no** estaba en el clon: arrancó en `main` @ `9687a8e`
+  (shallow). PASO 0 antes de tocar nada:
+  `git fetch --depth=50 origin openhands/eventops-sync-hardening` → **`244b09a`
+  (HITOS 1–80)**, `git checkout -B openhands/eventops-sync-hardening FETCH_HEAD`,
+  `node scripts/preflight-branch.mjs` → OK. No se creó otra rama.
+- `node_modules` **no existía**: `npm ci --prefer-offline --no-audit --no-fund
+  --legacy-peer-deps` → OK (`npm` 12, 833 entradas de primer nivel).
+- Línea base verificada antes de escribir código: `npx jest --forceExit` →
+  **76 suites / 1239 tests** verde. `npm run typecheck` → OK.
+- Este hito no toca SQL: no se instaló PostgreSQL ni se corrieron
+  `test:rls:pg` / `test:sync:pg` (sin cambios en migraciones ni en RLS).
+
 ## Estado del entorno (ejecución HITO 80)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -7668,3 +7683,118 @@ Tests nuevos / ampliados:
 6. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
 7. (opcional) Cursor persistente para conciliar eventos con >1000 pagos sin
    repetir el barrido completo.
+
+## HITO 81 — Refresco dirigido de `payments`: una tabla, sin tocar el cursor: COMPLETADO
+
+### Por qué
+
+El HITO 80 cerró el círculo "conciliar y ver", pero el refresco era un **ciclo
+completo**: las siete tablas paginadas más la fase de push, para ver un cobro
+recién conciliado. En un evento con muchas tablas eso son decenas de requests
+por un dato; y si el push fallaba (p. ej. una migración sin aplicar en el
+servidor), el refresco se reportaba como fallido **aunque el cobro sí había
+llegado**. Era el pendiente #4 del HITO 80.
+
+### Qué cambió
+
+- **`src/sync/pullScope.ts` (nuevo, puro).** Decisiones del pull por tabla:
+  - `tablesForScope(scope)` filtra tablas desconocidas, deduplica y respeta el
+    orden de `SYNC_TABLES`; `null` = las siete.
+  - `canScopePull(scope, lastPulledAt)` exige cursor previo > 0 para un pull
+    dirigido (sin cursor no hay ventana "desde").
+  - `cursorAfterPull({scope, lastPulledAt, watermark, startedAtMs})`: en modo
+    dirigido devuelve **el cursor anterior** (no avanza); en completo, el mayor
+    `updated_at` visto y nunca por debajo del anterior.
+  - `shouldPushInScope(scope)`: sólo el ciclo completo declara fase de push.
+- **`src/sync/pullCycle.ts` (nuevo).** El armado del pull, extraído del motor,
+  con la fuente de páginas y el estado local inyectados (patrón de
+  `pullPager`/`pullPlan`/`pushAll`). Incluye `readLastPulledAt(store)`, que lee
+  `__watermelon_last_pulled_at` del adaptador.
+- **`src/sync/syncEngine.ts`.** `runSync(scope)` usa `buildPullCycle`. El modo
+  dirigido se decide **antes** de `synchronize`, porque también decide si se
+  declara `pushChanges`: se omite en modo dirigido. Nuevo `refreshPayments()`
+  (cola serial, igual que `refreshSync()`); `refreshSync()` sigue siendo el ciclo
+  completo.
+- **`src/hooks/usePaymentReconcile.ts`.** Tras conciliar usa `refreshPayments()`.
+
+### Dos daños silenciosos que este hito evita (y que un atajo rompería)
+
+1. **Cursor que salta tablas.** WatermelonDB guarda un único `lastPulledAt`. Un
+   pull que leyó sólo `payments` y lo moviera a "ahora" dejaría un hueco
+   permanente para las otras seis tablas: sus cambios entre el cursor viejo y el
+   nuevo no se pedirían nunca. Por eso el pull dirigido devuelve el cursor
+   anterior (releer `payments` desde la ventana de solape es idempotente).
+2. **Push vacío que descarta trabajo offline.** WatermelonDB marca **todo**
+   cambio local como sincronizado apenas `pushChanges` devuelve, sin importar
+   qué subió. Un `pushChanges: async () => {}` "inocente" borraría la cola local.
+   En modo dirigido la fase no se declara y lo pendiente sigue pendiente.
+
+También se corrigió un borde del ciclo completo: un pull **sin filas**
+(cuenta nueva) devolvía `timestamp: 0`, y WatermelonDB aborta con
+`pullChanges() returned invalid timestamp 0` — esa cuenta no podía terminar
+nunca su primer sync. Ahora usa el inicio del pull (`cursorAfterPull`).
+
+### Verificación ejecutada
+
+- `npm run typecheck` → OK.
+- `npx jest --forceExit` → **79 suites / 1266 tests** verde (antes 76/1239;
+  +3 suites, +27 tests).
+- `npm run test:logic` → **69 suites / 1174 tests** verde.
+- `npm run test:sync:wm` → **10 suites / 92 tests** verde.
+- `node scripts/preflight-branch.mjs` → OK.
+
+Tests nuevos:
+
+- `__tests__/pullScope.test.ts` (14): alcance completo/dirigido/vacío; filtrado,
+  dedupe y orden de tablas; `canScopePull` con null/0/NaN/Infinity; el pull
+  dirigido no avanza el cursor aunque vea filas nuevas; nunca devuelve 0; el
+  completo avanza al máximo visto; no retrocede con la ventana de solape; pull
+  vacío usa el inicio del pull; `shouldPushInScope`.
+- `__tests__/pullCycle.test.ts` (9): el completo consulta las 7 tablas en orden;
+  el dirigido consulta una sola; cursor anterior vs máximo visto; cota por
+  `startedAtMs`; pide desde `cursor − 5 min`; pagina hasta la página vacía;
+  `readLastPulledAt` con clave de WatermelonDB, sin sync previo (`null`, no 0) y
+  con adaptador que falla.
+- `__tests__/paymentsPull.wm.test.ts` (4, WatermelonDB + LokiJS reales): el cobro
+  llega con una sola tabla y **el cursor del adaptador no se mueve**; el cambio
+  de otra tabla que quedó en el camino **sí llega en el pull completo siguiente**
+  (la regresión que un cursor mal cerrado causaría) y el cobro no se duplica;
+  pull dirigido sobre base sin cursor → ciclo completo; el pull dirigido deja el
+  trabajo local pendiente con `_status='created'` (`hasUnsyncedChanges` sigue
+  `true`); guardarraíl que documenta por qué **no** se declara una
+  `pushChanges` vacía (marcaría lo pendiente como `synced` sin subirlo).
+
+### Límites honestos
+
+- **El ahorro es de tablas, no de filas:** `payments` se sigue paginando desde
+  la ventana de solape. Con un evento con miles de cobros el pull dirigido trae
+  los de ese evento (RLS acota a los del dueño) más lo que caiga en la ventana.
+- **El cursor no avanza, así que el próximo ciclo completo relee `payments`.**
+  Es el precio de la seguridad; el upsert es idempotente.
+- Si el pull dirigido falla, el hook lo dice igual que antes (`refresh.ts`, sin
+  cambios): nunca se muestra "en el panel" sin un pull exitoso.
+- Sigue sin probarse contra Supabase real (pendientes de abajo).
+
+### Pendientes (actualizados)
+
+1. Supabase staging: aplicar `0003..0026`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`, `POST
+   /payments/checkout` y `POST /payments/reconcile` (incluido un evento con
+   >100 pagos para ver el barrido real).
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links, migración local v5→v6, panel COBROS
+   con totales, filtros, "Generar cobro", "Conciliar cobros" y el refresco
+   dirigido posterior).
+3. Una entrega real de Mercado Pago **de punta a punta**, incluida una
+   conciliación real de un pago perdido y la comprobación de que el cobro
+   aparece en el panel sin esperar el pull periódico.
+4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+6. (opcional) Cursor persistente para conciliar eventos con >1000 pagos sin
+   repetir el barrido completo.
+7. (opcional) Reusar `refreshPayments` para un botón "actualizar cobros" manual
+   (hoy sólo se dispara tras conciliar).
+
+> Cerrado en este hito: el pendiente #4 del HITO 80 (pull dirigido de `payments`
+> en vez de ciclo completo).
