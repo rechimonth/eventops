@@ -19,6 +19,7 @@ import {
 import { drainRetryQueue } from './retryDrain';
 import { createSupabaseRetryClient } from './retryClient';
 import { createSyncLoop, type SyncLoop } from './syncLoop';
+import { recordLastSyncAt } from './lastSync';
 
 let sharedLoop: SyncLoop | null = null;
 
@@ -49,7 +50,17 @@ export function getSharedLoop(): SyncLoop {
       const [pending, dead] = await Promise.all([pendingCount(), deadLetterCount()]);
       return { pending, dead };
     },
-    publish: (next) => useSyncUI.getState().set(next),
+    publish: (next) => {
+      // HITO 84: un 'ok' es un pull completo exitoso. Se registra el instante
+      // (en memoria para la UI al instante y en disco para sobrevivir al cierre).
+      if (next.state === 'ok') {
+        const now = Date.now();
+        void recordLastSyncAt(now);
+        useSyncUI.getState().set({ ...next, lastSyncAt: now });
+        return;
+      }
+      useSyncUI.getState().set(next);
+    },
     watchNetwork: (onChange) =>
       NetInfo.addEventListener((net) => onChange(Boolean(net.isConnected))),
     watchAppState: (onChange) => {

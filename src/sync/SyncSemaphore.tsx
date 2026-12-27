@@ -8,6 +8,7 @@ import {
 } from './RetryQueue';
 import type { RetryRecord } from './retryDrain';
 import { getSharedLoop } from './sharedLoop';
+import { readLastSyncAt, formatLastSync } from './lastSync';
 
 // FASE 9/HITO 4: semáforo + NetInfo + drenaje EFECTIVO de la cola de reintentos.
 // HITO 26: el bucle vive en un coordinador único por proceso (sharedLoop). El
@@ -21,12 +22,35 @@ import { getSharedLoop } from './sharedLoop';
 const monospace = { fontFamily: 'monospace' as const };
 
 export function SyncSemaphore() {
-  const { state, pending, dead, message } = useSyncUI();
+  const { state, pending, dead, message, lastSyncAt } = useSyncUI();
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<RetryRecord[]>([]);
   const [busy, setBusy] = useState(false);
+  // HITO 84: `now` sólo para que "hace N min" envejezca sin esperar a que cambie
+  // el estado del sync. 30 s es suficiente y barato.
+  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => getSharedLoop().acquire(), []);
+
+  // HITO 84: al montar se recupera el último pull exitoso persistido (sobrevive
+  // al cierre de la app). No pisa uno más nuevo que ya esté en memoria.
+  useEffect(() => {
+    let alive = true;
+    void readLastSyncAt().then((ms) => {
+      if (!alive || ms === null) return;
+      if (useSyncUI.getState().lastSyncAt === null) {
+        useSyncUI.getState().set({ lastSyncAt: ms });
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30 * 1000);
+    return () => clearInterval(timer);
+  }, []);
 
   const refresh = useCallback(async () => {
     const list = await loadDeadLetters();
@@ -61,6 +85,14 @@ export function SyncSemaphore() {
     }
   };
 
+  // HITO 84: forzar un pull completo sin esperar el temporizador de 5 min.
+  // `syncNow()` ya deduplica contra la corrida en vuelo, así que el doble toque
+  // no dispara dos `synchronize()`.
+  const manualSync = () => {
+    if (state === 'syncing') return;
+    void getSharedLoop().syncNow();
+  };
+
   const s = SEMAPHORE[state];
   const pendingSuffix = pending > 0 ? ` (${pending} pendientes)` : '';
   const deadSuffix = dead > 0 ? ` · ${dead} en cuarentena` : '';
@@ -74,6 +106,32 @@ export function SyncSemaphore() {
         {deadSuffix}
         {messageSuffix}
       </Text>
+
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+        }}
+      >
+        <Text
+          style={[monospace, { color: '#444' }]}
+          accessibilityLabel={`Última sincronización: ${formatLastSync(lastSyncAt, now)}`}
+        >
+          Última: {formatLastSync(lastSyncAt, now)}
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Sincronizar ahora"
+          accessibilityState={{ disabled: state === 'syncing' }}
+          disabled={state === 'syncing'}
+          onPress={manualSync}
+        >
+          <Text style={[monospace, { color: state === 'syncing' ? '#888' : '#1F6FEB' }]}>
+            {state === 'syncing' ? 'Sincronizando…' : 'Sincronizar ahora'}
+          </Text>
+        </Pressable>
+      </View>
 
       {dead > 0 ? (
         <Pressable

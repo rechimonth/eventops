@@ -8014,3 +8014,92 @@ PostgreSQL real.
 
 > Cerrado en este hito: el pendiente #6 del HITO 82 ("cursor persistente para
 > conciliar eventos con >1000 pagos sin repetir el barrido completo").
+
+## HITO 84 — Frescura visible y "Sincronizar ahora": el semáforo deja de mentir por omisión: COMPLETADO
+
+### Estado del entorno (ejecución HITO 84)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- La rama de trabajo **no** estaba en el clon: arrancó en `main` @ `9687a8e`
+  (shallow). PASO 0: `git fetch --depth=50 origin
+  openhands/eventops-sync-hardening` → **`6348330` (HITOS 1–83)**,
+  `git checkout -B openhands/eventops-sync-hardening FETCH_HEAD`,
+  `node scripts/preflight-branch.mjs` → OK. No se creó otra rama.
+- `node_modules` **no existía**: una sola corrida de `npm ci --prefer-offline
+  --no-audit --no-fund --legacy-peer-deps` → OK. Línea base verificada antes de
+  escribir código: `typecheck` OK, `npx jest` 79/1285.
+- Este hito **no** toca SQL: no se instaló PostgreSQL ni se corrieron
+  `test:rls:pg` / `test:sync:pg` (sin cambios en migraciones ni en RLS).
+
+### El problema
+
+El semáforo decía el estado **actual** (`🟢 Sincronizado`, `🟡 Offline`,
+…) pero nunca **cuándo** fue el último pull. En una app offline-first eso es una
+verdad a medias: "Sincronizado" puede ser cierto con un espejo de hace horas si
+no hubo red, y el organizador no tenía forma de saberlo ni de forzar un pull sin
+esperar al temporizador de 5 min (HITO 39) o a un cambio de red/foco. Fallaba
+por omisión: el estado no mentía, pero ocultaba la antigüedad del dato.
+
+### Qué se agregó (sin tocar el motor de sync)
+
+- **`src/sync/lastSync.ts`** (nuevo; puro + borde de disco):
+  - `parseLastSyncAt(raw)` normaliza a ms válidos (entero > 0) o `null`;
+    corrupto/ausente = "nunca" (no se inventa una fecha).
+  - `formatLastSync(lastMs, nowMs)` acota el texto: sin registro → "sin
+    sincronizar todavía"; timestamp futuro (reloj adelantado) → "recién" (no se
+    anuncia frescura falsa); `< 1 min` → "hace unos segundos"; luego min/h/d.
+  - `readLastSyncAt()` / `recordLastSyncAt(ms)` sobre AsyncStorage,
+    encapsulados en `try/catch`: la frescura es informativa y **nunca** rompe el
+    sync.
+- **`src/sync/sharedLoop.ts`**: el `publish` del bucle único ahora, cuando el
+  estado es `'ok'` (pull **completo** exitoso), escribe el instante en disco y
+  lo refleja en el store al instante. Los pulls **dirigidos**
+  (`refreshPayments`/`refreshSync`) no pasan por `publish`, así que una
+  actualización parcial de `payments` **no** se anuncia como sync completo.
+- **`src/sync/useSyncUI.ts`**: nuevo `lastSyncAt: number | null` en el store.
+- **`src/sync/SyncSemaphore.tsx`**: hidrata el último pull persistido al montar
+  (sin pisar uno más nuevo en memoria), muestra "Última: hace X" (recalculado
+  cada 30 s para que envejezca) y agrega un botón **"Sincronizar ahora"** que
+  llama a `getSharedLoop().syncNow()` (deduplicado por el single-flight; se
+  deshabilita mientras `state === 'syncing'`).
+- **`src/db/localTenant.ts`**: `LAST_SYNC_KEY` entra en las claves de inquilino;
+  la frescura de A no sobrevive al login de B en el mismo dispositivo (HITO 44).
+
+### Verificación ejecutada
+
+- `npm run typecheck` → OK.
+- `npx jest --forceExit` → **80 suites / 1295 tests** verde (antes 79/1285;
+  +1 suite, +10 tests: `__tests__/lastSync.test.ts`).
+- `npm run test:logic` → **70 suites / 1203 tests** verde (antes 69/1193).
+- `npm run test:sync:wm` → **92 passed** (sin cambios en el motor).
+- `node scripts/preflight-branch.mjs` → OK.
+
+Tests nuevos: parseo (ms válidos número/string, corrupto/ausente/negativo),
+formato (nunca, reloj adelantado, segundos, min, h, d) y ciclo real de disco
+(guardar/leer/corrupto) más la inclusión de la clave en el aislamiento local.
+
+### Límites honestos
+
+- **`lastSyncAt` sólo marca pull completo.** Un botón "Actualizar cobros" del
+  panel (HITO 82) o una conciliación no lo mueven: es correcto, pero el
+  organizador que sólo refrescó cobros no verá cambiar "Última".
+- **Segundos de precisión al montar:** el texto se recalcula cada 30 s; entre
+  ticks la antigüedad puede quedar hasta 30 s corta (es informativo).
+- **No sustituye al temporizador:** "Sincronizar ahora" es un disparo manual; el
+  pull periódico de 5 min y el de volver a primer plano siguen igual.
+- Sin verificar en dispositivo/dev build: el semáforo con texto y botón no se
+  probó en UI real (sólo typecheck + lógica de formato).
+
+### Pendientes (sin cambios respecto del HITO 83)
+
+1. Supabase staging: aplicar `0003..0027`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`, `POST
+   /payments/checkout` y `POST /payments/reconcile`.
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, Share, deep link, app links, migración local v5→v6, panel COBROS y el
+   semáforo con "Sincronizar ahora"/"Última").
+3. Una entrega real de Mercado Pago de punta a punta.
+4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+

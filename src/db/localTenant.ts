@@ -21,6 +21,7 @@ import { RETRY_QUEUE_KEY, RETRY_DEAD_KEY } from '../sync/RetryQueue';
 import { MEMBERS_OUTBOX_KEY, MEMBERS_OUTBOX_DEAD_KEY } from '../lib/membersOutbox';
 import { PENDING_INVITE_KEY } from '../lib/pendingInvite';
 import { MEMBERS_CACHE_PREFIX } from '../lib/membersCache';
+import { LAST_SYNC_KEY } from '../sync/lastSync';
 
 export const LAST_USER_KEY = '@eventops/last-user-id';
 
@@ -31,6 +32,7 @@ export const TENANT_STORAGE_KEYS: readonly string[] = [
   MEMBERS_OUTBOX_KEY,
   MEMBERS_OUTBOX_DEAD_KEY,
   PENDING_INVITE_KEY,
+  LAST_SYNC_KEY,
 ];
 
 /** Claves por evento (`.../members-cache/<eventId>`): se borran por prefijo. */

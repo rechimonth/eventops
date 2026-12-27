@@ -17,6 +17,8 @@ interface SyncUI {
   pending: number;
   dead: number;
   message: string | null;
+  /** HITO 84: instante (ms) del último pull completo exitoso, o null si nunca. */
+  lastSyncAt: number | null;
   set: (s: Partial<SyncUI>) => void;
 }
 
@@ -25,6 +27,7 @@ export const useSyncUI = create<SyncUI>((set) => ({
   pending: 0,
   dead: 0,
   message: null,
+  lastSyncAt: null,
   set: (s) => set(s),
 }));
 
