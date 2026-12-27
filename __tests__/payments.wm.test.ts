@@ -140,4 +140,28 @@ describe('cobros en WatermelonDB real', () => {
     expect(summary.counts.refunded).toBe(1);
     expect(summary.counts.pending).toBe(1);
   });
+
+  // HITO 80: lo que el panel muestra tras conciliar depende de que un pull
+  // NUEVO traiga el cobro que el servidor acaba de escribir. Se verifica con el
+  // pull real y la suscripción real que usa `PaymentsPanel`.
+  test('un cobro escrito después de la primera sincronización llega al panel en el pull siguiente', async () => {
+    const db = makeDb();
+    await pull(db, { payments: [paymentRow('viejo', 5000)] });
+
+    const emissions: string[][] = [];
+    const sub = observeEventPayments(db, EVENT).subscribe({
+      next: (rows) => emissions.push(rows.map((row) => row.id)),
+    });
+
+    await pull(db, {
+      payments: [paymentRow('viejo', 5000), paymentRow('conciliado', 9500, { status: 'pending' })],
+    });
+    sub.unsubscribe();
+
+    const rows = await firstValueFrom(observeEventPayments(db, EVENT));
+    expect(rows.map((row) => row.id)).toEqual(['conciliado', 'viejo']);
+    expect(emissions[emissions.length - 1]).toEqual(['conciliado', 'viejo']);
+    // El pull es idempotente: releer la ventana de solape no duplica el cobro.
+    expect(await db.get('payments').query().fetchCount()).toBe(2);
+  });
 });

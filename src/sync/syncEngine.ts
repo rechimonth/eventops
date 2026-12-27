@@ -22,6 +22,7 @@ import {
   type SyncFailureStatus,
 } from './syncErrors';
 import { createSingleFlight } from './singleFlight';
+import { createSerialQueue } from './serialQueue';
 
 // FASE 9/HITO 3: sync() real bidireccional con WatermelonDB.
 // - pullChanges: trae TODAS las tablas (incluida la raíz `events`) desde
@@ -143,6 +144,11 @@ async function runSync(): Promise<SyncOutcome> {
 // así que las llamadas simultáneas comparten la ejecución en vuelo y cada
 // llamador recibe el estado final.
 const syncFlight = createSingleFlight<SyncOutcome>();
+// HITO 80: todas las corridas pasan por esta cola. La deduplicación de
+// `syncFlight` sigue intacta (dos `fullSync()` simultáneos comparten corrida),
+// pero `refreshSync` encola una corrida NUEVA detrás de la que esté en vuelo en
+// lugar de unirse a ella.
+const syncQueue = createSerialQueue();
 const statusListeners = new Set<(status: SyncStatus, failure?: SyncFailure) => void>();
 
 export function fullSync(
@@ -154,7 +160,7 @@ export function fullSync(
   }
 
   const run = syncFlight.run(async () => {
-    const outcome = await runSync();
+    const outcome = await syncQueue.run(() => runSync());
     for (const listener of statusListeners) listener(outcome.status, outcome.failure);
     return outcome;
   });
@@ -164,3 +170,17 @@ export function fullSync(
     statusListeners.delete(onStatus);
   });
 }
+
+/**
+ * HITO 80: pull nuevo que arranca DESPUÉS de lo que ya esté en vuelo.
+ *
+ * `fullSync()` deduplica: si el bucle periódico está sincronizando cuando se
+ * pide un refresco, el llamador recibe esa corrida, que puede haber leído
+ * `payments` antes de que el servidor escribiera el cobro recién conciliado.
+ * Acá se espera el turno y se corre un ciclo completo nuevo, de modo que el
+ * resultado que se devuelve sí incluye lo escrito antes de pedirlo.
+ */
+export function refreshSync(): Promise<SyncOutcome> {
+  return syncQueue.run(() => runSync());
+}
+

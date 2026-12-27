@@ -1,9 +1,25 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-26
+Actualizado: 2026-12-27
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
+
+## Estado del entorno (ejecución HITO 80)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- La rama de trabajo **no** estaba en el clon: el repo arranca en `main` @
+  `9687a8e` (shallow). PASO 0 ejecutado antes de tocar nada:
+  `git fetch --depth=50 origin openhands/eventops-sync-hardening` →
+  **`00a0904` (HITOS 1–79)**, `git checkout -B openhands/eventops-sync-hardening
+  FETCH_HEAD`, `node scripts/preflight-branch.mjs` → OK.
+- `node_modules` **no existía** en este sandbox: `npm ci --prefer-offline
+  --no-audit --no-fund --legacy-peer-deps` → 1428 paquetes en 19 s.
+- `npx jest --forceExit` → **76 suites / 1239 tests** verde.
+  `npm run test:logic` → 67/1151. `npm run test:sync:wm` → 9/88.
+  `npm run typecheck` → OK.
+- Este hito no toca SQL: no se instaló PostgreSQL ni se corrieron
+  `test:rls:pg` / `test:sync:pg` (sin cambios en migraciones ni en RLS).
 
 ## Estado del entorno (ejecución HITO 69)
 
@@ -7537,6 +7553,117 @@ menor que la página; acotado de `pageSize`; `pageSize` no finito). Ampliados:
    conciliación real de un pago perdido.
 4. (opcional) Refrescar el espejo local inmediatamente tras una conciliación
    exitosa (disparar un pull o escribir los pagos aplicados en local).
+5. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+6. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+7. (opcional) Cursor persistente para conciliar eventos con >1000 pagos sin
+   repetir el barrido completo.
+
+## HITO 80 — Conciliar y ver: el espejo local se refresca al instante: COMPLETADO
+
+### Por qué
+
+El HITO 78 puso el botón "Conciliar cobros" y el 79 barrió todas las páginas de
+Mercado Pago, pero el flujo terminaba en una frase: "3 pagos revisados · 3
+nuevos". El panel COBROS lee el **espejo local** (`payments` es pull-only), así
+que esos tres cobros seguían sin aparecer hasta el próximo pull: hasta 5 minutos
+(temporizador del HITO 39) o hasta volver a primer plano. El organizador
+conciliaba, veía "3 nuevos" y una lista vacía. Peor: `fullSync()` **deduplica**
+(`createSingleFlight`, HITO 26), así que un refresco pedido mientras el bucle
+periódico ya estaba sincronizando se **unía** a esa corrida — que podía haber
+leído `payments` antes de que el servidor escribiera el cobro.
+
+### Qué cambió
+
+- **`src/sync/serialQueue.ts` (nuevo).** Cola de un solo carril: cada `run()`
+  espera a la tarea anterior y arranca una ejecución **propia** (no deduplica).
+  `size()` expone en vuelo + en cola. Un error se propaga sólo al llamador de esa
+  tarea y no bloquea las siguientes (`then(task, task)` sobre la cola).
+- **`src/sync/syncEngine.ts`.**
+  - Todas las corridas de `synchronize()` pasan ahora por una `syncQueue`
+    compartida. `fullSync()` conserva la deduplicación de `syncFlight` (y sigue
+    notificando a los `statusListeners`).
+  - **`refreshSync()`** (nuevo): encola un ciclo completo **nuevo** detrás de lo
+    que esté en vuelo y devuelve `SyncOutcome`. Es el pull que se pide justo
+    después de una escritura del servidor: lo que devuelve sí incluye esa
+    escritura.
+- **`src/payments/refresh.ts` (nuevo, puro).**
+  - `shouldRefreshAfterReconcile(result)` → sólo si `applied > 0` (revisar pagos
+    que fallaron o eran ajenos no deja nada nuevo que traer).
+  - `refreshOutcomeOf(outcome)` traduce el `SyncOutcome` a `{ok}` /
+    `{ok:false, status, message}` conservando el estado clasificado del HITO 5.
+  - `REFRESH_FAILURE_TEXT` (offline / auth / forbidden / schema / error) y
+    `reconcileRefreshText(result, outcome)` con tres estados: mientras corre
+    ("…actualizando el panel…"), pull ok ("…en el panel.") y pull fallido
+    ("…en el servidor · no se pudo refrescar el panel (motivo); se actualizará
+    en la próxima sincronización."). **Nunca** afirma "en el panel" sin un pull
+    exitoso.
+- **`src/hooks/usePaymentReconcile.ts`.** Tras `ok && applied > 0` ejecuta
+  `refreshSync()` y expone `refreshing` + `refresh`. Un error inesperado del
+  refresco se reporta como `{ok:false,status:'error'}` en vez de dejar el panel
+  sin explicación.
+- **`src/payments/PaymentsReconcile.tsx`.** Dibuja la línea de refresco (gris
+  mientras corre, verde si llegó, roja si no) y mantiene el ámbar de `truncated`.
+
+### Verificación ejecutada
+
+- `npm run typecheck` → OK.
+- `npx jest --forceExit` → **76 suites / 1239 tests** verde (antes 74/1220;
+  +2 suites, +19 tests).
+- `npm run test:logic` → **67 suites / 1151 tests** verde.
+- `npm run test:sync:wm` → **9 suites / 88 tests** verde.
+- `node scripts/preflight-branch.mjs` → OK.
+
+Tests nuevos / ampliados:
+
+- `__tests__/serialQueue.test.ts` (6): no solapamiento con tres tareas; una tarea
+  encolada arranca **después** de que la anterior termina (el caso que
+  `singleFlight` no cubre); no deduplica; resultado y error llegan al llamador
+  correcto; un fallo no bloquea la siguiente; `size()` cuenta en vuelo + cola.
+- `__tests__/paymentsRefresh.test.ts` (12): refresco sólo con `applied > 0`
+  (`failed`/`foreign`/`skipped` no cuentan); `refreshOutcomeOf` conserva estado y
+  mensaje, sin inventar texto cuando no hay mensaje; `REFRESH_FAILURE_TEXT` cubre
+  los cinco estados; los tres textos de `reconcileRefreshText`, incluido que un
+  fallo de permisos no se disfraza de "sin conexión" y que nunca se dice "en el
+  panel." sin pull ok.
+- `__tests__/payments.wm.test.ts` (+1, WatermelonDB + LokiJS reales): un cobro
+  escrito **después** de la primera sincronización llega al panel en el pull
+  siguiente — se verifica con `synchronize()` real, la suscripción real de
+  `PaymentsPanel` (`observeEventPayments`) y el conteo (sin duplicar).
+
+`package.json`: `test:logic` incluye las dos suites nuevas.
+
+### Límites honestos
+
+- **El refresco es un ciclo completo**, no un pull dirigido de `payments`: se
+  reusa el camino probado (paginación, solape, cifrado, `pushAll`) en vez de
+  duplicarlo. Cuesta lo mismo que el pull periódico; se dispara sólo cuando la
+  conciliación registró cobros, así que no cambia el consumo normal.
+- **`refreshSync()` no publica estado en el semáforo global** (`useSyncUI`): el
+  indicador de progreso es el de la propia tarjeta de conciliación. El semáforo
+  muestra el resultado del próximo ciclo del bucle.
+- **El pull corre después de la respuesta del servidor, no en su transacción:**
+  si otro dispositivo borra en físico… no aplica (no hay DELETE, HITO 58); si el
+  servidor revierte el cobro entre la respuesta y el pull, el pull trae el estado
+  real y es el que manda. Es lo deseable.
+- Sigue sin probarse contra Supabase real: la verificación end-to-end de
+  staging está en los pendientes de abajo.
+
+### Pendientes (actualizados)
+
+1. Supabase staging: aplicar `0003..0026`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`, `POST
+   /payments/checkout` y `POST /payments/reconcile` (incluido un evento con
+   >100 pagos para ver el barrido real).
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links, migración local v5→v6, panel COBROS
+   con totales, filtros, "Generar cobro", "Conciliar cobros" **y el refresco
+   inmediato del panel tras conciliar**).
+3. Una entrega real de Mercado Pago **de punta a punta**, incluida una
+   conciliación real de un pago perdido y la comprobación de que el cobro
+   aparece en el panel sin esperar el pull periódico.
+4. (opcional) Pull dirigido de `payments` en vez de ciclo completo (menos
+   requests cuando el evento tiene muchas tablas).
 5. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 6. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
 7. (opcional) Cursor persistente para conciliar eventos con >1000 pagos sin

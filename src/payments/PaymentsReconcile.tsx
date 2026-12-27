@@ -2,11 +2,15 @@
 //
 // El webhook enlaza pagos en tiempo real y `POST /payments/reconcile` recupera
 // los que Mercado Pago no logró entregar (reintentos finitos). Este botón pide
-// esa conciliación y muestra el resumen; el espejo local se actualiza en el
-// siguiente pull, igual que cualquier otro pago.
+// esa conciliación y muestra el resumen.
 //
-// Toda la interpretación vive en `payments/reconcile` (pura y testeada). Acá sólo
-// se dibuja el estado: cargando, error por código y conteos del servidor.
+// HITO 80: con cobros nuevos, el hook refresca el espejo local antes de
+// terminar, así el organizador ve el cobro en la lista en el acto. Si el
+// refresco no se pudo, se dice y se aclara cuándo llegará.
+//
+// Toda la interpretación vive en `payments/reconcile` y `payments/refresh`
+// (puras y testeadas). Acá sólo se dibuja el estado: cargando, error por código
+// y conteos del servidor.
 
 import React, { useState } from 'react';
 import { ActivityIndicator, Button, Text, View } from 'react-native';
@@ -16,9 +20,10 @@ import {
   buildReconcileRequest,
   reconcileSummaryText,
 } from './reconcile';
+import { reconcileRefreshText } from './refresh';
 
 export function PaymentsReconcile({ eventId }: { eventId: string }) {
-  const { loading, result, reconcile, reset } = usePaymentReconcile();
+  const { loading, refreshing, result, refresh, reconcile, reset } = usePaymentReconcile();
   const [formError, setFormError] = useState<string | null>(null);
 
   const onReconcile = async () => {
@@ -34,7 +39,10 @@ export function PaymentsReconcile({ eventId }: { eventId: string }) {
 
   const errorText =
     formError ?? (result && !result.ok ? RECONCILE_ERROR_TEXT[result.code] : null);
-  const successText = result && result.ok ? reconcileSummaryText(result.data) : null;
+  const indexed = result && result.ok ? result.data : null;
+  const successText = indexed ? reconcileSummaryText(indexed) : null;
+  const refreshText = indexed ? reconcileRefreshText(indexed, refresh) : null;
+  const refreshFailed = refresh !== null && !refresh.ok;
 
   return (
     <View style={{ padding: 8 }}>
@@ -52,11 +60,24 @@ export function PaymentsReconcile({ eventId }: { eventId: string }) {
         <Text
           style={{
             fontFamily: 'monospace',
-            color: result?.ok && result.data.truncated ? '#D29922' : '#3FB950',
+            color: indexed?.truncated ? '#D29922' : '#3FB950',
             marginTop: 4,
           }}
         >
           {successText}
+        </Text>
+      ) : null}
+
+      {refreshText ? (
+        <Text
+          style={{
+            fontFamily: 'monospace',
+            color: refreshFailed ? '#FF6B6B' : refreshing ? '#8B949E' : '#3FB950',
+            marginTop: 2,
+          }}
+        >
+          {refreshing ? '⏳ ' : ''}
+          {refreshText}
         </Text>
       ) : null}
     </View>

@@ -1,7 +1,10 @@
 // HITO 78: hook que inyecta sesión y `fetch` en `reconcileEventPayments`.
+// HITO 80: después de conciliar con cobros nuevos, refresca el espejo local
+// (`refreshSync`) para que el panel los muestre sin esperar al pull periódico.
 //
-// La lógica vive en `lib/paymentsClient` (pura y testeada); acá sólo se obtiene
-// el access token de Supabase y se expone el estado para la UI.
+// La lógica vive en `lib/paymentsClient` y `payments/refresh` (puras y
+// testeadas); acá sólo se obtiene el access token, se encadena el pull y se
+// expone el estado para la UI.
 
 import { useCallback, useMemo, useState } from 'react';
 import {
@@ -10,6 +13,12 @@ import {
   type ReconcileClientResult,
 } from '../lib/paymentsClient';
 import type { ReconcileRequestBody } from '../payments/reconcile';
+import {
+  refreshOutcomeOf,
+  shouldRefreshAfterReconcile,
+  type RefreshOutcome,
+} from '../payments/refresh';
+import { refreshSync } from '../sync/syncEngine';
 import { supabase } from '../lib/supabase';
 
 const API_BASE = process.env.EXPO_PUBLIC_API_URL ?? process.env.EXPO_PUBLIC_AI_API ?? '';
@@ -35,7 +44,9 @@ async function renewedToken(): Promise<string | null> {
 
 export function usePaymentReconcile() {
   const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [result, setResult] = useState<ReconcileClientResult | null>(null);
+  const [refresh, setRefresh] = useState<RefreshOutcome | null>(null);
 
   const deps = useMemo<CheckoutDeps>(
     () => ({
@@ -50,9 +61,26 @@ export function usePaymentReconcile() {
   const reconcile = useCallback(
     async (body: ReconcileRequestBody): Promise<ReconcileClientResult> => {
       setLoading(true);
+      setRefresh(null);
       try {
         const next = await reconcileEventPayments(deps, body);
         setResult(next);
+        if (next.ok && shouldRefreshAfterReconcile(next.data)) {
+          setRefreshing(true);
+          try {
+            setRefresh(refreshOutcomeOf(await refreshSync()));
+          } catch (error) {
+            // `refreshSync` no debería lanzar (clasifica el fallo), pero un
+            // error inesperado no puede dejar el panel sin explicación.
+            setRefresh({
+              ok: false,
+              status: 'error',
+              message: error instanceof Error ? error.message : String(error),
+            });
+          } finally {
+            setRefreshing(false);
+          }
+        }
         return next;
       } finally {
         setLoading(false);
@@ -61,7 +89,10 @@ export function usePaymentReconcile() {
     [deps],
   );
 
-  const reset = useCallback(() => setResult(null), []);
+  const reset = useCallback(() => {
+    setResult(null);
+    setRefresh(null);
+  }, []);
 
-  return { loading, result, reconcile, reset };
+  return { loading, refreshing, result, refresh, reconcile, reset };
 }
