@@ -839,6 +839,71 @@ end $$;
 
 reset role;
 
+-- HITO 83: el cursor del barrido de conciliación es sólo del backend.
+-- La tabla vive en `private` y las RPC son `security definer` ejecutables sólo
+-- por `service_role`: ningún cliente puede leer ni mover el cursor.
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"11111111-1111-1111-1111-111111111111","role":"authenticated"}';
+
+do $$
+begin
+  begin
+    perform public.payment_reconcile_cursor('a0000000-0000-0000-0000-000000000001');
+    raise exception 'authenticated: pudo leer el cursor de conciliación';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    perform public.set_payment_reconcile_cursor('a0000000-0000-0000-0000-000000000001', 1000);
+    raise exception 'authenticated: pudo escribir el cursor de conciliación';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    perform 1 from private.payment_reconcile_cursors;
+    raise exception 'authenticated: pudo leer la tabla del cursor';
+  exception when insufficient_privilege then null;
+  end;
+  raise notice 'HITO 83: authenticated no toca el cursor de conciliación OK';
+end $$;
+
+reset role;
+
+-- El runner corre como `rls_tester` (no superusuario) y no puede SET ROLE
+-- service_role, así que acá se verifica la frontera: los clientes no pueden
+-- ejecutar las RPC ni leer la tabla. El camino positivo (leer, guardar, reiniciar
+-- y rechazar argumentos inválidos) se ejercita con roles reales en
+-- `rls_isolation.mjs` (PGlite).
+do $$
+declare
+  v_anon_get boolean := has_function_privilege('anon', 'public.payment_reconcile_cursor(uuid)', 'EXECUTE');
+  v_auth_get boolean := has_function_privilege('authenticated', 'public.payment_reconcile_cursor(uuid)', 'EXECUTE');
+  v_svc_get boolean := has_function_privilege('service_role', 'public.payment_reconcile_cursor(uuid)', 'EXECUTE');
+  v_anon_set boolean := has_function_privilege('anon', 'public.set_payment_reconcile_cursor(uuid,integer,integer)', 'EXECUTE');
+  v_auth_set boolean := has_function_privilege('authenticated', 'public.set_payment_reconcile_cursor(uuid,integer,integer)', 'EXECUTE');
+  v_svc_set boolean := has_function_privilege('service_role', 'public.set_payment_reconcile_cursor(uuid,integer,integer)', 'EXECUTE');
+  -- Se consulta por OID: `rls_tester` no tiene USAGE sobre `private` y no podría
+  -- resolver el nombre de la tabla por texto.
+  v_auth_tbl boolean := coalesce((
+    select has_table_privilege('authenticated', c.oid, 'SELECT')
+      from pg_class c join pg_namespace n on n.oid = c.relnamespace
+     where n.nspname = 'private' and c.relname = 'payment_reconcile_cursors'), true);
+  v_anon_tbl boolean := coalesce((
+    select has_table_privilege('anon', c.oid, 'SELECT')
+      from pg_class c join pg_namespace n on n.oid = c.relnamespace
+     where n.nspname = 'private' and c.relname = 'payment_reconcile_cursors'), true);
+begin
+  if v_anon_get or v_auth_get or not v_svc_get then
+    raise exception 'lectura del cursor: privilegios anon=% auth=% svc=%', v_anon_get, v_auth_get, v_svc_get;
+  end if;
+  if v_anon_set or v_auth_set or not v_svc_set then
+    raise exception 'escritura del cursor: privilegios anon=% auth=% svc=%', v_anon_set, v_auth_set, v_svc_set;
+  end if;
+  if v_auth_tbl or v_anon_tbl then
+    raise exception 'la tabla del cursor quedó legible por clientes';
+  end if;
+
+  raise notice 'HITO 83: cursor de conciliación sólo service_role OK';
+end $$;
+
 rollback;
 
 \echo 'RLS isolation suite: PASS'

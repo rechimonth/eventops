@@ -74,6 +74,11 @@ export interface ReconcileResult {
   skipped: number;
   /** HITO 79: el servidor barrió hasta su tope y quedaron pagos sin revisar. */
   truncated: boolean;
+  /**
+   * HITO 83: fila desde la que seguirá el próximo barrido; `0` significa que
+   * esta corrida llegó al final. `null` si el backend no lo informó.
+   */
+  nextOffset: number | null;
 }
 
 export type ReconcileResponseParse =
@@ -94,17 +99,22 @@ export function parseReconcileResponse(raw: unknown): ReconcileResponseParse {
   // `truncated` es opcional (respuestas anteriores al HITO 79 no lo mandan),
   // pero si viene tiene que ser booleano: un `"true"` string no es un aviso.
   const truncated = body.truncated === undefined ? false : body.truncated;
+  // `nextOffset` también es opcional (backend previo al HITO 83), pero un valor
+  // presente tiene que ser un entero ≥ 0.
+  const rawNext = body.nextOffset;
+  const nextOffset = rawNext === undefined ? null : count(rawNext);
   if (
     found === null ||
     applied === null ||
     failed === null ||
     foreign === null ||
     skipped === null ||
-    typeof truncated !== 'boolean'
+    typeof truncated !== 'boolean' ||
+    (rawNext !== undefined && nextOffset === null)
   ) {
     return { ok: false, code: 'bad_response', message: RECONCILE_ERROR_TEXT.bad_response };
   }
-  return { ok: true, data: { found, applied, failed, foreign, skipped, truncated } };
+  return { ok: true, data: { found, applied, failed, foreign, skipped, truncated, nextOffset } };
 }
 
 /** Resumen del organizador: qué revisó Mercado Pago y cuánto se registró. */
@@ -123,7 +133,10 @@ export function reconcileSummaryText(result: ReconcileResult): string {
   // `foreign` no debería aparecer (el upstream filtra por event_id), pero si
   // surge es una señal de que algo devolvió pagos ajenos: se muestra, no se oculta.
   if (result.foreign > 0) parts.push(`${result.foreign} ajeno${result.foreign === 1 ? '' : 's'}`);
-  // Revisión incompleta: hay más pagos de los que entraron en el barrido.
-  if (result.truncated) parts.push('quedaron pagos sin revisar: volvé a conciliar');
+  // Revisión incompleta: hay más pagos de los que entraron en el barrido. Desde
+  // el HITO 83 la próxima corrida no repite lo ya revisado: sigue donde quedó.
+  if (result.truncated) {
+    parts.push('quedaron pagos sin revisar: volvé a conciliar y sigue donde quedó');
+  }
   return parts.join(' · ');
 }

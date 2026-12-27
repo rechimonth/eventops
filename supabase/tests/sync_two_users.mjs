@@ -144,6 +144,8 @@ await db.exec(readSql('supabase/migrations/0024_webhook_delivery_dedupe.sql'));
 await db.exec(readSql('supabase/migrations/0025_payments_ledger.sql'));
 // HITO 73: lectura de pagos por el dueño (vista + RLS).
 await db.exec(readSql('supabase/migrations/0026_payments_owner_read.sql'));
+// HITO 83: cursor del barrido de conciliación (sólo service_role).
+await db.exec(readSql('supabase/migrations/0027_payment_reconcile_cursor.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 

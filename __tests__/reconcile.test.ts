@@ -41,7 +41,34 @@ describe('parseReconcileResponse', () => {
   test('200 completo devuelve los conteos', () => {
     expect(parseReconcileResponse(full)).toEqual({
       ok: true,
-      data: { found: 5, applied: 2, failed: 1, foreign: 0, skipped: 1, truncated: false },
+      data: {
+        found: 5,
+        applied: 2,
+        failed: 1,
+        foreign: 0,
+        skipped: 1,
+        truncated: false,
+        nextOffset: null,
+      },
+    });
+  });
+
+  test('nextOffset presente se conserva (HITO 83)', () => {
+    expect(parseReconcileResponse({ ...full, truncated: true, nextOffset: 1000 })).toMatchObject({
+      ok: true,
+      data: { truncated: true, nextOffset: 1000 },
+    });
+  });
+
+  test.each([
+    ['string', '1000'],
+    ['negativo', -1],
+    ['decimal', 1.5],
+    ['null', null],
+  ])('nextOffset %s → bad_response', (_label, value) => {
+    expect(parseReconcileResponse({ ...full, nextOffset: value })).toMatchObject({
+      ok: false,
+      code: 'bad_response',
     });
   });
 
@@ -105,6 +132,7 @@ describe('reconcileSummaryText', () => {
     foreign: 0,
     skipped: 0,
     truncated: false,
+    nextOffset: null,
   };
 
   test('sin pagos en Mercado Pago', () => {
@@ -149,11 +177,13 @@ describe('reconcileSummaryText', () => {
     const text = reconcileSummaryText({ ...base, found: 100, applied: 100, truncated: true });
     expect(text).toContain('100 pagos revisados');
     expect(text).toContain('quedaron pagos sin revisar');
+    // HITO 83: el cursor persistente hace que la próxima corrida continúe.
+    expect(text).toContain('sigue donde quedó');
   });
 
   test('sin pagos pero incompleta tampoco se declara completa', () => {
     expect(reconcileSummaryText({ ...base, truncated: true })).toBe(
-      'Sin pagos nuevos en Mercado Pago. · quedaron pagos sin revisar: volvé a conciliar',
+      'Sin pagos nuevos en Mercado Pago. · quedaron pagos sin revisar: volvé a conciliar y sigue donde quedó',
     );
   });
 });

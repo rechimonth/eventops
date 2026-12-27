@@ -22,6 +22,7 @@ const result = (over: Partial<ReconcileResult> = {}): ReconcileResult => ({
   foreign: 0,
   skipped: 0,
   truncated: false,
+  nextOffset: null,
   ...over,
 });
 

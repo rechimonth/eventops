@@ -146,7 +146,14 @@ describe('searchAllMercadoPagoPayments', () => {
       fetchImpl,
       pageSize: 100,
     });
-    expect(res).toEqual({ ok: true, payments: [], skipped: 0, total: null, truncated: false });
+    expect(res).toEqual({
+      ok: true,
+      payments: [],
+      skipped: 0,
+      total: null,
+      truncated: false,
+      nextOffset: 0,
+    });
     expect(urls).toHaveLength(1);
   });
 
@@ -315,5 +322,107 @@ describe('searchAllMercadoPagoPayments', () => {
       pageSize: Number.NaN,
     });
     expect(limitOf(urls[0])).toBe(100);
+  });
+});
+
+describe('searchAllMercadoPagoPayments: continuación (HITO 83)', () => {
+  it('continúa desde el offset guardado y relee la cabecera', async () => {
+    const { fetchImpl, urls } = pagedFetch({
+      0: response({ results: ids(0, 2).map((id) => payment(id)), paging: { total: 6 } }),
+      4: response({ results: ids(4, 2).map((id) => payment(id)), paging: { total: 6 } }),
+    });
+    const res = await searchAllMercadoPagoPayments({
+      externalReference: EVENT_ID,
+      accessToken: 't',
+      fetchImpl,
+      pageSize: 2,
+      startOffset: 4,
+    });
+    expect(urls.map(offsetOf)).toEqual([0, 4]);
+    expect(res).toMatchObject({ ok: true, truncated: false, nextOffset: 0, total: 6 });
+    if (!res.ok) throw new Error('expected ok');
+    // La cabecera se revisa igual: un pago nuevo entra al principio del listado.
+    expect(res.payments.map((p) => p.id)).toEqual(['1000', '1001', '1004', '1005']);
+  });
+
+  it('al cortar por el techo dice dónde seguir', async () => {
+    const { fetchImpl, urls } = pagedFetch({
+      0: response({ results: ids(0, 2).map((id) => payment(id)), paging: { total: 10 } }),
+      2: response({ results: ids(2, 2).map((id) => payment(id)), paging: { total: 10 } }),
+    });
+    const res = await searchAllMercadoPagoPayments({
+      externalReference: EVENT_ID,
+      accessToken: 't',
+      fetchImpl,
+      pageSize: 2,
+      maxPayments: 4,
+    });
+    expect(urls.map(offsetOf)).toEqual([0, 2]);
+    expect(res).toMatchObject({ ok: true, truncated: true, nextOffset: 4 });
+  });
+
+  it('el techo cuenta filas desde el cursor, no desde la cabecera', async () => {
+    const { fetchImpl, urls } = pagedFetch({
+      0: response({ results: ids(0, 2).map((id) => payment(id)), paging: { total: 10 } }),
+      4: response({ results: ids(4, 2).map((id) => payment(id)), paging: { total: 10 } }),
+      6: response({ results: ids(6, 2).map((id) => payment(id)), paging: { total: 10 } }),
+    });
+    const res = await searchAllMercadoPagoPayments({
+      externalReference: EVENT_ID,
+      accessToken: 't',
+      fetchImpl,
+      pageSize: 2,
+      maxPayments: 4,
+      startOffset: 4,
+    });
+    expect(urls.map(offsetOf)).toEqual([0, 4, 6]);
+    expect(res).toMatchObject({ ok: true, truncated: true, nextOffset: 8 });
+  });
+
+  it('un cursor más allá del final termina y reinicia', async () => {
+    const { fetchImpl, urls } = pagedFetch({
+      0: response({ results: ids(0, 2).map((id) => payment(id)), paging: { total: 6 } }),
+      8: response({ results: [], paging: { total: 6 } }),
+    });
+    const res = await searchAllMercadoPagoPayments({
+      externalReference: EVENT_ID,
+      accessToken: 't',
+      fetchImpl,
+      pageSize: 2,
+      startOffset: 8,
+    });
+    expect(urls.map(offsetOf)).toEqual([0, 8]);
+    expect(res).toMatchObject({ ok: true, truncated: false, nextOffset: 0, total: 6 });
+  });
+
+  it('un startOffset inválido arranca en 0 sin pedir la cabecera dos veces', async () => {
+    for (const startOffset of [-5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const { fetchImpl, urls } = pagedFetch({
+        0: response({ results: [], paging: { total: 0 } }),
+      });
+      const res = await searchAllMercadoPagoPayments({
+        externalReference: EVENT_ID,
+        accessToken: 't',
+        fetchImpl,
+        pageSize: 2,
+        startOffset,
+      });
+      expect(urls.map(offsetOf)).toEqual([0]);
+      expect(res).toMatchObject({ ok: true, nextOffset: 0 });
+    }
+  });
+
+  it('un fallo en la cabecera aborta la continuación', async () => {
+    const { fetchImpl } = pagedFetch({
+      0: new Error('boom'),
+    });
+    const res = await searchAllMercadoPagoPayments({
+      externalReference: EVENT_ID,
+      accessToken: 't',
+      fetchImpl,
+      pageSize: 2,
+      startOffset: 4,
+    });
+    expect(res).toEqual({ ok: false, reason: 'upstream_error' });
   });
 });

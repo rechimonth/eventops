@@ -56,7 +56,15 @@ describe('reconcileEventPayments', () => {
 
     expect(result).toEqual({
       ok: true,
-      data: { found: 5, applied: 2, failed: 1, foreign: 0, skipped: 1, truncated: false },
+      data: {
+        found: 5,
+        applied: 2,
+        failed: 1,
+        foreign: 0,
+        skipped: 1,
+        truncated: false,
+        nextOffset: null,
+      },
     });
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe(`${BASE}/payments/reconcile`);

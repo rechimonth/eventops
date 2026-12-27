@@ -297,8 +297,14 @@ export interface SearchAllPaymentsInput
   extends Omit<SearchPaymentsInput, 'limit' | 'offset'> {
   /** Filas por página; se acota a 1..100. */
   pageSize?: number;
-  /** Tope de pagos a recorrer; al menos una página. */
+  /** Tope de filas a recorrer en esta corrida; al menos una página. */
   maxPayments?: number;
+  /**
+   * HITO 83: fila desde la que continuar un barrido anterior. El servidor
+   * persiste este valor por evento para no repetir siempre el mismo tramo de un
+   * evento con más pagos que el tope.
+   */
+  startOffset?: number;
 }
 
 export type SearchAllPaymentsResult =
@@ -309,6 +315,12 @@ export type SearchAllPaymentsResult =
       total: number | null;
       /** `true` si se alcanzó `maxPayments` con páginas todavía pendientes. */
       truncated: boolean;
+      /**
+       * Dónde continuar la próxima corrida: el offset alcanzado si se cortó por
+       * el tope, o `0` si esta corrida llegó al final del listado (la próxima
+       * vuelve a empezar y así se ven los pagos nuevos).
+       */
+      nextOffset: number;
     }
   | { ok: false; reason: SearchPaymentsFailureReason };
 
@@ -324,10 +336,16 @@ export type SearchAllPaymentsResult =
  *
  * Los pagos se deduplican por `id`: la paginación ordenada por
  * `date_last_updated` puede repetir una fila si se actualiza entre páginas.
+ *
+ * Continuación (HITO 83): con `startOffset > 0` el barrido arranca en esa fila
+ * pero **también** relee la primera página. El upstream ordena por
+ * `date_last_updated desc`, así que un pago nuevo entra al principio y quedaría
+ * fuera de la revisión hasta que el cursor diera la vuelta.
  */
 export async function searchAllMercadoPagoPayments({
   pageSize = MAX_SEARCH_LIMIT,
   maxPayments = DEFAULT_MAX_SEARCH_PAYMENTS,
+  startOffset = 0,
   ...input
 }: SearchAllPaymentsInput): Promise<SearchAllPaymentsResult> {
   const size = Number.isFinite(pageSize)
@@ -337,13 +355,26 @@ export async function searchAllMercadoPagoPayments({
     size,
     Number.isFinite(maxPayments) ? Math.trunc(maxPayments) : DEFAULT_MAX_SEARCH_PAYMENTS,
   );
+  const from = Number.isFinite(startOffset) ? Math.max(0, Math.trunc(startOffset)) : 0;
 
   const seen = new Set<string>();
   const payments: NormalisedPayment[] = [];
   let skipped = 0;
   let total: number | null = null;
-  let offset = 0;
 
+  if (from > 0) {
+    const head = await searchMercadoPagoPayments({ ...input, limit: size, offset: 0 });
+    if (!head.ok) return head;
+    if (head.total !== null) total = head.total;
+    for (const payment of head.payments) {
+      if (seen.has(payment.id)) continue;
+      seen.add(payment.id);
+      payments.push(payment);
+    }
+    skipped += head.skipped;
+  }
+
+  let offset = from;
   for (;;) {
     const page = await searchMercadoPagoPayments({ ...input, limit: size, offset });
     if (!page.ok) return page;
@@ -361,13 +392,13 @@ export async function searchAllMercadoPagoPayments({
     offset += rows;
 
     if (rows < size) {
-      return { ok: true, payments, skipped, total, truncated: false };
+      return { ok: true, payments, skipped, total, truncated: false, nextOffset: 0 };
     }
     if (total !== null && offset >= total) {
-      return { ok: true, payments, skipped, total, truncated: false };
+      return { ok: true, payments, skipped, total, truncated: false, nextOffset: 0 };
     }
-    if (offset >= cap) {
-      return { ok: true, payments, skipped, total, truncated: true };
+    if (offset - from >= cap) {
+      return { ok: true, payments, skipped, total, truncated: true, nextOffset: offset };
     }
   }
 }

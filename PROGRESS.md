@@ -7894,3 +7894,123 @@ con "No se pudo actualizar" y "próximo ciclo"; un fallo nunca dice
 
 > Cerrado en este hito: el pendiente #7 del HITO 81 ("reusar `refreshPayments`
 > para un botón 'actualizar cobros' manual").
+
+## HITO 83 — Cursor persistente de conciliación: el barrido deja de repetir el mismo tramo: COMPLETADO
+
+### Estado del entorno (ejecución HITO 83)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- La rama de trabajo **no** estaba en el clon: arrancó en `main` @ `9687a8e`
+  (shallow). PASO 0: `git fetch --depth=50 origin
+  openhands/eventops-sync-hardening` → **`7949f97` (HITOS 1–82)**,
+  `git checkout -B openhands/eventops-sync-hardening FETCH_HEAD`,
+  `node scripts/preflight-branch.mjs` → OK. No se creó otra rama.
+- `node_modules` **no existía**: una sola corrida de `npm ci --prefer-offline
+  --no-audit --no-fund --legacy-peer-deps` → OK. Línea base verificada antes de
+  escribir código: `typecheck` OK, `test:logic` 69/1179.
+- Este hito **sí** toca SQL: se instaló PostgreSQL 17 (`apt-get install -y
+  postgresql`, con `apt-get update` previo) y se corrieron `test:rls:pg` y
+  `test:sync:pg`.
+
+### El problema
+
+El HITO 79 puso techo al barrido de conciliación (`maxPayments`, 1000 filas) y
+el HITO 80 sólo avisaba `truncated`. Pero no había **memoria entre corridas**:
+un evento con más pagos que el techo volvía a barrer exactamente las mismas
+primeras páginas en cada toque de "Conciliar cobros". Los pagos del final del
+listado **nunca** entraban al libro y el aviso se repetía para siempre. Era el
+pendiente #6 del HITO 82 (dinero invisible, no cosmético).
+
+### Qué se agregó
+
+- **`supabase/migrations/0027_payment_reconcile_cursor.sql`** (nueva; no se
+  reescribió ninguna histórica):
+  - `private.payment_reconcile_cursors (event_id pk → events on delete cascade,
+    next_offset ≥ 0, total ≥ 0, updated_at)`, RLS activa y **sin grants** (ni
+    `service_role`: sólo se entra por RPC).
+  - `public.payment_reconcile_cursor(uuid) → int` (0 si no hay cursor) y
+    `public.set_payment_reconcile_cursor(uuid, int, int)` (upsert, rechaza offset
+    negativo con `22023` y evento inexistente con `23503`). Ambas `security
+    definer` con `search_path` fijo y **EXECUTE sólo para `service_role`**;
+    revocado de `public/anon/authenticated/service_role` y reotorgado al último.
+- **`functions/mercadopagoClient.ts`**: `searchAllMercadoPagoPayments` acepta
+  `startOffset` y devuelve `nextOffset`.
+  - Continuar `desde > 0` **también relee la primera página**: el upstream ordena
+    por `date_last_updated desc`, así que un pago nuevo entra al principio y
+    quedaría fuera hasta que el cursor diera la vuelta.
+  - `nextOffset = 0` cuando la corrida llegó al final (la próxima empieza de
+    nuevo y así ve lo nuevo); `nextOffset = offset alcanzado` cuando cortó por el
+    techo. El techo cuenta filas **desde el cursor**, no desde la cabecera.
+- **`functions/app.ts`**: `POST /payments/reconcile` lee el cursor antes de
+  buscar y lo guarda después, vía `service_role` (igual que `record_payment`; la
+  pertenencia del evento ya se comprobó con el cliente del usuario y RLS). La
+  respuesta suma `nextOffset` (siempre) y conserva `truncated` sólo cuando
+  aplica. Fallos degradados a propósito:
+  - cursor ilegible → barre desde 0 (repetir es idempotente, saltear no);
+  - cursor no guardable → **200 igual** (los pagos ya quedaron registrados;
+    responder error mentiría) y log para ops.
+- **`src/payments/reconcile.ts`**: `nextOffset: number | null` en
+  `ReconcileResult` (`null` si el backend no lo manda; presente e inválido →
+  `bad_response`) y el resumen pasa a "quedaron pagos sin revisar: volvé a
+  conciliar y sigue donde quedó".
+
+### Verificación ejecutada
+
+- `npm run typecheck` → OK.
+- `npx jest --forceExit` → **79 suites / 1285 tests** verde (antes 79/1271;
+  +14 tests).
+- `npm run test:logic` → **69 suites / 1193 tests** verde (antes 1179).
+- `npm run test:rls` (PGlite, roles reales con `SET ROLE`) → **220 passed**
+  (antes 209; +11 aserciones, incluidas las de 0027 y el camino positivo de las
+  RPC).
+- `bash scripts/test-rls.sh` (PostgreSQL 17 real, rol **no superusuario**
+  `rls_tester`) → **PASS**, con las aserciones nuevas de privilegios del cursor.
+- `npm run test:sync:pg` → **69 passed**. `npm run test:lww` → **28 passed**.
+  `npm run test:prune` → 20 + 20 passed. `npm run test:sync:wm` → **92 passed**.
+- `node scripts/preflight-branch.mjs` → OK.
+- Actualizadas las tres listas de replay (`rls_isolation.mjs` en sus dos puntos
+  —arranque e idempotencia `0003..0027`—, `scripts/test-rls.sh` y
+  `supabase/tests/sync_two_users.mjs`), más `migrationReplay.test.ts` verde.
+
+Tests nuevos: continuación por `startOffset` con relectura de cabecera, techo
+contado desde el cursor, cursor más allá del final, `startOffset` inválido, fallo
+de cabecera (sweep); cursor leído/guardado/reiniciado en el handler, cursor
+ilegible, cursor no guardable; `nextOffset` válido/ausente/inválido en el
+cliente; aserciones de privilegios y aislamiento de 0027 en PGlite y en
+PostgreSQL real.
+
+### Límites honestos
+
+- **Es un cursor por offset, no por clave.** Si un pago cambia de
+  `date_last_updated` durante el barrido, las filas se corren: se puede
+  **re-revisar** alguna (barato, `record_payment` es idempotente), pero no
+  saltear ninguna (lo que sube al principio lo cubre la relectura de cabecera).
+- **Sigue habiendo techo por request** (1000 filas + la cabecera ≤ 1100). Un
+  evento con 10 000 pagos necesita ~10 corridas, ahora **sin repetir** tramo.
+- **El cursor es del barrido, no de los pagos.** No dice qué pagos se vieron:
+  reiniciar a 0 al terminar es lo que garantiza que un pago corregido arriba se
+  vuelva a mirar en la vuelta siguiente.
+- Si el cursor no se puede guardar, la próxima corrida repite el tramo (queda
+  logueado; no se pierde dinero, se pierde tiempo).
+- Sin verificar en staging ni en dispositivo: el panel COBROS no cambió de UX,
+  sólo el texto final cuando el barrido quedó incompleto.
+
+### Pendientes (actualizados)
+
+1. Supabase staging: aplicar `0003..0027`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`, `POST
+   /payments/checkout` y `POST /payments/reconcile` (incluido un evento con
+   >1000 pagos para ver la **continuación** del barrido entre corridas).
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links, migración local v5→v6, panel COBROS
+   con totales, filtros, "Generar cobro", "Conciliar cobros", "Actualizar
+   cobros" y el refresco dirigido posterior).
+3. Una entrega real de Mercado Pago **de punta a punta**, incluida una
+   conciliación real de un pago perdido y una conciliación **en dos corridas**
+   sobre un evento con más de 1000 pagos.
+4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+
+> Cerrado en este hito: el pendiente #6 del HITO 82 ("cursor persistente para
+> conciliar eventos con >1000 pagos sin repetir el barrido completo").

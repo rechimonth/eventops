@@ -65,6 +65,16 @@ async function denied(fn, name) {
   }
 }
 
+/** Rechazo por código concreto (validación de argumentos, FK, ...). */
+async function rejectsWith(fn, code, name) {
+  try {
+    await fn();
+    ok(false, `${name} (expected ${code}, got success)`);
+  } catch (e) {
+    ok(e?.code === code, `${name} (${code}, got ${e?.code ?? e?.message})`);
+  }
+}
+
 const sameSet = (actual, expected) => {
   const a = [...actual].sort().join('|');
   const b = [...expected].sort().join('|');
@@ -256,6 +266,8 @@ await db.exec(readSql('supabase/migrations/0024_webhook_delivery_dedupe.sql'));
 await db.exec(readSql('supabase/migrations/0025_payments_ledger.sql'));
 // HITO 73: el dueño puede leer los pagos de sus eventos (vista + RLS).
 await db.exec(readSql('supabase/migrations/0026_payments_owner_read.sql'));
+// HITO 83: cursor persistente del barrido de conciliación.
+await db.exec(readSql('supabase/migrations/0027_payment_reconcile_cursor.sql'));
 
 const legacyRates = Object.fromEntries(
   (
@@ -1213,10 +1225,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0024_webhook_delivery_dedupe.sql'));
   await db.exec(readSql('supabase/migrations/0025_payments_ledger.sql'));
   await db.exec(readSql('supabase/migrations/0026_payments_owner_read.sql'));
+  await db.exec(readSql('supabase/migrations/0027_payment_reconcile_cursor.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0026 can be applied twice (idempotent)');
+ok(idempotent, '0003..0027 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (
@@ -1876,6 +1889,102 @@ await denied(
 await denied(
   () => as('anon', null, () => rows(`select id from public.payments`)),
   'HITO 73: anon cannot read the payments view',
+);
+
+// ==========================================================================
+// HITO 83: el cursor del barrido de conciliación es sólo del backend (0027)
+// ==========================================================================
+// La tabla vive en `private` y las dos RPC son `security definer` ejecutables
+// sólo por service_role. Un cliente no puede leer ni mover el cursor; el
+// backend ya comprobó la pertenencia del evento antes de tocarlo.
+const cursorPrivs = (
+  await db.query(
+    `select
+       has_function_privilege('anon', 'public.payment_reconcile_cursor(uuid)', 'EXECUTE') as anon_get,
+       has_function_privilege('authenticated', 'public.payment_reconcile_cursor(uuid)', 'EXECUTE') as auth_get,
+       has_function_privilege('service_role', 'public.payment_reconcile_cursor(uuid)', 'EXECUTE') as svc_get,
+       has_function_privilege('anon', 'public.set_payment_reconcile_cursor(uuid,integer,integer)', 'EXECUTE') as anon_set,
+       has_function_privilege('authenticated', 'public.set_payment_reconcile_cursor(uuid,integer,integer)', 'EXECUTE') as auth_set,
+       has_function_privilege('service_role', 'public.set_payment_reconcile_cursor(uuid,integer,integer)', 'EXECUTE') as svc_set,
+       has_table_privilege('authenticated', 'private.payment_reconcile_cursors', 'SELECT') as auth_tbl,
+       has_table_privilege('anon', 'private.payment_reconcile_cursors', 'SELECT') as anon_tbl`,
+  )
+).rows[0];
+ok(
+  cursorPrivs.anon_get === false &&
+    cursorPrivs.auth_get === false &&
+    cursorPrivs.svc_get === true &&
+    cursorPrivs.anon_set === false &&
+    cursorPrivs.auth_set === false &&
+    cursorPrivs.svc_set === true,
+  'HITO 83: the reconcile cursor RPCs are service_role-only',
+);
+ok(
+  cursorPrivs.auth_tbl === false && cursorPrivs.anon_tbl === false,
+  'HITO 83: clients have no privilege on the cursor table',
+);
+
+await denied(
+  () => as('authenticated', A, () => rows(`select public.payment_reconcile_cursor($1)`, [evA1])),
+  'HITO 83: authenticated cannot read the reconcile cursor',
+);
+await denied(
+  () =>
+    as('authenticated', A, () =>
+      rows(`select public.set_payment_reconcile_cursor($1, 1000, null)`, [evA1]),
+    ),
+  'HITO 83: authenticated cannot move the reconcile cursor',
+);
+await denied(
+  () => as('authenticated', A, () => rows(`select * from private.payment_reconcile_cursors`)),
+  'HITO 83: authenticated cannot read the cursor table',
+);
+
+const cursorStart = await as('service_role', null, async () =>
+  (await rows(`select public.payment_reconcile_cursor($1) as off`, [evA1]))[0].off,
+);
+ok(cursorStart === 0, `HITO 83: an event without cursor starts at 0 (got ${cursorStart})`);
+
+await as('service_role', null, () =>
+  rows(`select public.set_payment_reconcile_cursor($1, 1000, 1500)`, [evA1]),
+);
+const cursorSaved = await as('service_role', null, async () =>
+  (await rows(`select public.payment_reconcile_cursor($1) as off`, [evA1]))[0].off,
+);
+ok(cursorSaved === 1000, `HITO 83: the cursor is persisted per event (got ${cursorSaved})`);
+
+// Otro evento no comparte cursor.
+const otherCursor = await as('service_role', null, async () =>
+  (await rows(`select public.payment_reconcile_cursor($1) as off`, [evA2]))[0].off,
+);
+ok(otherCursor === 0, `HITO 83: the cursor is per event (got ${otherCursor})`);
+
+// Terminar el listado reinicia el cursor para que la próxima vuelta vea lo nuevo.
+await as('service_role', null, () =>
+  rows(`select public.set_payment_reconcile_cursor($1, 0, 1500)`, [evA1]),
+);
+const cursorReset = await as('service_role', null, async () =>
+  (await rows(`select public.payment_reconcile_cursor($1) as off`, [evA1]))[0].off,
+);
+ok(cursorReset === 0, `HITO 83: finishing the sweep restarts the cursor (got ${cursorReset})`);
+
+await rejectsWith(
+  () =>
+    as('service_role', null, () =>
+      rows(`select public.set_payment_reconcile_cursor($1, -1, null)`, [evA1]),
+    ),
+  '22023',
+  'HITO 83: a negative offset is rejected',
+);
+await rejectsWith(
+  () =>
+    as('service_role', null, () =>
+      rows(`select public.set_payment_reconcile_cursor($1, 100, null)`, [
+        'cccccccc-0000-0000-0000-000000000009',
+      ]),
+    ),
+  '23503',
+  'HITO 83: a cursor cannot be created for an unknown event',
 );
 
 await db.close();

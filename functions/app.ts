@@ -9,7 +9,7 @@ import {
   searchAllMercadoPagoPayments,
   type CreatePreferenceResult,
   type FetchPaymentResult,
-  type SearchPaymentsResult,
+  type SearchAllPaymentsResult,
 } from './mercadopagoClient';
 import { buildPreferencePayload, DEFAULT_PREFERENCE_TITLE } from './mercadopagoPreference';
 import {
@@ -97,8 +97,18 @@ export interface AppDeps {
   mercadopagoBackUrl?: string;
   /** Crea la preferencia de checkout (HITO 75), inyectable para pruebas. */
   createPreference?(payload: unknown): Promise<CreatePreferenceResult>;
-  /** Busca en Mercado Pago los pagos de un evento (HITO 77), inyectable. */
-  searchPayments?(externalReference: string): Promise<SearchPaymentsResult>;
+  /** Busca en Mercado Pago los pagos de un evento (HITO 77/HITO 83), inyectable. */
+  searchPayments?(
+    externalReference: string,
+    options?: { startOffset?: number },
+  ): Promise<SearchAllPaymentsResult>;
+  /**
+   * Cursor persistente del barrido de conciliación (HITO 83). Inyectable para
+   * pruebas deterministas; por defecto habla con `private.payment_reconcile_cursors`
+   * vía RPC `service_role`.
+   */
+  getReconcileCursor?(eventId: string): Promise<number>;
+  setReconcileCursor?(eventId: string, nextOffset: number, total: number | null): Promise<void>;
   /** LLM inyectable (Groq por defecto). */
   llm?(prompt: string, input: string): Promise<string>;
   fetchImpl?: typeof fetch;
@@ -537,14 +547,45 @@ export function createApp(deps: AppDeps): express.Express {
   // HITO 77: búsqueda en Mercado Pago de los pagos de un evento, para
   // reconciliar entregas del webhook que se perdieron (sus reintentos son
   // finitos). Reusa la normalización y `record_payment` del HITO 72.
+  //
+  // HITO 83: acepta un offset de arranque, para continuar un barrido anterior
+  // en vez de volver a recorrer siempre el mismo tramo.
   const searchPayments =
     deps.searchPayments ??
-    ((externalReference: string): Promise<SearchPaymentsResult> =>
+    ((externalReference: string, options?: { startOffset?: number }) =>
       searchAllMercadoPagoPayments({
         externalReference,
         accessToken: process.env.MERCADOPAGO_ACCESS_TOKEN,
         fetchImpl: doFetch,
+        startOffset: options?.startOffset,
       }));
+
+  // HITO 83: cursor del barrido de conciliación. Vive en `private` y sólo
+  // `service_role` puede ejecutar las RPC; la pertenencia del evento ya se
+  // comprobó arriba con el cliente del usuario y RLS. Un valor raro se trata
+  // como "sin cursor" (empezar de cero repite trabajo idempotente, no pierde
+  // pagos).
+  const getReconcileCursor =
+    deps.getReconcileCursor ??
+    (async (eventId: string): Promise<number> => {
+      const { data, error } = await serviceClient().rpc('payment_reconcile_cursor', {
+        p_event_id: eventId,
+      });
+      if (error) throw new Error('CURSOR_READ_FAILED');
+      const value = typeof data === 'number' ? data : Number(data ?? 0);
+      return Number.isInteger(value) && value >= 0 ? value : 0;
+    });
+
+  const setReconcileCursor =
+    deps.setReconcileCursor ??
+    (async (eventId: string, nextOffset: number, total: number | null): Promise<void> => {
+      const { error } = await serviceClient().rpc('set_payment_reconcile_cursor', {
+        p_event_id: eventId,
+        p_next_offset: nextOffset,
+        p_total: total,
+      });
+      if (error) throw new Error('CURSOR_WRITE_FAILED');
+    });
 
   // HITO 75: checkout propio del organizador. Crea una preferencia de Mercado
   // Pago con `external_reference = event_id`, para que el pago que llegue luego
@@ -628,7 +669,22 @@ export function createApp(deps: AppDeps): express.Express {
       if (error) return void res.status(500).json({ ok: false, error: 'internal' });
       if (!event) return void res.status(403).json({ ok: false, error: 'forbidden' });
 
-      const found = await searchPayments(eventId);
+      // HITO 83: el barrido continúa donde quedó la vez anterior. Sin cursor,
+      // un evento con más pagos que el techo revisaba siempre las mismas
+      // primeras páginas y los del final nunca entraban al libro. Si el cursor
+      // no se puede leer se barre desde el principio: repetir trabajo es
+      // idempotente, dejar pagos sin revisar no.
+      let startOffset = 0;
+      try {
+        startOffset = await getReconcileCursor(eventId);
+      } catch (error) {
+        console.error(
+          '[payments/reconcile] no se pudo leer el cursor:',
+          error instanceof Error ? error.message : error,
+        );
+      }
+
+      const found = await searchPayments(eventId, { startOffset });
       if (!found.ok) {
         console.warn('[payments/reconcile] búsqueda fallida:', found.reason);
         return void res
@@ -655,6 +711,19 @@ export function createApp(deps: AppDeps): express.Express {
         }
       }
 
+      const nextOffset =
+        Number.isInteger(found.nextOffset) && found.nextOffset >= 0 ? found.nextOffset : 0;
+      try {
+        await setReconcileCursor(eventId, nextOffset, found.total);
+      } catch (error) {
+        // Los pagos ya quedaron registrados: responder error mentiría sobre el
+        // resultado. Sin cursor, la próxima corrida repite el mismo tramo.
+        console.error(
+          '[payments/reconcile] no se pudo guardar el cursor:',
+          error instanceof Error ? error.message : error,
+        );
+      }
+
       return void res.status(200).json({
         ok: true,
         found: found.payments.length,
@@ -662,6 +731,8 @@ export function createApp(deps: AppDeps): express.Express {
         failed,
         foreign,
         skipped: found.skipped,
+        // Dónde sigue el próximo barrido; `0` significa que éste llegó al final.
+        nextOffset,
         // HITO 79: el barrido tiene un techo. Si quedaron páginas sin pedir se
         // dice explícitamente; nunca se presenta como una revisión completa.
         ...(found.truncated === true ? { truncated: true } : {}),
