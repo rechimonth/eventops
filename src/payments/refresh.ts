@@ -51,6 +51,27 @@ function cobros(count: number): string {
   return `${count} cobro${count === 1 ? '' : 's'} nuevo${count === 1 ? '' : 's'}`;
 }
 
+// HITO 82: refresco manual del panel COBROS.
+//
+// `payments` es pull-only: sin este botón, el organizador depende del pull
+// periódico (5 min) o de conciliar para ver un cobro recién generado. El botón
+// sólo pide un pull dirigido (una tabla, sin push, sin mover el cursor), así que
+// repetirlo es inocuo; se dice el resultado real, nunca "actualizado" a ciegas.
+
+export const MANUAL_REFRESH_RUNNING = 'Actualizando cobros…';
+export const MANUAL_REFRESH_OK = 'Cobros actualizados.';
+
+/**
+ * Línea de estado del botón "Actualizar cobros".
+ * `null` = todavía no se pidió nada (no hay nada que decir).
+ */
+export function manualRefreshText(running: boolean, outcome: RefreshOutcome | null): string | null {
+  if (running) return MANUAL_REFRESH_RUNNING;
+  if (outcome === null) return null;
+  if (outcome.ok) return MANUAL_REFRESH_OK;
+  return `No se pudo actualizar (${REFRESH_FAILURE_TEXT[outcome.status]}); el próximo ciclo los traerá.`;
+}
+
 /**
  * Línea que acompaña al resumen de conciliación. `null` = no hubo nada que
  * refrescar (la conciliación no registró cobros nuevos).

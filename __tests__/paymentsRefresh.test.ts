@@ -1,5 +1,8 @@
 import {
+  MANUAL_REFRESH_OK,
+  MANUAL_REFRESH_RUNNING,
   REFRESH_FAILURE_TEXT,
+  manualRefreshText,
   reconcileRefreshText,
   refreshOutcomeOf,
   shouldRefreshAfterReconcile,
@@ -107,5 +110,42 @@ describe('reconcileRefreshText (HITO 80)', () => {
     });
     expect(text).toContain('el servidor negó el acceso');
     expect(text).not.toContain('sin conexión');
+  });
+});
+
+// HITO 82: "Actualizar cobros" manual. Acá se fija qué se le dice al
+// organizador antes, durante y después del pull dirigido, sin afirmar nunca
+// "actualizado" cuando el pull falló.
+
+describe('manualRefreshText (HITO 82)', () => {
+  test('antes de pedir nada no hay línea de estado', () => {
+    expect(manualRefreshText(false, null)).toBeNull();
+  });
+
+  test('durante el pull se dice que está actualizando', () => {
+    expect(manualRefreshText(true, null)).toBe(MANUAL_REFRESH_RUNNING);
+    // Un resultado viejo no puede tapar el "actualizando" de la corrida nueva.
+    expect(manualRefreshText(true, { ok: true })).toBe(MANUAL_REFRESH_RUNNING);
+    expect(manualRefreshText(true, { ok: false, status: 'offline', message: null })).toBe(
+      MANUAL_REFRESH_RUNNING,
+    );
+  });
+
+  test('pull exitoso: se afirma que los cobros quedaron al día', () => {
+    expect(manualRefreshText(false, { ok: true })).toBe(MANUAL_REFRESH_OK);
+  });
+
+  test('pull fallido: se dice la causa y que el próximo ciclo los traerá', () => {
+    for (const status of ['offline', 'auth', 'forbidden', 'schema', 'error'] as const) {
+      const text = manualRefreshText(false, { ok: false, status, message: null });
+      expect(text).toContain(REFRESH_FAILURE_TEXT[status]);
+      expect(text).toContain('No se pudo actualizar');
+      expect(text).toContain('próximo ciclo');
+    }
+  });
+
+  test('nunca dice "actualizados" cuando falló', () => {
+    const text = manualRefreshText(false, { ok: false, status: 'offline', message: null });
+    expect(text).not.toBe(MANUAL_REFRESH_OK);
   });
 });

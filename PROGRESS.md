@@ -7798,3 +7798,99 @@ Tests nuevos:
 
 > Cerrado en este hito: el pendiente #4 del HITO 80 (pull dirigido de `payments`
 > en vez de ciclo completo).
+
+## HITO 82 — "Actualizar cobros" manual: el panel deja de esperar los 5 minutos: COMPLETADO
+
+### Estado del entorno (ejecución HITO 82)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- La rama de trabajo **no** estaba en el clon: arrancó en `main` @ `9687a8e`
+  (shallow). PASO 0: `git fetch --depth=50 origin
+  openhands/eventops-sync-hardening` → **`518b022` (HITOS 1–81)**,
+  `git checkout -B openhands/eventops-sync-hardening FETCH_HEAD`,
+  `node scripts/preflight-branch.mjs` → OK. No se creó otra rama.
+- `node_modules` **no existía**: `npm ci --prefer-offline --no-audit --no-fund
+  --legacy-peer-deps` → OK. Línea base verificada antes de escribir código.
+- Este hito no toca SQL: no se instaló PostgreSQL ni se corrieron
+  `test:rls:pg` / `test:sync:pg`.
+
+### El problema
+
+`payments` es **pull-only**: el panel COBROS lee el espejo local. Un cobro
+generado (`POST /payments/checkout`) o pagado en Mercado Pago sólo aparecía
+cuando corría el pull periódico (5 min) o al volver la app a primer plano. El
+único camino rápido era conciliar, y conciliar es otra operación (pregunta a
+Mercado Pago por pagos que el webhook no entregó), no "traeme lo que hay".
+
+### Qué se agregó
+
+- `src/payments/refresh.ts`: `manualRefreshText(running, outcome)` (puro) y las
+  constantes `MANUAL_REFRESH_RUNNING` / `MANUAL_REFRESH_OK`. Reglas:
+  - nada pedido todavía → `null` (no se muestra línea vacía);
+  - en vuelo → "Actualizando cobros…" **aunque** haya un resultado viejo (una
+    corrida nueva no puede mostrar el veredicto de la anterior);
+  - éxito → "Cobros actualizados.";
+  - fallo → "No se pudo actualizar (`causa`); el próximo ciclo los traerá.",
+    con la causa ya clasificada por `syncErrors` (offline/auth/forbidden/
+    schema/error). Nunca dice "actualizados" si el pull falló.
+- `src/hooks/usePaymentsRefresh.ts`: encadena `refreshPayments()` (HITO 81: pull
+  dirigido a `payments`, sin push, sin mover el cursor) y expone
+  `{ running, outcome, refresh, reset }`. Los toques repetidos se deduplican con
+  `createSingleFlight` (reuso de `src/sync/singleFlight.ts`): dos toques seguidos
+  **comparten** la corrida en vuelo en vez de encolar dos sincronizaciones. Un
+  error inesperado también se convierte en `RefreshOutcome` con causa, para que
+  el panel nunca quede mudo.
+- `src/payments/PaymentsRefresh.tsx`: botón "Actualizar cobros" (spinner mientras
+  corre) + línea de estado. Montado en COBROS entre "Conciliar cobros" y la
+  lista (`app/(organizer)/dashboard.tsx`).
+- La lista se actualiza sola: `PaymentsPanel` ya observa `payments`; el pull
+  escribe en el espejo local y el observer repinta.
+
+### Verificación ejecutada
+
+- `npm run typecheck` → OK.
+- `npx jest --forceExit` → **79 suites / 1271 tests** verde (antes 79/1266;
+  +5 tests).
+- `npm run test:logic` → **69 suites / 1179 tests** verde (antes 1174).
+- `node scripts/preflight-branch.mjs` → OK.
+
+Tests nuevos (en `__tests__/paymentsRefresh.test.ts`):
+`manualRefreshText` — sin pedido no hay línea; en vuelo gana al resultado viejo
+(éxito y fallo); éxito afirma actualización; las cinco causas de fallo aparecen
+con "No se pudo actualizar" y "próximo ciclo"; un fallo nunca dice
+"actualizados".
+
+### Límites honestos
+
+- **No cuenta "N nuevos".** No se compara antes/después: el pull es idempotente
+  y el observer repinta; inventar un conteo con dos observadores distintos sería
+  frágil. Se afirma "actualizados" (el pull terminó), no un número.
+- **Sólo `payments`.** Las otras seis tablas no se releen (garantía del HITO 81:
+  el cursor global no se mueve; el próximo ciclo completo las cubre).
+- **No empuja.** El trabajo local pendiente sigue pendiente; el botón es de
+  lectura.
+- La corrida se encola detrás de cualquier sync en vuelo (`syncQueue`): si hay
+  un pull completo corriendo, el botón espera a que termine. Es correcto, no
+  instantáneo.
+- Sin verificar en dispositivo (igual que el resto del panel COBROS).
+
+### Pendientes (actualizados)
+
+1. Supabase staging: aplicar `0003..0026`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `GET/POST /rsvp`, `/members/invite`,
+   `/ai/*`, `/health/ready`, `/health/cron`, `/.well-known/*`, `POST
+   /payments/checkout` y `POST /payments/reconcile` (incluido un evento con
+   >100 pagos para ver el barrido real).
+2. Verificación en dispositivo/dev build (background fetch, SecureStore, cámara,
+   cifrado, menú Share, deep link, app links, migración local v5→v6, panel COBROS
+   con totales, filtros, "Generar cobro", "Conciliar cobros", **"Actualizar
+   cobros"** y el refresco dirigido posterior).
+3. Una entrega real de Mercado Pago **de punta a punta**, incluida una
+   conciliación real de un pago perdido.
+4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+6. (opcional) Cursor persistente para conciliar eventos con >1000 pagos sin
+   repetir el barrido completo.
+
+> Cerrado en este hito: el pendiente #7 del HITO 81 ("reusar `refreshPayments`
+> para un botón 'actualizar cobros' manual").
