@@ -7,10 +7,20 @@
 // servidor. Este módulo es puro (sin React ni red) para verificar parseo,
 // validación de tabla e id y mensajes en CI; el transporte vive en
 // `childTrashClient` y el SQL en la migración 0030.
+//
+// HITO 91: con más tombstones que el tope, la lista pagina por keyset
+// (`updated_at` exacto + id), reusando los helpers de `trash.ts`.
 
 import { classifySyncError } from '../sync/syncErrors';
 import { formatLastSync } from '../sync/lastSync';
-import { isUuid, TRASH_ERROR_TEXT, type TrashErrorCode } from './trash';
+import {
+  isUuid,
+  keysetCursorFilter,
+  normalizeCursorTimestamp,
+  TRASH_ERROR_TEXT,
+  type TrashCursor,
+  type TrashErrorCode,
+} from './trash';
 
 /** Filas por tabla en la papelera de hijos. */
 export const CHILD_TRASH_LIMIT = 50;
@@ -109,6 +119,18 @@ export type ChildTrashParseResult =
   | { ok: true; items: DeletedChild[] }
   | { ok: false; code: 'bad_response'; message: string };
 
+/** Cursor keyset de una tabla hija: mismo formato exacto que el de eventos. */
+export type ChildTrashCursor = TrashCursor;
+
+/** Predicado PostgREST "después de este cursor"; `null` si no es confiable. */
+export function childCursorFilter(cursor: ChildTrashCursor | null | undefined): string | null {
+  return keysetCursorFilter(cursor);
+}
+
+function badResponse(): { ok: false; code: 'bad_response'; message: string } {
+  return { ok: false, code: 'bad_response', message: CHILD_TRASH_ERROR_TEXT.bad_response };
+}
+
 function field(row: unknown, key: string): unknown {
   return row && typeof row === 'object' ? (row as Record<string, unknown>)[key] : undefined;
 }
@@ -122,30 +144,95 @@ function toMs(value: unknown): number | null {
   return Number.isNaN(ms) || ms <= 0 ? null : ms;
 }
 
+interface ParsedChildRow {
+  child: DeletedChild;
+  /** `updated_at` exacto para el keyset; `null` si no vino paginable. */
+  cursorAt: string | null;
+}
+
+type ParsedChildRows =
+  | { ok: true; rows: ParsedChildRow[] }
+  | { ok: false; code: 'bad_response'; message: string };
+
 /**
- * Filas de una tabla hija con `is_deleted = true` -> entradas de papelera.
- * Estricto: una fila sin id válido o sin reloj de borrado invalida la lista
- * entera en vez de inventar datos o descartarla en silencio.
+ * Filas crudas -> entradas + reloj exacto. Estricto: una fila sin id válido o
+ * sin reloj de borrado invalida la lista entera en vez de inventar datos o
+ * descartarla en silencio.
  */
-export function parseChildTrashRows(table: RestorableChildTable, raw: unknown): ChildTrashParseResult {
-  if (!isRestorableChildTable(table) || !Array.isArray(raw)) {
-    return { ok: false, code: 'bad_response', message: CHILD_TRASH_ERROR_TEXT.bad_response };
-  }
+function parseChildRows(table: RestorableChildTable, raw: unknown): ParsedChildRows {
+  if (!isRestorableChildTable(table) || !Array.isArray(raw)) return badResponse();
 
   const labelKey = CHILD_LABEL_COLUMN[table];
-  const items: DeletedChild[] = [];
+  const rows: ParsedChildRow[] = [];
   for (const row of raw) {
     const id = field(row, 'id');
     const deletedAt = toMs(field(row, 'updated_at')) ?? toMs(field(row, 'last_write_at'));
-    if (!isUuid(id) || deletedAt === null) {
-      return { ok: false, code: 'bad_response', message: CHILD_TRASH_ERROR_TEXT.bad_response };
-    }
+    if (!isUuid(id) || deletedAt === null) return badResponse();
     const rawLabel = field(row, labelKey);
     const label =
       typeof rawLabel === 'string' && rawLabel.trim() ? rawLabel.trim() : '(sin nombre)';
-    items.push({ id, table, label, deletedAt });
+    rows.push({
+      child: { id, table, label, deletedAt },
+      cursorAt: normalizeCursorTimestamp(field(row, 'updated_at')),
+    });
   }
-  return { ok: true, items };
+  return { ok: true, rows };
+}
+
+/** Filas de una tabla hija con `is_deleted = true` -> entradas de papelera. */
+export function parseChildTrashRows(table: RestorableChildTable, raw: unknown): ChildTrashParseResult {
+  const parsed = parseChildRows(table, raw);
+  if (!parsed.ok) return parsed;
+  return { ok: true, items: parsed.rows.map((row) => row.child) };
+}
+
+export type ChildTrashPageResult =
+  | { ok: true; items: DeletedChild[]; nextCursor: ChildTrashCursor | null }
+  | { ok: false; code: 'bad_response'; message: string };
+
+/**
+ * Página de papelera de una tabla hija + cursor de continuación. Hay página
+ * siguiente cuando la página vino llena; el cursor es la última fila (orden
+ * `updated_at desc, id desc`). Si esa fila no trae un `updated_at` paginable,
+ * detenerse ahí perdería tombstones sin avisar: se reporta `bad_response`.
+ */
+export function parseChildTrashPage(
+  table: RestorableChildTable,
+  raw: unknown,
+  limit: number = CHILD_TRASH_LIMIT,
+): ChildTrashPageResult {
+  const size =
+    typeof limit === 'number' && Number.isInteger(limit) && limit > 0 ? limit : CHILD_TRASH_LIMIT;
+  const parsed = parseChildRows(table, raw);
+  if (!parsed.ok) return parsed;
+
+  const items = parsed.rows.map((row) => row.child);
+  if (items.length < size) return { ok: true, items, nextCursor: null };
+
+  const last = parsed.rows[parsed.rows.length - 1];
+  if (!last.cursorAt) return badResponse();
+  return { ok: true, items, nextCursor: { updatedAt: last.cursorAt, id: last.child.id } };
+}
+
+/**
+ * Une una página nueva a la lista ya cargada. La clave es tabla + id: el mismo
+ * uuid en dos tablas distintas son registros distintos, y una restauración no
+ * desplaza la posición keyset.
+ */
+export function mergeChildTrashPages(
+  existing: DeletedChild[],
+  incoming: DeletedChild[],
+): DeletedChild[] {
+  const key = (child: DeletedChild) => `${child.table}:${child.id}`;
+  const seen = new Set(existing.map(key));
+  const merged = [...existing];
+  for (const child of incoming) {
+    const id = key(child);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    merged.push(child);
+  }
+  return merged;
 }
 
 /** Texto de una fila: nombre y antigüedad del borrado. */

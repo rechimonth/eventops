@@ -5,6 +5,26 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 91)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- El clon arrancó en `main` @ `9687a8e` (shallow). PASO 0: `git fetch --depth=60
+  origin openhands/eventops-sync-hardening` → **`6d0d22c` (HITOS 1–90)**,
+  `git checkout -B openhands/eventops-sync-hardening FETCH_HEAD`,
+  `node scripts/preflight-branch.mjs` → OK (HEAD = origin). No se creó otra rama
+  y no hubo cambios locales que recuperar (`git status` sólo `.openhands/`).
+- `node_modules` **no existía**: `npm ci --prefer-offline --no-audit --no-fund
+  --legacy-peer-deps` → OK (1428 paquetes, 18 s).
+- Línea base verificada antes de escribir código: `npm run typecheck` → OK;
+  `test:logic` → **1326** verde.
+- PostgreSQL 17 nativo no está en este sandbox (`initdb`/`psql` ausentes). No se
+  instaló esta vez: el cambio es de cliente y el SQL del keyset se verificó con
+  PGlite, roles y claims reales (`test:rls`). `test:rls:pg` sigue pendiente de
+  un entorno con PostgreSQL (ver Pendientes).
+- Verificación final: `test:logic` **1340**, `test:rls` **290**, `test:sync:wm`
+  **106**, `test:sync:pg` **85**, `test:lww` **28**, `test:prune` **20**,
+  `tsc --noEmit` OK, preflight OK.
+
 ## Estado del entorno (ejecución HITO 90)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -8804,3 +8824,114 @@ lista de gestión— seguía siendo irreversible:
 4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
 6. (opcional) Paginar la papelera de hijos si un evento supera 50 borrados.
+
+## HITO 91 — La papelera de hijos pagina: más de 50 borrados por tabla ya son alcanzables: COMPLETADO
+
+### El agujero
+
+El HITO 90 dio vuelta atrás al borrado por fila, pero la lista se cortaba en
+`CHILD_TRASH_LIMIT = 50` por tabla sin forma de pedir el resto:
+
+- `listDeletedChildren` pedía siempre la primera página (`limit 50`, orden
+  `updated_at desc, id desc`) y el hook la mostraba como si fuera todo.
+- Un evento con más de 50 invitados borrados dejaba los tombstones viejos
+  inalcanzables: el organizador veía "Mostrando 50" y no había botón ni cursor.
+- La papelera de **eventos** ya paginaba por keyset desde el HITO 89; el hijo
+  se quedó atrás.
+
+### La corrección (code-only, sin backend nuevo)
+
+**Reuso del keyset de eventos (`src/trash/trash.ts`):**
+
+- `keysetCursorFilter(cursor)` pasa a ser el helper genérico
+  (`updated_at < t OR (updated_at = t AND id < i)`); `trashCursorFilter` queda
+  como alias, así el HITO 89 no cambia de comportamiento.
+- `normalizeCursorTimestamp` se exporta (validación del ISO del servidor contra
+  inyección) y `mergeById` generaliza la deduplicación; `mergeTrashPages`
+  delega en ella.
+
+**Papelera de hijos (`src/trash/childTrash.ts`, `childTrashClient.ts`):**
+
+- `ChildTrashCursor` (mismo formato que el de eventos: `updated_at` **texto
+  exacto** + id) y `childCursorFilter`.
+- `parseChildTrashPage(table, raw, limit)`: igual de estricto que
+  `parseTrashPage`. Sólo inventa cursor si la página vino **llena**; si la
+  última fila no trae un `updated_at` paginable, devuelve `bad_response` en vez
+  de detenerse en silencio y perder tombstones.
+- `mergeChildTrashPages`: deduplica por **tabla + id** (el mismo uuid en dos
+  tablas son registros distintos) conservando el orden de llegada.
+- `listDeletedChildren(store, eventId, table, cursor)` valida el cursor **antes**
+  de la red y devuelve `nextCursor`; `ChildTrashStore.list` recibe el cursor.
+
+**UI (`useChildTrash.ts`, `ChildTrashPanel.tsx`):**
+
+- Un cursor por tabla (`guests`, `providers`, `budget_items`,
+  `timeline_nodes`); `loadMore` avanza en paralelo sólo las tablas que todavía
+  tienen página siguiente y fusiona el resultado.
+- El panel muestra "Mostrando N registro(s) borrado(s)" y "Cargar más" cuando
+  alguna tabla tiene resto. Restaurar no reinicia cursores: el keyset no tiene
+  offsets que se desplacen.
+
+**Sin migración nueva.** Los índices parciales de `0030`
+(`(event_id, updated_at desc) where is_deleted`) ya sirven el rango; el cursor
+viaja como `.or()` de PostgREST **AND**eado con `event_id` e `is_deleted`, bajo
+el mismo RLS de `0003`/`0010`.
+
+### Decisiones
+
+- **El cursor viaja como texto ISO con microsegundos, nunca epoch ms** (misma
+  razón que el HITO 89): truncar a ms rompe el `eq` y saltea filas que comparten
+  microsegundo. La cascada y las inserciones en una sola sentencia producen
+  empates de `updated_at`; el desempate por `id` los resuelve.
+- **Cursor sólo con página llena**, y `bad_response` si esa fila no es paginable:
+  cortar callado es peor que fallar, porque el organizador creería que no hay
+  más borrados.
+- **Cursor corrupto no llega a la red**: `listDeletedChildren` corta con
+  `bad_response` (un cursor manipulado repetiría la página o inyectaría filtros).
+- **Tabla + id como clave de deduplicación**, no sólo id.
+
+### Pruebas (todas ejecutadas)
+
+- `__tests__/childTrash.test.ts` (**+11**): `childCursorFilter` exacto y
+  normalizado (+ rechazo de cursores manipulados/vacíos), `parseChildTrashPage`
+  (página llena deja cursor con microsegundos, incompleta no inventa cursor,
+  última fila sin `updated_at` → `bad_response`, tope inválido, tabla fuera de
+  la lista) y `mergeChildTrashPages` (sin duplicados, mismo uuid en otra tabla
+  es otro registro, la página siguiente se agrega al final).
+- `__tests__/childTrashClient.test.ts` (**+3**): página llena devuelve el cursor
+  exacto de la última fila, el cursor se reenvía al almacén, un cursor corrupto
+  no llega a la red.
+- `supabase/tests/rls_isolation.mjs` (**+6**, PGlite con roles y claims reales):
+  cinco tombstones insertados en **una sola sentencia** (mismo `now()`) paginan
+  `2,2,1` **sin huecos ni repetidos**; la misma consulta para el otro inquilino
+  devuelve **0** filas (RLS); restaurar una fila **entre páginas** la saca del
+  resultado y los 4 restantes siguen alcanzables.
+- Estado verde local: `test:logic` **1340** (antes 1326), `test:rls` **290**
+  (antes 284), `test:sync:wm` **106**, `test:sync:pg` **85**, `test:lww` **28**,
+  `test:prune` **20**, `tsc --noEmit` OK, preflight OK.
+
+### Límites honestos
+
+- **Necesita conexión**, igual que el resto de la papelera: los tombstones viven
+  en el servidor.
+- **Tope de 50 por página**: un evento con cientos de borrados necesita varias
+  pulsaciones de "Cargar más" (es paginación, no carga infinita automática).
+- **El índice parcial no incluye `id`**: el desempate se aplica como filtro.
+  Con páginas de 50 es irrelevante; a volúmenes muy altos convendría
+  `(event_id, updated_at desc, id desc) where is_deleted`.
+- **Sin verificar en dispositivo/dev build**: validado por typecheck, tests del
+  cliente y PGlite, no en UI real.
+
+### Pendientes (actualizado)
+
+1. Supabase staging: aplicar `0003..0030`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`,
+   `/health/ready`, `/health/cron`, `/.well-known/*`, `POST /payments/checkout`,
+   `POST /payments/reconcile`, `rpc restore_event`, `rpc restore_child`.
+2. Verificación en dispositivo/dev build (SecureStore, WatermelonDB **incl.
+   migración local v5→v6**, cámara, cifrado, Share, deep link, app links, panel
+   COBROS, semáforo, cascada de borrado, papelera de eventos paginada y
+   papelera de hijos paginada).
+3. Una entrega real de Mercado Pago de punta a punta.
+4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).

@@ -16,23 +16,31 @@ import {
   CHILD_LABEL_COLUMN,
   CHILD_TRASH_LIMIT,
   RESTORABLE_CHILD_TABLES,
+  childCursorFilter,
+  mergeChildTrashPages,
+  type ChildTrashCursor,
   type DeletedChild,
   type RestorableChildTable,
 } from '../trash/childTrash';
 
 function supabaseChildTrashStore(): ChildTrashStore {
   return {
-    list: (table, eventId, limit) =>
-      Promise.resolve(
-        supabase
-          .from(table)
-          .select(`id,${CHILD_LABEL_COLUMN[table]},updated_at,last_write_at`)
-          .eq('event_id', eventId)
-          .eq('is_deleted', true)
+    list: (table, eventId, limit, cursor) => {
+      const base = supabase
+        .from(table)
+        .select(`id,${CHILD_LABEL_COLUMN[table]},updated_at,last_write_at`)
+        .eq('event_id', eventId)
+        .eq('is_deleted', true);
+      const filter = cursor ? childCursorFilter(cursor) : null;
+      if (cursor && !filter) throw new Error('invalid child trash cursor');
+      const filtered = filter ? base.or(filter) : base;
+      return Promise.resolve(
+        filtered
           .order('updated_at', { ascending: false })
           .order('id', { ascending: false })
           .limit(Math.min(limit, CHILD_TRASH_LIMIT)),
-      ),
+      );
+    },
     restore: (eventId, table, id) =>
       Promise.resolve(
         supabase.rpc('restore_child', {
@@ -44,10 +52,18 @@ function supabaseChildTrashStore(): ChildTrashStore {
   };
 }
 
+type Cursors = Record<RestorableChildTable, ChildTrashCursor | null>;
+
+function emptyCursors(): Cursors {
+  return { guests: null, providers: null, budget_items: null, timeline_nodes: null };
+}
+
 export function useChildTrash(eventId: string | null) {
   const store = useMemo(supabaseChildTrashStore, []);
   const [items, setItems] = useState<DeletedChild[]>([]);
+  const [cursors, setCursors] = useState<Cursors>(emptyCursors);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [restoring, setRestoring] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -55,6 +71,7 @@ export function useChildTrash(eventId: string | null) {
   const refresh = useCallback(async () => {
     if (!eventId) {
       setItems([]);
+      setCursors(emptyCursors());
       return;
     }
     setLoading(true);
@@ -69,11 +86,16 @@ export function useChildTrash(eventId: string | null) {
         // que la papelera está incompleta, no creer que no hay nada borrado.
         setError(failed.message);
         setItems([]);
+        setCursors(emptyCursors());
         return;
       }
-      setItems(
-        results.flatMap((result) => (result.ok ? result.items : [])),
-      );
+      const next: Cursors = emptyCursors();
+      RESTORABLE_CHILD_TABLES.forEach((table, index) => {
+        const result = results[index];
+        if (result.ok) next[table] = result.nextCursor;
+      });
+      setItems(results.flatMap((result) => (result.ok ? result.items : [])));
+      setCursors(next);
     } finally {
       setLoading(false);
     }
@@ -82,6 +104,39 @@ export function useChildTrash(eventId: string | null) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  const loadMore = useCallback(async () => {
+    if (!eventId || loading || loadingMore) return;
+    const pending = RESTORABLE_CHILD_TABLES.filter((table) => cursors[table] !== null);
+    if (pending.length === 0) return;
+
+    setLoadingMore(true);
+    setError(null);
+    try {
+      const results = await Promise.all(
+        pending.map((table) => listDeletedChildren(store, eventId, table, cursors[table])),
+      );
+      const failed = results.find((result) => !result.ok);
+      if (failed && !failed.ok) {
+        setError(failed.message);
+        return;
+      }
+      const next: Cursors = { ...cursors };
+      const incoming: DeletedChild[] = [];
+      pending.forEach((table, index) => {
+        const result = results[index];
+        if (!result.ok) return;
+        next[table] = result.nextCursor;
+        incoming.push(...result.items);
+      });
+      // El keyset no tiene offsets que se desplacen: la posición del organizador
+      // se conserva aunque haya restaurado una fila entre páginas.
+      setItems((previous) => mergeChildTrashPages(previous, incoming));
+      setCursors(next);
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [cursors, eventId, loading, loadingMore, store]);
 
   const restore = useCallback(
     async (table: RestorableChildTable, id: string) => {
@@ -112,5 +167,16 @@ export function useChildTrash(eventId: string | null) {
     [eventId, store],
   );
 
-  return { items, loading, restoring, error, notice, refresh, restore };
+  return {
+    items,
+    loading,
+    loadingMore,
+    restoring,
+    error,
+    notice,
+    hasMore: RESTORABLE_CHILD_TABLES.some((table) => cursors[table] !== null),
+    refresh,
+    loadMore,
+    restore,
+  };
 }

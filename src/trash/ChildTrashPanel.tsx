@@ -19,9 +19,10 @@ import { useChildTrash } from '../hooks/useChildTrash';
 const monospace = { fontFamily: 'monospace' as const };
 
 export function ChildTrashPanel({ eventId }: { eventId: string }) {
-  const { items, loading, restoring, error, notice, refresh, restore } = useChildTrash(eventId);
+  const { items, loading, loadingMore, restoring, error, notice, hasMore, refresh, loadMore, restore } =
+    useChildTrash(eventId);
   const now = Date.now();
-  const busy = loading || restoring !== null;
+  const busy = loading || loadingMore || restoring !== null;
 
   return (
     <View style={{ marginTop: 16 }}>
@@ -40,30 +41,42 @@ export function ChildTrashPanel({ eventId }: { eventId: string }) {
       ) : items.length === 0 ? (
         <Text style={monospace}>No hay registros borrados en este evento</Text>
       ) : (
-        RESTORABLE_CHILD_TABLES.map((table) => {
-          const rows = items.filter((item) => item.table === table);
-          if (rows.length === 0) return null;
-          return (
-            <View key={table} style={{ marginTop: 8 }}>
-              <Text style={monospace}>
-                {CHILD_TABLE_LABEL[table]} ({rows.length})
-              </Text>
-              {rows.map((item) => (
-                <View
-                  key={item.id}
-                  style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 4 }}
-                >
-                  <Text style={{ ...monospace, flex: 1 }}>{formatChildTrashLine(item, now)}</Text>
-                  <Button
-                    title={restoring === item.id ? 'Restaurando…' : 'Restaurar'}
-                    onPress={() => void restore(item.table, item.id)}
-                    disabled={restoring !== null}
-                  />
-                </View>
-              ))}
+        <>
+          {RESTORABLE_CHILD_TABLES.map((table) => {
+            const rows = items.filter((item) => item.table === table);
+            if (rows.length === 0) return null;
+            return (
+              <View key={table} style={{ marginTop: 8 }}>
+                <Text style={monospace}>
+                  {CHILD_TABLE_LABEL[table]} ({rows.length})
+                </Text>
+                {rows.map((item) => (
+                  <View
+                    key={item.id}
+                    style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 4 }}
+                  >
+                    <Text style={{ ...monospace, flex: 1 }}>{formatChildTrashLine(item, now)}</Text>
+                    <Button
+                      title={restoring === item.id ? 'Restaurando…' : 'Restaurar'}
+                      onPress={() => void restore(item.table, item.id)}
+                      disabled={restoring !== null}
+                    />
+                  </View>
+                ))}
+              </View>
+            );
+          })}
+          <Text style={monospace}>Mostrando {items.length} registro(s) borrado(s)</Text>
+          {hasMore ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 4 }}>
+              <Button
+                title={loadingMore ? 'Cargando más…' : 'Cargar más'}
+                onPress={() => void loadMore()}
+                disabled={busy}
+              />
             </View>
-          );
-        })
+          ) : null}
+        </>
       )}
     </View>
   );

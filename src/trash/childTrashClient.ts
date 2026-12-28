@@ -13,11 +13,13 @@ import { isUuid, parseRestoreCount, TRASH_ERROR_TEXT } from './trash';
 import {
   CHILD_TRASH_ERROR_TEXT,
   CHILD_TRASH_LIMIT,
+  childCursorFilter,
   childRestoreOutcome,
   childTrashErrorOf,
   isRestorableChildTable,
-  parseChildTrashRows,
+  parseChildTrashPage,
   type ChildRestoreOutcome,
+  type ChildTrashCursor,
   type ChildTrashErrorCode,
   type DeletedChild,
   type RestorableChildTable,
@@ -29,6 +31,7 @@ export interface ChildTrashStore {
     table: RestorableChildTable,
     eventId: string,
     limit: number,
+    cursor: ChildTrashCursor | null,
   ): Promise<{ data: unknown; error: unknown }>;
   restore(
     eventId: string,
@@ -38,7 +41,7 @@ export interface ChildTrashStore {
 }
 
 export type ChildTrashListResult =
-  | { ok: true; items: DeletedChild[] }
+  | { ok: true; items: DeletedChild[]; nextCursor: ChildTrashCursor | null }
   | { ok: false; code: ChildTrashErrorCode; message: string };
 
 function normalizedUuid(value: unknown): string {
@@ -49,6 +52,7 @@ export async function listDeletedChildren(
   store: ChildTrashStore,
   eventId: string,
   table: RestorableChildTable,
+  cursor: ChildTrashCursor | null = null,
 ): Promise<ChildTrashListResult> {
   if (!isRestorableChildTable(table)) {
     return { ok: false, code: 'invalid_table', message: CHILD_TRASH_ERROR_TEXT.invalid_table };
@@ -57,18 +61,23 @@ export async function listDeletedChildren(
   if (!isUuid(event)) {
     return { ok: false, code: 'invalid_id', message: CHILD_TRASH_ERROR_TEXT.invalid_id };
   }
+  if (cursor !== null && childCursorFilter(cursor) === null) {
+    // Un cursor corrupto repetiría la primera página o inyectaría filtros:
+    // mejor detenerse que mostrar una lista que miente.
+    return { ok: false, code: 'bad_response', message: CHILD_TRASH_ERROR_TEXT.bad_response };
+  }
 
   let response: { data: unknown; error: unknown };
   try {
-    response = await store.list(table, event, CHILD_TRASH_LIMIT);
+    response = await store.list(table, event, CHILD_TRASH_LIMIT, cursor);
   } catch (error) {
     return { ok: false, ...childTrashErrorOf(error) };
   }
   if (response.error) return { ok: false, ...childTrashErrorOf(response.error) };
 
-  const parsed = parseChildTrashRows(table, response.data);
+  const parsed = parseChildTrashPage(table, response.data, CHILD_TRASH_LIMIT);
   if (!parsed.ok) return { ok: false, code: parsed.code, message: parsed.message };
-  return { ok: true, items: parsed.items };
+  return { ok: true, items: parsed.items, nextCursor: parsed.nextCursor };
 }
 
 export type ChildRestoreResult =

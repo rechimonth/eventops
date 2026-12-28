@@ -2634,6 +2634,94 @@ ok(
   'HITO 90: the child of the deleted event stayed deleted',
 );
 
+// ---- HITO 91: la papelera de hijos pagina por keyset ----------------------
+// La UI carga 50 tombstones por tabla; con más, el keyset
+// `updated_at < t OR (updated_at = t AND id < i)` tiene que devolver cada fila
+// exactamente una vez. El caso que rompe un cursor sólo por fecha es el empate
+// de reloj: aquí las 5 filas nacen en una sola sentencia y comparten `now()`.
+const keysetIds = [randomUUID(), randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+await db.query(
+  `insert into public.guests (id, event_id, full_name, invite_slug, is_deleted) values
+     ($1, $6, 'Keyset 1', 'slug-keyset-1', true),
+     ($2, $6, 'Keyset 2', 'slug-keyset-2', true),
+     ($3, $6, 'Keyset 3', 'slug-keyset-3', true),
+     ($4, $6, 'Keyset 4', 'slug-keyset-4', true),
+     ($5, $6, 'Keyset 5', 'slug-keyset-5', true)`,
+  [...keysetIds, evChild],
+);
+
+// Consulta equivalente al `.or()` que emite el cliente en PostgREST.
+const childPage = (role, user, after) =>
+  as(role, user, () =>
+    rows(
+      `select id, updated_at::text as at
+         from public.guests
+        where event_id = $1
+          and is_deleted
+          and ($2::timestamptz is null
+               or updated_at < $2::timestamptz
+               or (updated_at = $2::timestamptz and id < $3::uuid))
+        order by updated_at desc, id desc
+        limit $4`,
+      [evChild, after?.at ?? null, after?.id ?? null, 2],
+    ),
+  );
+
+const pageSizes = [];
+const sweptIds = [];
+let pageCursor = null;
+for (let page = 0; page < 4; page += 1) {
+  const batch = await childPage('authenticated', A, pageCursor);
+  pageSizes.push(batch.length);
+  sweptIds.push(...batch.map((r) => r.id));
+  if (batch.length < 2) break;
+  const last = batch[batch.length - 1];
+  pageCursor = { at: last.at, id: last.id };
+}
+ok(
+  pageSizes.join(',') === '2,2,1',
+  `HITO 91: a tied clock still pages 2,2,1 (got ${pageSizes.join(',')})`,
+);
+ok(
+  new Set(sweptIds).size === 5 && sameSet(sweptIds, keysetIds),
+  'HITO 91: the keyset sweep returns each tombstone exactly once (no gaps, no repeats)',
+);
+ok(
+  (await childPage('authenticated', B, null)).length === 0,
+  "HITO 91: the paginated query is RLS-scoped; another tenant's page is empty",
+);
+
+// Restaurar entre páginas no desplaza el cursor: la fila restaurada sale del
+// resultado y las que quedan siguen alcanzables.
+const keysetPage1 = await childPage('authenticated', A, null);
+const keysetPage2 = await childPage('authenticated', A, {
+  at: keysetPage1[1].at,
+  id: keysetPage1[1].id,
+});
+const resurrected = keysetPage2[0]?.id;
+const restoredBetweenPages = await as('authenticated', A, () =>
+  rows(`select public.restore_child($1, 'guests', $2) as n`, [evChild, resurrected]),
+);
+ok(Number(restoredBetweenPages[0]?.n) === 1, 'HITO 91: a tombstone is restored between pages');
+
+const afterRestore = [];
+let cursorAfterRestore = null;
+for (let page = 0; page < 4; page += 1) {
+  const batch = await childPage('authenticated', A, cursorAfterRestore);
+  afterRestore.push(...batch.map((r) => r.id));
+  if (batch.length < 2) break;
+  const last = batch[batch.length - 1];
+  cursorAfterRestore = { at: last.at, id: last.id };
+}
+ok(
+  !afterRestore.includes(resurrected),
+  'HITO 91: the restored tombstone disappears from later pages',
+);
+ok(
+  new Set(afterRestore).size === 4 && sameSet(afterRestore, keysetIds.filter((id) => id !== resurrected)),
+  'HITO 91: the remaining 4 tombstones are still reachable after a mid-sweep restore',
+);
+
 
 await db.close();
 

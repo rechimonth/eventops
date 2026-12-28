@@ -14,6 +14,7 @@ import {
 import {
   CHILD_TRASH_ERROR_TEXT,
   CHILD_TRASH_LIMIT,
+  type ChildTrashCursor,
   type RestorableChildTable,
 } from '../src/trash/childTrash';
 
@@ -22,7 +23,12 @@ const ID = '11111111-1111-4111-8111-111111111111';
 
 interface Recorder {
   store: ChildTrashStore;
-  listCalls: { table: RestorableChildTable; eventId: string; limit: number }[];
+  listCalls: {
+    table: RestorableChildTable;
+    eventId: string;
+    limit: number;
+    cursor: ChildTrashCursor | null;
+  }[];
   restoreCalls: { eventId: string; table: RestorableChildTable; id: string }[];
 }
 
@@ -38,9 +44,9 @@ function recorder(overrides: Partial<ChildTrashStore> = {}): Recorder {
     listCalls,
     restoreCalls,
     store: {
-      list: async (table, eventId, limit) => {
-        listCalls.push({ table, eventId, limit });
-        return base.list(table, eventId, limit);
+      list: async (table, eventId, limit, cursor) => {
+        listCalls.push({ table, eventId, limit, cursor });
+        return base.list(table, eventId, limit, cursor);
       },
       restore: async (eventId, table, id) => {
         restoreCalls.push({ eventId, table, id });
@@ -48,6 +54,11 @@ function recorder(overrides: Partial<ChildTrashStore> = {}): Recorder {
       },
     },
   };
+}
+
+/** uuid determinista para llenar una página. */
+function syntheticId(index: number): string {
+  return `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`;
 }
 
 describe('listDeletedChildren', () => {
@@ -59,13 +70,57 @@ describe('listDeletedChildren', () => {
       }),
     });
     const result = await listDeletedChildren(fake.store, EVENT, 'guests');
-    expect(fake.listCalls).toEqual([{ table: 'guests', eventId: EVENT, limit: CHILD_TRASH_LIMIT }]);
+    expect(fake.listCalls).toEqual([
+      { table: 'guests', eventId: EVENT, limit: CHILD_TRASH_LIMIT, cursor: null },
+    ]);
     expect(result).toEqual({
       ok: true,
       items: [
         { id: ID, table: 'guests', label: 'Ana', deletedAt: Date.parse('2026-12-20T10:00:00Z') },
       ],
+      nextCursor: null,
     });
+  });
+
+  test('una página llena devuelve el cursor exacto de la última fila', async () => {
+    const rows = Array.from({ length: CHILD_TRASH_LIMIT }, (_, index) => ({
+      id: syntheticId(index),
+      full_name: `Invitado ${index}`,
+      updated_at: `2026-12-20T10:00:00.${String(index).padStart(6, '0')}+00:00`,
+    }));
+    const fake = recorder({ list: async () => ({ data: rows, error: null }) });
+    const result = await listDeletedChildren(fake.store, EVENT, 'guests');
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const last = rows[rows.length - 1];
+    expect(result.nextCursor).toEqual({
+      updatedAt: last.updated_at.replace('+00:00', 'Z'),
+      id: last.id,
+    });
+  });
+
+  test('reenvía el cursor al almacén para pedir la página siguiente', async () => {
+    const cursor: ChildTrashCursor = { updatedAt: '2026-12-20T10:00:00.123456Z', id: ID };
+    const fake = recorder();
+    const result = await listDeletedChildren(fake.store, EVENT, 'providers', cursor);
+    expect(result.ok).toBe(true);
+    expect(fake.listCalls).toEqual([
+      { table: 'providers', eventId: EVENT, limit: CHILD_TRASH_LIMIT, cursor },
+    ]);
+  });
+
+  test('un cursor corrupto no llega a la red', async () => {
+    const fake = recorder();
+    const result = await listDeletedChildren(fake.store, EVENT, 'guests', {
+      updatedAt: '2026-12-20T10:00:00Z,or(id.gt.0000)',
+      id: ID,
+    });
+    expect(result).toEqual({
+      ok: false,
+      code: 'bad_response',
+      message: CHILD_TRASH_ERROR_TEXT.bad_response,
+    });
+    expect(fake.listCalls).toEqual([]);
   });
 
   test('una tabla fuera de la lista blanca no llega a la red', async () => {

@@ -110,7 +110,7 @@ function badResponse(): { ok: false; code: 'bad_response'; message: string } {
 }
 
 /** Normaliza el ISO del servidor (`+00`, `+00:00`, espacio) y valida inyección. */
-function normalizeCursorTimestamp(value: unknown): string | null {
+export function normalizeCursorTimestamp(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!CURSOR_TS_RE.test(trimmed)) return null;
@@ -121,15 +121,22 @@ function normalizeCursorTimestamp(value: unknown): string | null {
  * Predicado PostgREST para "lo que va después de este cursor" con orden
  * `updated_at desc, id desc`. Devuelve `null` si el cursor no es confiable:
  * usarlo a ciegas repetiría la primera página o, peor, inyectaría filtros.
+ *
+ * Sirve para cualquier tabla con `id` uuid y `updated_at` (eventos e hijos).
  */
-export function trashCursorFilter(cursor: TrashCursor | null | undefined): string | null {
+export function keysetCursorFilter(cursor: TrashCursor | null | undefined): string | null {
   if (!cursor) return null;
   const at = normalizeCursorTimestamp(cursor.updatedAt);
-  if (!at || !isEventId(cursor.id)) return null;
+  if (!at || !isUuid(cursor.id)) return null;
   // `eq` + `lt` sobre el id resuelve los empates de reloj (una cascada escribe
   // varios tombstones con el mismo `now()`), que un cursor sólo por fecha
   // saltearía o repetiría.
   return `updated_at.lt.${at},and(updated_at.eq.${at},id.lt.${cursor.id})`;
+}
+
+/** Alias histórico del keyset de `events`; comparte implementación con hijos. */
+export function trashCursorFilter(cursor: TrashCursor | null | undefined): string | null {
+  return keysetCursorFilter(cursor);
 }
 
 interface ParsedTrashRow {
@@ -206,12 +213,21 @@ export function parseTrashPage(raw: unknown, limit: number = TRASH_LIMIT): Trash
  * deduplica por id conservando el orden de llegada.
  */
 export function mergeTrashPages(existing: TrashEvent[], incoming: TrashEvent[]): TrashEvent[] {
-  const seen = new Set(existing.map((event) => event.id));
+  return mergeById(existing, incoming);
+}
+
+/**
+ * Une páginas deduplicando por id y conservando el orden de llegada. El keyset
+ * es estable frente a restauraciones, pero un tombstone cuyo reloj cambie entre
+ * páginas sí podría repetirse.
+ */
+export function mergeById<T extends { id: string }>(existing: T[], incoming: T[]): T[] {
+  const seen = new Set(existing.map((item) => item.id));
   const merged = [...existing];
-  for (const event of incoming) {
-    if (seen.has(event.id)) continue;
-    seen.add(event.id);
-    merged.push(event);
+  for (const item of incoming) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item);
   }
   return merged;
 }

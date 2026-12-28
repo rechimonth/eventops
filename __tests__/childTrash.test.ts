@@ -8,10 +8,13 @@ import {
   CHILD_LABEL_COLUMN,
   CHILD_TABLE_LABEL,
   CHILD_TRASH_ERROR_TEXT,
+  childCursorFilter,
   childRestoreOutcome,
   childTrashErrorOf,
   formatChildTrashLine,
   isRestorableChildTable,
+  mergeChildTrashPages,
+  parseChildTrashPage,
   parseChildTrashRows,
   RESTORABLE_CHILD_TABLES,
 } from '../src/trash/childTrash';
@@ -170,5 +173,123 @@ describe('childRestoreOutcome', () => {
     if (outcome.ok) return;
     expect(outcome.code).toBe('not_restorable');
     expect(outcome.message).toBe(CHILD_TRASH_ERROR_TEXT.not_restorable);
+  });
+});
+
+describe('childCursorFilter', () => {
+  const MICROS = '2026-12-20T10:00:00.123456+00:00';
+
+  test('construye el keyset exacto con microsegundos y desempate por id', () => {
+    expect(childCursorFilter({ updatedAt: MICROS, id: ID_A })).toBe(
+      `updated_at.lt.2026-12-20T10:00:00.123456Z,and(updated_at.eq.2026-12-20T10:00:00.123456Z,id.lt.${ID_A})`,
+    );
+  });
+
+  test('normaliza el instante del servidor (espacio y +00)', () => {
+    expect(childCursorFilter({ updatedAt: '2026-12-20 10:00:00.987654+00', id: ID_B })).toBe(
+      `updated_at.lt.2026-12-20T10:00:00.987654Z,and(updated_at.eq.2026-12-20T10:00:00.987654Z,id.lt.${ID_B})`,
+    );
+  });
+
+  test('un cursor no confiable devuelve null en vez de inyectar filtros', () => {
+    expect(childCursorFilter(null)).toBeNull();
+    expect(childCursorFilter(undefined)).toBeNull();
+    expect(childCursorFilter({ updatedAt: `${DELETED_AT},or(id.gt.0000)`, id: ID_A })).toBeNull();
+    expect(childCursorFilter({ updatedAt: DELETED_AT, id: 'no-uuid' })).toBeNull();
+    expect(childCursorFilter({ updatedAt: '', id: ID_A })).toBeNull();
+  });
+});
+
+describe('parseChildTrashPage', () => {
+  const row = (id: string, updatedAt: string) => ({
+    id,
+    full_name: `Invitado ${id.slice(-4)}`,
+    updated_at: updatedAt,
+  });
+
+  test('una página llena deja cursor con la última fila exacta', () => {
+    const parsed = parseChildTrashPage(
+      'guests',
+      [row(ID_A, '2026-12-20T10:00:00.123456+00:00'), row(ID_B, '2026-12-19T09:00:00+00:00')],
+      2,
+    );
+    expect(parsed).toEqual({
+      ok: true,
+      items: [
+        {
+          id: ID_A,
+          table: 'guests',
+          label: `Invitado ${ID_A.slice(-4)}`,
+          deletedAt: Date.parse('2026-12-20T10:00:00.123456+00:00'),
+        },
+        {
+          id: ID_B,
+          table: 'guests',
+          label: `Invitado ${ID_B.slice(-4)}`,
+          deletedAt: Date.parse('2026-12-19T09:00:00+00:00'),
+        },
+      ],
+      nextCursor: { updatedAt: '2026-12-19T09:00:00Z', id: ID_B },
+    });
+  });
+
+  test('una página incompleta no inventa cursor', () => {
+    const parsed = parseChildTrashPage('guests', [row(ID_A, DELETED_AT)], 2);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.nextCursor).toBeNull();
+  });
+
+  test('si la última fila no trae updated_at paginable, no se inventa un cursor', () => {
+    const parsed = parseChildTrashPage('guests', [{ id: ID_A, last_write_at: DELETED_AT }], 1);
+    expect(parsed).toEqual({
+      ok: false,
+      code: 'bad_response',
+      message: CHILD_TRASH_ERROR_TEXT.bad_response,
+    });
+  });
+
+  test('un tope inválido cae al tope por defecto', () => {
+    const parsed = parseChildTrashPage('providers', [{ id: ID_A, name: 'X', updated_at: DELETED_AT }], 0);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.nextCursor).toBeNull();
+  });
+
+  test('una tabla fuera de la lista blanca es bad_response', () => {
+    const parsed = parseChildTrashPage('events' as never, [], 1);
+    expect(parsed.ok).toBe(false);
+  });
+});
+
+describe('mergeChildTrashPages', () => {
+  const child = (
+    table: 'guests' | 'providers',
+    id: string,
+    deletedAt = DELETED_MS,
+  ): { id: string; table: 'guests' | 'providers'; label: string; deletedAt: number } => ({
+    id,
+    table,
+    label: `${table}:${id}`,
+    deletedAt,
+  });
+
+  test('una fila repetida no se duplica y se conserva el orden de llegada', () => {
+    const merged = mergeChildTrashPages(
+      [child('guests', ID_A), child('guests', ID_B)],
+      [child('guests', ID_B), child('guests', ID_A)],
+    );
+    expect(merged.map((item) => item.id)).toEqual([ID_A, ID_B]);
+  });
+
+  test('el mismo uuid en otra tabla es un registro distinto', () => {
+    const merged = mergeChildTrashPages([child('guests', ID_A)], [child('providers', ID_A)]);
+    expect(merged).toHaveLength(2);
+    expect(merged.map((item) => item.table)).toEqual(['guests', 'providers']);
+  });
+
+  test('la página siguiente se agrega al final', () => {
+    const merged = mergeChildTrashPages([child('guests', ID_A)], [child('guests', ID_B)]);
+    expect(merged.map((item) => item.id)).toEqual([ID_A, ID_B]);
   });
 });
