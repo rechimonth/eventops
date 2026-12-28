@@ -16,13 +16,19 @@ import {
 const PLACEHOLDER = 'Nombre;Teléfono;Dieta;Mesa\nAna Pérez;+54 9 11 5555-1234;vegetariana;M1';
 
 export function GuestImportPanel() {
-  const { importGuests } = useLiveDB();
+  const { importGuests, guests } = useLiveDB();
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<number | null>(null);
 
-  const plan = useMemo(() => parseGuestCsv(text), [text]);
+  const plan = useMemo(
+    () =>
+      parseGuestCsv(text, {
+        existing: guests.map((guest) => ({ fullName: guest.full_name, phone: guest.phone })),
+      }),
+    [text, guests],
+  );
 
   const runImport = async () => {
     setError(null);
@@ -45,6 +51,7 @@ export function GuestImportPanel() {
       <Text style={{ fontFamily: 'monospace', color: '#8B949E', marginTop: 4 }}>
         Pegá la lista con encabezados (nombre, teléfono, dieta, mesa) o una fila por
         invitado. Se aceptan coma, punto y coma o tabulaciones. Máximo {MAX_IMPORT_ROWS}.
+        Los que ya están en la lista del evento se saltean.
       </Text>
       <TextInput
         placeholder={PLACEHOLDER}

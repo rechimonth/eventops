@@ -117,3 +117,51 @@ test('sin filas o sin evento no escribe nada', async () => {
   const guests = await db.get<GuestModel>('guests').query().fetch();
   expect(guests).toHaveLength(0);
 });
+
+// HITO 93: el repositorio vuelve a mirar la base antes de escribir, así que
+// reimportar la misma lista no duplica aunque el panel tenga estado viejo.
+
+test('reimportar la misma lista no crea filas nuevas', async () => {
+  const db = makeDb();
+  const eventId = await seedEvent(db);
+  const rows = [
+    { fullName: 'Ana Pérez', phone: '+54 9 11 5555-1234' },
+    { fullName: 'Luis Gómez' },
+  ];
+
+  expect(await repo.importGuests(db, eventId, rows, 'user-a')).toBe(2);
+  expect(await repo.importGuests(db, eventId, rows, 'user-a')).toBe(0);
+
+  const guests = await db.get<GuestModel>('guests').query().fetch();
+  expect(guests).toHaveLength(2);
+});
+
+test('sólo se crean los que faltaban', async () => {
+  const db = makeDb();
+  const eventId = await seedEvent(db);
+  await repo.importGuests(db, eventId, [{ fullName: 'Ana' }], 'user-a');
+
+  const count = await repo.importGuests(
+    db,
+    eventId,
+    [{ fullName: 'Ana' }, { fullName: 'Luis' }],
+    'user-a',
+  );
+
+  expect(count).toBe(1);
+  const names = (await db.get<GuestModel>('guests').query().fetch()).map((g) => g.fullName).sort();
+  expect(names).toEqual(['Ana', 'Luis']);
+});
+
+test('un homónimo con otro teléfono sí se importa', async () => {
+  const db = makeDb();
+  const eventId = await seedEvent(db);
+  await repo.importGuests(db, eventId, [{ fullName: 'Juan Pérez', phone: '1155551111' }]);
+
+  const count = await repo.importGuests(db, eventId, [
+    { fullName: 'Juan Pérez', phone: '1155552222' },
+  ]);
+
+  expect(count).toBe(1);
+  expect(await db.get<GuestModel>('guests').query().fetch()).toHaveLength(2);
+});

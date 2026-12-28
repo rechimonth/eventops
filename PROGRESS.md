@@ -5,6 +5,21 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 93)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- El clon arrancó en `main` @ `9687a8e` (shallow). PASO 0 antes de tocar nada:
+  `git fetch --depth=50 origin openhands/eventops-sync-hardening` →
+  **`b4cb572` (HITOS 1–92)**, `git checkout -B openhands/eventops-sync-hardening
+  FETCH_HEAD`. No se creó otra rama; `git status` sólo mostraba `.openhands/`.
+- `node_modules` **no existía**: `npm ci --prefer-offline --no-audit --no-fund
+  --legacy-peer-deps` → OK (exit 0, desde caché).
+- Línea base verificada antes de escribir código: `npm run typecheck` → OK;
+  `npm run test:logic` → **1358** verde.
+- Verificación final: `test:logic` **1369**, `test:sync:wm` **113**, jest
+  completo **92 suites / 1482 tests**, `tsc --noEmit` OK.
+- No se tocó SQL ni RLS en este hito (el cambio es de cliente).
+
 ## Estado del entorno (ejecución HITO 92)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -9015,3 +9030,63 @@ muestra qué va a crear y qué descarta, y escribe todo en WatermelonDB en un so
 - **Un CSV con coma decimal o comillas mal formadas** puede requerir comillas
   explícitas; los problemas se informan por línea, no se adivinan.
 - **No importa proveedores/presupuesto**: este hito es sólo invitados.
+
+## HITO 93 — Reimportar la lista no duplica invitados: COMPLETADO
+
+### El agujero
+
+La carga masiva (HITO 92) deduplicaba **sólo dentro del texto pegado**. Pegar la
+misma planilla dos veces —el error que el propio HITO 92 decía evitar— creaba
+una segunda copia de cada invitado, y el organizador terminaba con 400 filas para
+200 personas. Tampoco había defensa si el panel reenviaba filas con estado viejo.
+
+### Qué se agregó
+
+- `src/guests/guestCsv.ts`: `ExistingGuest`, `GuestImportOptions` y un segundo
+  argumento opcional en `parseGuestCsv`. Nueva issue `already_exists` (línea +
+  detalle) que no cuenta como fila lista. `normalizeGuestName` y `sameGuest`
+  exportadas como lógica pura reutilizable.
+- `src/db/repository.ts#importGuests`: antes de preparar el batch vuelve a leer
+  los invitados vivos del evento y descarta lo que ya existe; `known` también
+  acumula lo aceptado, así el propio payload se deduplica. Si no queda nada,
+  devuelve `0` sin abrir escritura (un `batch` vacío no es un caso válido).
+- `src/guests/GuestImportPanel.tsx`: pasa `guests` del `LiveProvider` como
+  `existing`, así la previsualización ya muestra "ya en la lista" antes de
+  escribir, y el texto de ayuda lo explica.
+
+### Decisiones
+
+- **Misma persona = nombre igual y teléfonos que no se contradicen**: con
+  teléfono en ambos lados se comparan dígitos; si a alguno le falta, alcanza el
+  nombre. Dos homónimos con teléfonos distintos siguen siendo dos invitados.
+- **Comparación tolerante en el nombre** (acentos, mayúsculas, espacios) porque
+  la lista rara vez se vuelve a tipear igual.
+- **Doble control (parser + repositorio)**: el panel reporta por línea, el
+  repositorio garantiza el invariante aunque el llamador esté desactualizado.
+- **Un invitado borrado no bloquea su reimportación**: la consulta filtra
+  `is_deleted = false`; si lo diste de baja, volver a pegarlo lo re-crea.
+
+### Pruebas (todas ejecutadas)
+
+- `__tests__/guestImport.test.ts` (**+11**): sin `existing` el resultado es
+  idéntico al anterior; lista completa reimportada no propone filas; homónimo con
+  otro teléfono se importa; existe sin teléfono / pegado sin teléfono se saltean;
+  acentos y espacios no esquivan; duplicado en el texto se informa como
+  `duplicate`; resumen "1 listo · 1 con problemas (1 ya en la lista)";
+  `sameGuest` y `normalizeGuestName`; y el límite documentado de prefijo de país.
+- `__tests__/guestImport.wm.test.ts` (**+3**, WatermelonDB real): reimportar la
+  misma lista devuelve `0` y deja 2 filas; mezcla existente+nuevo crea sólo uno;
+  homónimo con otro teléfono crea la segunda fila.
+- Estado verde local: `test:logic` **1369** (antes 1358), `test:sync:wm` **113**
+  (antes 110), jest completo **92/1482**, `tsc --noEmit` OK.
+
+### Límites honestos
+
+- **No verificado en dispositivo/dev build** (typecheck + WatermelonDB real).
+- **No se normaliza el teléfono a E.164**: `+54 9 11 5555-1234` y `1155551234`
+  no se reconocen como el mismo (hay test que lo fija). Reimportar el mismo
+  archivo sí coincide porque el formato se repite.
+- **No actualiza datos existentes**: un invitado ya presente se saltea; si la
+  nueva lista trae dieta o mesa distintas, no se aplican (no es un "merge").
+- **La comparación es por evento**: dos eventos distintos pueden tener el mismo
+  invitado sin conflicto.

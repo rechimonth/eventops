@@ -2,8 +2,10 @@ import {
   MAX_IMPORT_ROWS,
   detectDelimiter,
   formatGuestImportSummary,
+  normalizeGuestName,
   parseGuestCsv,
   phoneDigits,
+  sameGuest,
 } from '../src/guests/guestCsv';
 
 // HITO 92: parser puro de la carga masiva. Estos casos fijan el contrato que ve
@@ -134,4 +136,94 @@ test('resumen para la UI en singular y con problemas', () => {
   expect(formatGuestImportSummary(ok)).toBe('1 invitado listo');
   const mixed = parseGuestCsv('Nombre,Telefono\nAna,1155551234\n,1155559999');
   expect(formatGuestImportSummary(mixed)).toBe('1 listo · 1 con problemas (1 sin nombre)');
+});
+
+// HITO 93: reimportar la lista no vuelve a crear a nadie. El parser recibe los
+// invitados ya guardados en el evento y los informa como `already_exists`.
+
+test('sin invitados guardados el resultado es idéntico al de antes', () => {
+  const text = 'Nombre,Telefono\nAna,1155551234\nLuis,1155559999';
+  expect(parseGuestCsv(text, { existing: [] })).toEqual(parseGuestCsv(text));
+});
+
+test('reimportar la misma lista no propone ninguna fila nueva', () => {
+  const text = 'Nombre,Telefono\nAna Pérez,+54 9 11 5555-1234\nLuis Gómez,1155559999';
+  const plan = parseGuestCsv(text, {
+    existing: [
+      { fullName: 'Ana Pérez', phone: '+54 9 11 5555-1234' },
+      { fullName: 'Luis Gómez', phone: '1155559999' },
+    ],
+  });
+  expect(plan.rows).toEqual([]);
+  expect(plan.total).toBe(2);
+  expect(plan.issues.map((i) => i.code)).toEqual(['already_exists', 'already_exists']);
+  expect(plan.issues.map((i) => i.line)).toEqual([2, 3]);
+});
+
+test('el mismo nombre con otro teléfono es otra persona', () => {
+  const plan = parseGuestCsv('Nombre,Telefono\nJuan Pérez,1155552222', {
+    existing: [{ fullName: 'Juan Pérez', phone: '1155551111' }],
+  });
+  expect(plan.rows).toEqual([{ fullName: 'Juan Pérez', phone: '1155552222' }]);
+  expect(plan.issues).toEqual([]);
+});
+
+test('si el guardado no tiene teléfono, el nombre alcanza para saltearlo', () => {
+  const plan = parseGuestCsv('Nombre,Telefono\nAna,1155551234', {
+    existing: [{ fullName: 'Ana' }],
+  });
+  expect(plan.rows).toEqual([]);
+  expect(plan.issues).toEqual([expect.objectContaining({ code: 'already_exists' })]);
+});
+
+test('si el pegado no trae teléfono, el nombre alcanza para saltearlo', () => {
+  const plan = parseGuestCsv('Nombre\nAna', {
+    existing: [{ fullName: 'Ana', phone: '1155551234' }],
+  });
+  expect(plan.rows).toEqual([]);
+  expect(plan.issues).toEqual([expect.objectContaining({ code: 'already_exists' })]);
+});
+
+test('acentos, mayúsculas y espacios de más no esquivan el duplicado', () => {
+  const plan = parseGuestCsv('Nombre,Telefono\n  ANA   PEREZ ,1155551234', {
+    existing: [{ fullName: 'Ana Pérez', phone: '11 5555-1234' }],
+  });
+  expect(plan.rows).toEqual([]);
+  expect(plan.issues).toEqual([expect.objectContaining({ code: 'already_exists' })]);
+});
+
+test('un duplicado en el texto se informa como duplicado, no como existente', () => {
+  const plan = parseGuestCsv('Nombre,Telefono\nAna,1155551234\nAna,1155551234', {
+    existing: [{ fullName: 'Ana', phone: '1155551234' }],
+  });
+  expect(plan.rows).toEqual([]);
+  expect(plan.issues.map((i) => i.code)).toEqual(['already_exists', 'duplicate']);
+});
+
+test('los que ya están no cuentan como listos en el resumen', () => {
+  const plan = parseGuestCsv('Nombre\nAna\nLuis', {
+    existing: [{ fullName: 'Ana' }],
+  });
+  expect(formatGuestImportSummary(plan)).toBe('1 listo · 1 con problemas (1 ya en la lista)');
+});
+
+test('sameGuest compara nombre y teléfonos sin contradecirlos', () => {
+  expect(sameGuest({ fullName: 'Ana' }, { fullName: 'ana ' })).toBe(true);
+  expect(sameGuest({ fullName: 'Ana', phone: '11 5555-1234' }, { fullName: 'Ana', phone: '1155551234' })).toBe(true);
+  expect(sameGuest({ fullName: 'Ana', phone: '1155551234' }, { fullName: 'Ana', phone: '1155559999' })).toBe(false);
+  expect(sameGuest({ fullName: 'Ana', phone: '1155551234' }, { fullName: 'Ana' })).toBe(true);
+  expect(sameGuest({ fullName: 'Ana' }, { fullName: 'Luis' })).toBe(false);
+});
+
+test('normalizeGuestName deja el nombre comparable', () => {
+  expect(normalizeGuestName('  José   María  ')).toBe('jose maria');
+});
+
+test('un teléfono con otro prefijo de país no se reconoce como el mismo', () => {
+  // Límite conocido: se comparan dígitos, no se normaliza a E.164.
+  const plan = parseGuestCsv('Nombre,Telefono\nAna,1155551234', {
+    existing: [{ fullName: 'Ana', phone: '+54 9 11 5555-1234' }],
+  });
+  expect(plan.rows).toHaveLength(1);
+  expect(plan.issues).toEqual([]);
 });

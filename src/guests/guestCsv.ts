@@ -18,6 +18,7 @@ export interface GuestImportRow {
 export type GuestImportIssueCode =
   | 'missing_name'
   | 'duplicate'
+  | 'already_exists'
   | 'bad_phone'
   | 'too_many_rows'
   | 'unclosed_quote';
@@ -36,6 +37,16 @@ export interface GuestImportPlan {
   total: number;
   /** `true` si la primera fila se interpretó como encabezado. */
   hasHeader: boolean;
+}
+
+/** Invitado ya guardado en el evento, para no volver a crearlo al reimportar. */
+export interface ExistingGuest {
+  fullName: string;
+  phone?: string | null;
+}
+
+export interface GuestImportOptions {
+  existing?: ExistingGuest[];
 }
 
 /**
@@ -195,17 +206,61 @@ export function phoneDigits(phone: string): string {
   return phone.replace(/\D+/g, '');
 }
 
-function dedupeKey(name: string, phone: string): string {
-  const normalizedName = name
+/** Nombre comparable: sin acentos, minúsculas y con espacios colapsados. */
+export function normalizeGuestName(name: string): string {
+  return name
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function dedupeKey(name: string, phone: string): string {
+  const normalizedName = normalizeGuestName(name);
   const digits = phoneDigits(phone);
   // Sin teléfono no hay forma de distinguir dos homónimos; se deduplica por
   // nombre para que pegar la misma lista dos veces no cargue todo duplicado.
   return digits.length >= 4 ? `${normalizedName}|${digits}` : normalizedName;
+}
+
+/**
+ * Dos registros son el mismo invitado si el nombre coincide y los teléfonos no se
+ * contradicen: si ambos tienen teléfono deben ser iguales, pero si alguno no lo
+ * tiene el nombre alcanza. Así dos homónimos con teléfonos distintos siguen
+ * siendo dos personas, y reimportar una lista sin teléfonos no duplica.
+ */
+export function sameGuest(a: ExistingGuest, b: ExistingGuest): boolean {
+  if (normalizeGuestName(a.fullName) !== normalizeGuestName(b.fullName)) return false;
+  const digitsA = phoneDigits(a.phone ?? '');
+  const digitsB = phoneDigits(b.phone ?? '');
+  return digitsA.length < 4 || digitsB.length < 4 || digitsA === digitsB;
+}
+
+/** Índice nombre normalizado → teléfonos (dígitos) de los invitados guardados. */
+function indexExisting(existing: ExistingGuest[]): Map<string, string[]> {
+  const index = new Map<string, string[]>();
+  for (const guest of existing) {
+    const key = normalizeGuestName(guest.fullName ?? '');
+    if (!key) continue;
+    const digits = phoneDigits(guest.phone ?? '');
+    const phones = index.get(key);
+    if (phones) phones.push(digits);
+    else index.set(key, [digits]);
+  }
+  return index;
+}
+
+function alreadyInEvent(
+  index: Map<string, string[]>,
+  fullName: string,
+  phone: string,
+): boolean {
+  const phones = index.get(normalizeGuestName(fullName));
+  if (!phones) return false;
+  const digits = phoneDigits(phone);
+  if (digits.length < 4) return true;
+  return phones.some((stored) => stored.length < 4 || stored === digits);
 }
 
 function cleanPhone(raw: string): { phone?: string; issue?: 'bad_phone' } {
@@ -220,9 +275,10 @@ function cleanPhone(raw: string): { phone?: string; issue?: 'bad_phone' } {
  * que se descartó. Nunca lanza por datos del usuario: los problemas se devuelven
  * como `issues` para mostrarlos antes de escribir.
  */
-export function parseGuestCsv(input: string): GuestImportPlan {
+export function parseGuestCsv(input: string, options: GuestImportOptions = {}): GuestImportPlan {
   const issues: GuestImportIssue[] = [];
   const rows: GuestImportRow[] = [];
+  const existingIndex = indexExisting(options.existing ?? []);
   const text = stripBom(input);
   if (!text.trim()) return { rows, issues, total: 0, hasHeader: false };
 
@@ -303,6 +359,15 @@ export function parseGuestCsv(input: string): GuestImportPlan {
     }
     seen.add(key);
 
+    if (alreadyInEvent(existingIndex, fullName, phone ?? '')) {
+      issues.push({
+        line: record.line,
+        code: 'already_exists',
+        detail: `${fullName} ya está en la lista del evento`,
+      });
+      continue;
+    }
+
     const dietary = value('dietary');
     const tableId = value('table');
     rows.push({
@@ -319,6 +384,7 @@ export function parseGuestCsv(input: string): GuestImportPlan {
 const ISSUE_LABELS: Record<GuestImportIssueCode, string> = {
   missing_name: 'sin nombre',
   duplicate: 'duplicada',
+  already_exists: 'ya en la lista',
   bad_phone: 'teléfono inválido',
   too_many_rows: 'demasiadas filas',
   unclosed_quote: 'comillas sin cerrar',

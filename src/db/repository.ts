@@ -5,7 +5,7 @@ import { newUuid } from '../lib/uuid';
 import { generateInviteSlug, isValidInviteSlug } from '../lib/inviteSlug';
 import { planInviteRotation } from '../live/inviteRotation';
 import { checkInKind, nextProviderStatus, PROVIDER_FLOW, type ProviderStatus } from '../logistics/dispatch';
-import type { GuestImportRow } from '../guests/guestCsv';
+import { sameGuest, type GuestImportRow } from '../guests/guestCsv';
 import { CASCADE_TABLES, cascadeActionFor } from './eventCascade';
 import {
   AuditLogModel,
@@ -240,9 +240,25 @@ export async function importGuests(
   const guests = db.get<GuestModel>('guests');
   const importedAt = now();
 
-  const prepared = rows.map((row) => {
+  const stored = await guests
+    .query(Q.where('event_id', eventId), Q.where('is_deleted', false))
+    .fetch();
+  const known = stored.map((guest) => ({ fullName: guest.fullName, phone: guest.phone }));
+
+  // El parser ya descarta lo que está en la lista, pero un panel con estado viejo
+  // (o un import previo todavía no observado) puede reenviarlo: se vuelve a mirar
+  // la base antes de escribir para no duplicar.
+  const toCreate = rows.filter((row) => {
     const fullName = row.fullName.trim();
     if (!fullName) throw new Error('Toda fila importada necesita un nombre');
+    const candidate = { fullName, phone: row.phone };
+    if (known.some((guest) => sameGuest(guest, candidate))) return false;
+    known.push(candidate);
+    return true;
+  });
+
+  const prepared = toCreate.map((row) => {
+    const fullName = row.fullName.trim();
     return guests.prepareCreate((g) => {
       g._raw.id = newUuid();
       g.eventId = eventId;
@@ -259,6 +275,7 @@ export async function importGuests(
     });
   });
 
+  if (prepared.length === 0) return 0;
   await db.write(async () => db.batch(...prepared));
   return prepared.length;
 }
