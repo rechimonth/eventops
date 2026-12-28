@@ -29,11 +29,15 @@ export interface PushBatchOptions {
     rows: RawRow[],
     error: unknown,
   ) => Promise<void> | void;
+  /** HITO 86: se invoca por cada fila que el servidor rechaza para siempre. */
+  onRejected?: (table: SyncTable, row: RawRow, error: unknown) => Promise<void> | void;
 }
 
 export interface PushBatchResult {
   pushed: number;
   requests: number;
+  /** HITO 86: filas que el servidor rechaza de forma permanente. */
+  rejected: number;
 }
 
 // HITO 25: los ids viajan en la query string (`id=in.(...)`), no en el cuerpo,
@@ -64,11 +68,61 @@ export interface SoftDeleteOptions {
     ids: string[],
     error: unknown,
   ) => Promise<void> | void;
+  /** HITO 86: se invoca por cada id que el servidor rechaza para siempre. */
+  onRejected?: (table: SyncTable, id: string, error: unknown) => Promise<void> | void;
 }
 
 export interface SoftDeleteResult {
   deleted: number;
   requests: number;
+  /** HITO 86: ids que el servidor rechaza de forma permanente. */
+  rejected: number;
+}
+
+export interface IsolatedFailure<T> {
+  item: T;
+  error: unknown;
+}
+
+export interface IsolateResult<T> {
+  accepted: T[];
+  rejected: IsolatedFailure<T>[];
+}
+
+/**
+ * HITO 86: aísla las filas que el servidor rechaza para siempre.
+ *
+ * Un upsert de PostgREST es atómico por request, así que ante un error no se
+ * sabe cuál de las N filas del lote es la culpable. Con un error **no
+ * reintentable** se biseca el lote hasta quedarse con la fila exacta, de modo
+ * que el resto del lote se guarda y solo la fila veneno queda pendiente.
+ *
+ * Un error **reintentable** (red, 5xx, FK) se relanza tal cual: ahí sí conviene
+ * abortar para que WatermelonDB reintente el cambio completo y la cola de
+ * reintentos haga su trabajo.
+ *
+ * Coste: O(k·log n) requests y solo en la ruta de fallo; el camino feliz sigue
+ * siendo un único request por lote.
+ */
+export async function isolateFailures<T>(
+  items: readonly T[],
+  attempt: (subset: T[]) => Promise<unknown | null>,
+): Promise<IsolateResult<T>> {
+  if (items.length === 0) return { accepted: [], rejected: [] };
+
+  const error = await attempt([...items]);
+  if (!error) return { accepted: [...items], rejected: [] };
+
+  if (classifySyncError(error).retriable) throw error;
+  if (items.length === 1) return { accepted: [], rejected: [{ item: items[0], error }] };
+
+  const mid = Math.ceil(items.length / 2);
+  const left = await isolateFailures(items.slice(0, mid), attempt);
+  const right = await isolateFailures(items.slice(mid), attempt);
+  return {
+    accepted: [...left.accepted, ...right.accepted],
+    rejected: [...left.rejected, ...right.rejected],
+  };
 }
 
 /** Quita ids vacíos y duplicados preservando el orden de aparición. */
@@ -85,9 +139,10 @@ export function uniqueIds(ids: readonly string[]): string[] {
 
 /**
  * Aplica soft delete a un conjunto de ids en lotes (`UPDATE ... WHERE id IN`).
- * Sin ids no hay request. Si un lote falla, se encola completo cuando el error
- * es reintentable y se relanza; un error no reintentable (RLS) se relanza sin
- * encolar para que la UI muestre la causa.
+ * Sin ids no hay request. Si un lote falla con un error reintentable, se encola
+ * completo y se relanza. Si el servidor lo rechaza para siempre (HITO 86), se
+ * aísla el id culpable, el resto del lote se aplica y el push continúa: una fila
+ * que el servidor nunca aceptará no puede bloquear el resto de la cola.
  */
 export async function softDeleteRowsBatched(
   client: SoftDeleteClient,
@@ -104,21 +159,27 @@ export async function softDeleteRowsBatched(
   };
 
   let deleted = 0;
+  let rejected = 0;
   let requests = 0;
 
   for (const batch of chunk(unique, batchSize)) {
-    requests += 1;
-    const { error } = await client.softDelete(table, batch, patch);
-    if (error) {
-      if (classifySyncError(error).retriable) {
-        await options.onRetriableFailure?.(table, batch, error);
+    const isolated = await isolateFailures(batch, async (subset) => {
+      requests += 1;
+      const { error } = await client.softDelete(table, subset, patch);
+      if (error && classifySyncError(error).retriable) {
+        await options.onRetriableFailure?.(table, subset, error);
       }
-      throw error;
+      return error ?? null;
+    });
+
+    deleted += isolated.accepted.length;
+    rejected += isolated.rejected.length;
+    for (const failure of isolated.rejected) {
+      await options.onRejected?.(table, failure.item, failure.error);
     }
-    deleted += batch.length;
   }
 
-  return { deleted, requests };
+  return { deleted, requests, rejected };
 }
 
 /** Parte `items` en trozos de `size` (el último puede ser más corto). */
@@ -150,8 +211,9 @@ export function toRemoteRows(
 
 /**
  * Sube filas de una tabla en lotes. Devuelve cuántas filas y cuántos requests se
- * hicieron. Si un lote falla, invoca `onRetriableFailure` cuando el error es
- * reintentable y relanza el error para que Watermelon reintente el push.
+ * hicieron. Un fallo reintentable se encola y se relanza para que Watermelon
+ * reintente el push. Un fallo permanente (HITO 86) se aísla por fila: esa fila
+ * queda pendiente y visible, y el resto del lote se guarda.
  */
 export async function pushRowsBatched(
   client: PushBatchClient,
@@ -162,20 +224,35 @@ export async function pushRowsBatched(
   const batchSize = options.batchSize ?? PUSH_BATCH_SIZE;
   const rows = toRemoteRows(table, rawRows, options);
 
+  // HITO 86: el rechazo se informa con la fila LOCAL original, no con la fila
+  // convertida. La huella de "payload sin cambios" se calcula luego sobre las
+  // filas que entrega WatermelonDB; si acá se informara la fila remota (con
+  // `updated_at`/`last_writer` recién sellados) las huellas nunca coincidirían y
+  // la fila veneno se reenviaría en cada corrida.
+  const originals = new Map<string, RawRow>();
+  for (const raw of rawRows) originals.set(String(raw.id), raw);
+
   let pushed = 0;
+  let rejected = 0;
   let requests = 0;
 
   for (const batch of chunk(rows, batchSize)) {
-    requests += 1;
-    const { error } = await client.upsert(table, batch);
-    if (error) {
-      if (classifySyncError(error).retriable) {
-        await options.onRetriableFailure?.(table, batch, error);
+    const isolated = await isolateFailures(batch, async (subset) => {
+      requests += 1;
+      const { error } = await client.upsert(table, subset);
+      if (error && classifySyncError(error).retriable) {
+        await options.onRetriableFailure?.(table, subset, error);
       }
-      throw error;
+      return error ?? null;
+    });
+
+    pushed += isolated.accepted.length;
+    rejected += isolated.rejected.length;
+    for (const failure of isolated.rejected) {
+      const original = originals.get(String(failure.item.id)) ?? failure.item;
+      await options.onRejected?.(table, original, failure.error);
     }
-    pushed += batch.length;
   }
 
-  return { pushed, requests };
+  return { pushed, requests, rejected };
 }

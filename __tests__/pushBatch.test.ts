@@ -110,7 +110,7 @@ describe('pushRowsBatched', () => {
       { now: NOW, writer: 'u1' },
     );
 
-    expect(result).toEqual({ pushed: total, requests: 3 });
+    expect(result).toEqual({ pushed: total, requests: 3, rejected: 0 });
     expect(calls.map((b) => b.length)).toEqual([500, 500, 1]);
   });
 
@@ -123,14 +123,14 @@ describe('pushRowsBatched', () => {
       { now: NOW, batchSize: 2 },
     );
 
-    expect(result).toEqual({ pushed: 5, requests: 3 });
+    expect(result).toEqual({ pushed: 5, requests: 3, rejected: 0 });
     expect(calls.map((b) => b.length)).toEqual([2, 2, 1]);
   });
 
   test('sin filas no hace ningún request', async () => {
     const { client, calls } = fakeClient();
     const result = await pushRowsBatched(client, 'guests', [], { now: NOW });
-    expect(result).toEqual({ pushed: 0, requests: 0 });
+    expect(result).toEqual({ pushed: 0, requests: 0, rejected: 0 });
     expect(calls).toHaveLength(0);
   });
 
@@ -160,21 +160,23 @@ describe('pushRowsBatched', () => {
     expect(enqueued[0][499].id).toBe('g-999');
   });
 
-  test('un fallo no reintentable (RLS) no encola', async () => {
+  test('un fallo no reintentable (RLS) no encola y se reporta como rechazado', async () => {
     const rlsError = { code: '42501', message: 'new row violates row-level security policy' };
     const { client } = fakeClient(1, rlsError);
     const enqueued: RawRow[][] = [];
+    const rejected: Array<{ id: unknown; error: unknown }> = [];
 
-    await expect(
-      pushRowsBatched(client, 'guests', [localGuest(1)], {
-        now: NOW,
-        onRetriableFailure: async (_table, rows) => {
-          enqueued.push(rows);
-        },
-      }),
-    ).rejects.toBe(rlsError);
+    const result = await pushRowsBatched(client, 'guests', [localGuest(1)], {
+      now: NOW,
+      onRetriableFailure: async (_table, rows) => {
+        enqueued.push(rows);
+      },
+      onRejected: (_table, row, error) => void rejected.push({ id: row.id, error }),
+    });
 
     expect(enqueued).toHaveLength(0);
+    expect(result).toMatchObject({ pushed: 0, rejected: 1 });
+    expect(rejected).toEqual([{ id: 'g-1', error: rlsError }]);
   });
 });
 
@@ -209,7 +211,7 @@ describe('softDeleteRowsBatched', () => {
 
     const result = await softDeleteRowsBatched(client, 'guests', ids, { now: NOW });
 
-    expect(result).toEqual({ deleted: total, requests: 3 });
+    expect(result).toEqual({ deleted: total, requests: 3, rejected: 0 });
     expect(calls.map((c) => c.ids.length)).toEqual([100, 100, 5]);
     expect(calls[0].ids[0]).toBe('g-0');
     expect(calls[2].ids[4]).toBe(`g-${total - 1}`);
@@ -231,14 +233,14 @@ describe('softDeleteRowsBatched', () => {
       now: NOW,
       batchSize: 2,
     });
-    expect(result).toEqual({ deleted: 5, requests: 3 });
+    expect(result).toEqual({ deleted: 5, requests: 3, rejected: 0 });
     expect(calls.map((c) => c.ids.length)).toEqual([2, 2, 1]);
   });
 
   test('sin ids no hace ningún request', async () => {
     const { client, calls } = fakeSoftDeleteClient();
     const result = await softDeleteRowsBatched(client, 'guests', [], { now: NOW });
-    expect(result).toEqual({ deleted: 0, requests: 0 });
+    expect(result).toEqual({ deleted: 0, requests: 0, rejected: 0 });
     expect(calls).toHaveLength(0);
   });
 
@@ -250,7 +252,7 @@ describe('softDeleteRowsBatched', () => {
       ['a', 'a', 'b', 'b', 'b'],
       { now: NOW },
     );
-    expect(result).toEqual({ deleted: 2, requests: 1 });
+    expect(result).toEqual({ deleted: 2, requests: 1, rejected: 0 });
     expect(calls[0].ids).toEqual(['a', 'b']);
   });
 
@@ -275,20 +277,22 @@ describe('softDeleteRowsBatched', () => {
     expect(enqueued[0][99]).toBe('g-199');
   });
 
-  test('un fallo no reintentable (RLS) no encola', async () => {
+  test('un fallo no reintentable (RLS) no encola y se reporta como rechazado', async () => {
     const rlsError = { code: '42501', message: 'new row violates row-level security policy' };
     const { client } = fakeSoftDeleteClient(1, rlsError);
     const enqueued: string[][] = [];
+    const rejected: Array<{ id: string; error: unknown }> = [];
 
-    await expect(
-      softDeleteRowsBatched(client, 'guests', ['g-1'], {
-        now: NOW,
-        onRetriableFailure: async (_table, batch) => {
-          enqueued.push(batch);
-        },
-      }),
-    ).rejects.toBe(rlsError);
+    const result = await softDeleteRowsBatched(client, 'guests', ['g-1'], {
+      now: NOW,
+      onRetriableFailure: async (_table, batch) => {
+        enqueued.push(batch);
+      },
+      onRejected: (_table, id, error) => void rejected.push({ id, error }),
+    });
 
     expect(enqueued).toHaveLength(0);
+    expect(result).toMatchObject({ deleted: 0, rejected: 1 });
+    expect(rejected).toEqual([{ id: 'g-1', error: rlsError }]);
   });
 });

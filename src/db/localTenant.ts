@@ -23,6 +23,7 @@ import { PENDING_INVITE_KEY } from '../lib/pendingInvite';
 import { MEMBERS_CACHE_PREFIX } from '../lib/membersCache';
 import { LAST_SYNC_KEY } from '../sync/lastSync';
 import { CONFLICTS_KEY } from '../sync/conflicts';
+import { REJECTED_KEY } from '../sync/rejectedRows';
 
 export const LAST_USER_KEY = '@eventops/last-user-id';
 
@@ -35,6 +36,7 @@ export const TENANT_STORAGE_KEYS: readonly string[] = [
   PENDING_INVITE_KEY,
   LAST_SYNC_KEY,
   CONFLICTS_KEY,
+  REJECTED_KEY,
 ];
 
 /** Claves por evento (`.../members-cache/<eventId>`): se borran por prefijo. */

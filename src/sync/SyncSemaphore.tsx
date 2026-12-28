@@ -10,6 +10,7 @@ import type { RetryRecord } from './retryDrain';
 import { getSharedLoop } from './sharedLoop';
 import { readLastSyncAt, formatLastSync } from './lastSync';
 import { readConflicts } from './conflicts';
+import { clearRejected, readRejected } from './rejectedRows';
 
 // FASE 9/HITO 4: semáforo + NetInfo + drenaje EFECTIVO de la cola de reintentos.
 // HITO 26: el bucle vive en un coordinador único por proceso (sharedLoop). El
@@ -23,12 +24,14 @@ import { readConflicts } from './conflicts';
 const monospace = { fontFamily: 'monospace' as const };
 
 export function SyncSemaphore() {
-  const { state, pending, dead, message, lastSyncAt, conflicts } = useSyncUI();
+  const { state, pending, dead, message, lastSyncAt, conflicts, rejected } = useSyncUI();
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<RetryRecord[]>([]);
   const [busy, setBusy] = useState(false);
   // HITO 85: detalle de las fusiones del último pull (tabla · id · columnas).
   const [showConflicts, setShowConflicts] = useState(false);
+  // HITO 86: detalle de los cambios que el servidor rechazó para siempre.
+  const [showRejected, setShowRejected] = useState(false);
   // HITO 84: `now` sólo para que "hace N min" envejezca sin esperar a que cambie
   // el estado del sync. 30 s es suficiente y barato.
   const [now, setNow] = useState(() => Date.now());
@@ -69,6 +72,37 @@ export function SyncSemaphore() {
       alive = false;
     };
   }, []);
+
+  // HITO 86: idem para los cambios rechazados por el servidor. Si sobreviven al
+  // cierre, el organizador sigue viendo que hay trabajo que no se guardó.
+  useEffect(() => {
+    let alive = true;
+    void readRejected().then((summary) => {
+      if (!alive || summary === null) return;
+      if (useSyncUI.getState().rejected === null) {
+        useSyncUI.getState().set({ rejected: summary });
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // HITO 86: reintentar los rechazados. Se olvida el registro persistido y se
+  // fuerza un ciclo: las filas siguen sucias en la base local, así que el push
+  // las vuelve a intentar (si el usuario ya las corrigió, suben y el aviso
+  // desaparece solo).
+  const retryRejected = async () => {
+    if (busy || state === 'syncing') return;
+    setBusy(true);
+    try {
+      await clearRejected();
+      useSyncUI.getState().set({ rejected: null });
+      await getSharedLoop().syncNow();
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const refresh = useCallback(async () => {
     const list = await loadDeadLetters();
@@ -188,6 +222,47 @@ export function SyncSemaphore() {
                   y {conflicts.total - conflicts.items.length} más…
                 </Text>
               ) : null}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      {rejected && rejected.total > 0 ? (
+        <View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Ver ${rejected.total} cambios rechazados por el servidor`}
+            onPress={() => setShowRejected((v) => !v)}
+          >
+            <Text style={[monospace, { color: '#D1242F' }]}>
+              ⛔ {rejected.total}{' '}
+              {rejected.total === 1 ? 'cambio rechazado' : 'cambios rechazados'} ·{' '}
+              {showRejected ? 'ocultar' : 'ver'}
+            </Text>
+          </Pressable>
+          {showRejected ? (
+            <View style={{ paddingVertical: 4 }}>
+              {rejected.items.map((r, i) => (
+                <Text key={`${r.table}-${r.id}-${i}`} numberOfLines={2} style={[monospace]}>
+                  {r.table} · {r.id.slice(0, 8)} · {r.kind}
+                  {r.code ? ` ${r.code}` : ''} · {r.message.slice(0, 80)}
+                </Text>
+              ))}
+              {rejected.total > rejected.items.length ? (
+                <Text style={[monospace, { color: '#666' }]}>
+                  y {rejected.total - rejected.items.length} más…
+                </Text>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Reintentar los cambios rechazados"
+                disabled={busy || state === 'syncing'}
+                onPress={() => void retryRejected()}
+              >
+                <Text style={[monospace, { color: '#1F6FEB', marginTop: 4 }]}>
+                  Reintentar rechazados
+                </Text>
+              </Pressable>
             </View>
           ) : null}
         </View>

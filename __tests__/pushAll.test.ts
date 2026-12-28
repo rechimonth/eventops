@@ -83,22 +83,23 @@ describe('push completo ordenado (HITO 42)', () => {
     expect(queued[0].op).toBe('upsert');
   });
 
-  test('un fallo no reintentable (RLS) se relanza sin encolar', async () => {
+  test('HITO 86: un fallo no reintentable (RLS) no encola y se reporta como rechazado', async () => {
     const { client } = recordingClient({
       code: '42501',
       message: 'new row violates row-level security policy',
     });
     const queued: PendingRetry[] = [];
 
-    await expect(
-      pushAllChanges(
-        { events: { created: [{ id: 'e1' }] } },
-        client,
-        { now: NOW, userId: 'u1', enqueue: (rec) => void queued.push(rec) },
-      ),
-    ).rejects.toMatchObject({ code: '42501' });
+    const result = await pushAllChanges(
+      { events: { created: [{ id: 'e1' }] } },
+      client,
+      { now: NOW, userId: 'u1', enqueue: (rec) => void queued.push(rec) },
+    );
 
     expect(queued).toEqual([]);
+    expect(result.rejected).toHaveLength(1);
+    expect(result.rejected[0]).toMatchObject({ table: 'events', id: 'e1', op: 'upsert' });
+    expect(result).toMatchObject({ rows: 0, deletes: 0 });
   });
 
   test('el borrado local viaja como soft delete por ids, nunca como upsert', async () => {

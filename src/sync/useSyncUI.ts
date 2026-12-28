@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { ConflictSummary } from './conflicts';
+import type { RejectedSummary } from './rejectedRows';
 
 // HITO 5: semáforo global de red para la UI.
 // 🟢 Sincronizado | 🟡 Guardado Local (offline) | 🔐 Sesión | ⛔ RLS |
@@ -22,6 +23,8 @@ interface SyncUI {
   lastSyncAt: number | null;
   /** HITO 85: fusiones LWW del último pull exitoso, o null si no hubo. */
   conflicts: ConflictSummary | null;
+  /** HITO 86: cambios que el servidor rechazó para siempre, o null. */
+  rejected: RejectedSummary | null;
   set: (s: Partial<SyncUI>) => void;
 }
 
@@ -32,6 +35,7 @@ export const useSyncUI = create<SyncUI>((set) => ({
   message: null,
   lastSyncAt: null,
   conflicts: null,
+  rejected: null,
   set: (s) => set(s),
 }));
 

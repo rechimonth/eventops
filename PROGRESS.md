@@ -1,9 +1,26 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-27
+Actualizado: 2026-12-28
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
+
+## Estado del entorno (ejecución HITO 86)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- La rama de trabajo **no** estaba en el clon: arrancó en `main` @ `9687a8e`
+  (shallow). PASO 0 antes de tocar nada:
+  `git fetch --depth=50 origin openhands/eventops-sync-hardening` → **`53c64b3`
+  (HITOS 1–85)**, `git checkout -B openhands/eventops-sync-hardening FETCH_HEAD`,
+  `node scripts/preflight-branch.mjs` → OK. No se creó otra rama.
+- `node_modules` **no existía**: `npm ci --prefer-offline --no-audit --no-fund
+  --legacy-peer-deps` → OK.
+- Línea base verificada antes de escribir código: `npx jest --forceExit` →
+  **82 suites / 1311 tests** verde. `npm run typecheck` → OK.
+- Este hito no toca SQL: no se instaló PostgreSQL ni hubo cambios en migraciones
+  ni en RLS (HITO 1 sigue cerrado desde `0003..0027`).
+- Verificación final: `npx jest` → **84 suites / 1343 tests**, `test:logic` →
+  72/1243, `test:sync:wm` → 12/100, `typecheck` → OK, `preflight` → OK.
 
 ## Estado del entorno (ejecución HITO 85)
 
@@ -8205,6 +8222,110 @@ operación (no de lógica).
    migración local v5→v6**, cámara, cifrado, Share, deep link, app links, panel
    COBROS, semáforo con "Sincronizar ahora"/"Última" y la nueva línea de
    conflictos).
+3. Una entrega real de Mercado Pago de punta a punta.
+4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+
+## HITO 86 — Una fila veneno ya no bloquea la cola: COMPLETADO
+
+### El agujero (verificado en el código, no supuesto)
+
+`pushBatch`/`pushAll` solo encolaban fallos **reintentables**; un fallo
+**permanente** (RLS 403/`42501`, constraint `23514`/`23505`, esquema
+`42703`/`PGRST204`, payload cifrado ilegible) **se relanzaba**. WatermelonDB
+marca como sincronizado únicamente cuando `pushChanges` resuelve, así que al
+lanzar no marcaba **nada**: la misma fila volvía a fallar en cada ciclo y
+bloqueaba **todo** el trabajo pendiente del dispositivo —otros invitados, otros
+eventos, otras tablas— sin salida salvo cerrar sesión y perder los cambios
+locales. El dead-letter de HITO 27 no podía ayudar: esos registros nunca entraban
+a la cola. Casos reales: colaborador removido del evento (RLS), una alícuota
+legacy `19` contra el CHECK de `0018`, o una migración sin aplicar.
+
+### La corrección (mecanismo del propio WatermelonDB)
+
+`synchronize` acepta que `pushChanges` devuelva `experimentalRejectedIds`
+(tabla → ids): esas filas **no** se marcan sincronizadas y el resto **sí**. Es
+justo lo que hacía falta.
+
+- `src/sync/pushBatch.ts`: `isolateFailures()` biseca un lote que falló de forma
+  permanente hasta aislar la fila culpable (PostgREST es atómico por request y no
+  dice cuál violó). El camino feliz sigue siendo **1 request por lote**; el coste
+  O(k·log n) solo aparece en la ruta de fallo. Un error reintentable sigue
+  lanzando: ahí conviene abortar para que el lote se reintente entero. Nuevo
+  `onRejected` y contador `rejected` en ambos resultados (upsert y soft delete).
+- `src/sync/pushAll.ts`: un rechazo permanente ya **no** aborta; se aisla la
+  fila, se sigue con el resto de la tabla y con las tablas siguientes, y el
+  rechazo se devuelve en `rejected`. El comportamiento reintentable (encolar +
+  abortar) queda igual.
+- `src/sync/rejectedRows.ts` (nuevo, puro + persistencia): registro de rechazos
+  con causa (`kind`/`code`/`status`/mensaje), huella del payload (`payloadHash`,
+  FNV-1a sobre JSON con claves ordenadas) y `firstSeenAt`/`lastSeenAt`.
+  `partitionUnchangedRejects()` separa las filas ya rechazadas con **el mismo**
+  payload (no se reenvían) de las que hay que empujar; `collector.carry()` las
+  conserva en el resumen. Persiste en `@eventops/sync-rejected`, **en
+  `TENANT_STORAGE_KEYS`** (HITO 44), y **nunca guarda valores**: tabla, id,
+  huella y causa.
+- `src/sync/syncEngine.ts`: el push particiona contra el registro persistido,
+  empuja el resto y **devuelve `{ experimentalRejectedIds }`**; el resumen viaja
+  en `SyncOutcome.rejected`.
+- Visibilidad: `syncLoop` publica `rejected` **solo en `ok`** (igual criterio que
+  conflicts), `sharedLoop` lo persiste (un resumen vacío **borra** la clave),
+  `useSyncUI` lo expone y `SyncSemaphore` muestra `⛔ N cambios rechazados · ver`
+  con tabla · id · causa y un botón **“Reintentar rechazados”** (`clearRejected()`
+  + `syncNow()`). El aviso sobrevive al cierre de la app.
+
+### Por qué no hay pérdida de datos
+
+La fila rechazada **sigue sucia** en la base local (WatermelonDB no la marca) y
+su valor permanece visible; el registro solo apunta *qué* fila no subió y por
+qué. Si el usuario corrige el valor, la huella cambia y **se reintenta sola** sin
+tocar nada. Si no la toca, no se reenvía en cada corrida (no se martillea el
+servidor) y el aviso queda a la vista hasta que la corrija o reintente.
+
+### Pruebas
+
+- `__tests__/rejectedRows.test.ts` (**+26**): huella estable/cambiante,
+  collector (dedupe, `firstSeenAt`, sin id), partición (mismo payload omitido,
+  payload corregido reintentado, soft delete, tablas vacías), normalización de
+  JSON corrupto, `byTable` vs. detalle acotado, ciclo de disco (y que el JSON no
+  contiene el nombre ni el teléfono), clave de inquilino, y la bisección
+  (1 request en el camino feliz, aislamiento exacto del culpable, reintentable
+  relanzado) incluido `pushRowsBatched` guardando el resto de la tabla.
+- `__tests__/rejectedRows.wm.test.ts` (**+6**, **WatermelonDB real**):
+  1. con un evento y dos invitados offline, el veneno se rechaza y **el evento y
+     el invitado sano quedan `synced`** mientras el veneno sigue `created`;
+  2. la segunda corrida **no hace ni un request** (la fila se omite por huella) y
+     nada se desincroniza;
+  3. al corregir el nombre, se reintenta sola, sube y el resumen queda en cero;
+  4. **control negativo**: un `pushChanges` que lanza deja *ambos* invitados sin
+     subir —el bloqueo que existía— para que la regresión no vuelva en silencio;
+  5. contrato de cableado: el motor usa `partitionUnchangedRejects`,
+     `readRejected`, `createRejectedCollector` y `outcome.rejected`, y el
+     registro está en `localTenant` y en el semáforo.
+- `pushBatch`/`pushAll` actualizados al contrato nuevo (el fallo permanente ya no
+  se relanza: se reporta como rechazado y no se encola).
+
+### Límites honestos
+
+- **Hijo de un padre rechazado**: si lo rechazado es el `events` raíz, sus hijos
+  seguirán fallando con FK `23503` (reintentable) y quedarán encolados. Es el
+  comportamiento correcto —sin padre no hay hijo—, pero el desbloqueo real es
+  arreglar el evento; el semáforo ahora lo nombra.
+- **Solo `ok`**: un ciclo cuyo pull falló no reescribe el resumen (evita mostrar
+  rechazos parciales); el siguiente ciclo exitoso lo recalcula.
+- **Hasta 50 filas detalladas** persistidas; `total`/`byTable` cuentan todas.
+- Sin verificar en dispositivo/dev build: la línea nueva del semáforo y el botón
+  se probaron solo por typecheck + integración con LokiJS, no en UI real.
+
+### Pendientes (sin cambios respecto del HITO 85)
+
+1. Supabase staging: aplicar `0003..0027`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`,
+   `/health/ready`, `/health/cron`, `/.well-known/*`, `POST /payments/checkout`,
+   `POST /payments/reconcile`.
+2. Verificación en dispositivo/dev build (SecureStore, WatermelonDB **incl.
+   migración local v5→v6**, cámara, cifrado, Share, deep link, app links, panel
+   COBROS, semáforo con “Sincronizar ahora”/“Última”, conflictos y **rechazados**).
 3. Una entrega real de Mercado Pago de punta a punta.
 4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).

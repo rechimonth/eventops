@@ -44,6 +44,25 @@ export interface PushAllOptions {
   deleteBatchSize?: number;
   /** Se invoca solo con fallos reintentables, para encolar el lote. */
   enqueue?: (record: PendingRetry) => Promise<void> | void;
+  /**
+   * HITO 86: se invoca por cada fila que el servidor rechaza para siempre
+   * (RLS, constraint, esquema). No aborta el push: la fila queda pendiente y se
+   * reporta, y el resto de la cola sigue.
+   */
+  onRejected?: (
+    table: SyncTable,
+    row: RawRow | { id: string },
+    error: unknown,
+    op: RetryOp,
+  ) => Promise<void> | void;
+}
+
+/** HITO 86: fila rechazada de forma permanente en esta corrida. */
+export interface RejectedPush {
+  table: SyncTable;
+  id: string;
+  error: unknown;
+  op: RetryOp;
 }
 
 export interface PushAllResult {
@@ -51,13 +70,17 @@ export interface PushAllResult {
   tables: SyncTable[];
   rows: number;
   deletes: number;
+  /** HITO 86: filas que el servidor nunca aceptará, para cuarentena visible. */
+  rejected: RejectedPush[];
 }
 
 /**
- * Empuja los cambios locales en orden padre → hijo. Un lote fallido se encola
- * completo (si es reintentable) y aborta el push para que WatermelonDB
- * reintente; un fallo no reintentable (RLS) se relanza sin encolar para que la
- * UI muestre la causa real.
+ * Empuja los cambios locales en orden padre → hijo. Un lote fallido de forma
+ * reintentable se encola completo y aborta el push para que WatermelonDB
+ * reintente. Un fallo permanente (HITO 86) se aísla por fila: no aborta, el
+ * resto de la tabla y de las tablas siguientes se empuja, y la fila se reporta
+ * en `rejected` para que el motor la declare rechazada (`experimentalRejectedIds`)
+ * y el semáforo la muestre con su causa.
  */
 export async function pushAllChanges(
   changes: Record<string, ChangeSet>,
@@ -68,6 +91,17 @@ export async function pushAllChanges(
 
   let rows = 0;
   let deletes = 0;
+  const rejected: RejectedPush[] = [];
+
+  const noteRejected = async (
+    table: SyncTable,
+    row: RawRow | { id: string },
+    error: unknown,
+    op: RetryOp,
+  ) => {
+    rejected.push({ table, id: String(row.id ?? ''), error, op });
+    await options.onRejected?.(table, row, error, op);
+  };
 
   for (const [table, set] of ordered) {
     const upserts = orderRowsForPush(table, [
@@ -91,6 +125,8 @@ export async function pushAllChanges(
             });
           }
         },
+        onRejected: (failedTable, row, error) =>
+          noteRejected(failedTable, row, error, 'upsert'),
       });
       rows += result.pushed;
     }
@@ -110,10 +146,12 @@ export async function pushAllChanges(
             });
           }
         },
+        onRejected: (failedTable, id, error) =>
+          noteRejected(failedTable, { id }, error, 'soft-delete'),
       });
       deletes += result.deleted;
     }
   }
 
-  return { tables: ordered.map(([table]) => table), rows, deletes };
+  return { tables: ordered.map(([table]) => table), rows, deletes, rejected };
 }

@@ -22,6 +22,13 @@ import {
 import { createSingleFlight } from './singleFlight';
 import { createSerialQueue } from './serialQueue';
 import { createConflictCollector, type ConflictSummary } from './conflicts';
+import {
+  createRejectedCollector,
+  deletedRejectEntry,
+  partitionUnchangedRejects,
+  readRejected,
+  type RejectedSummary,
+} from './rejectedRows';
 
 // FASE 9/HITO 3: sync() real bidireccional con WatermelonDB.
 // - pullChanges: trae TODAS las tablas (incluida la raíz `events`) desde
@@ -44,6 +51,8 @@ export interface SyncOutcome {
   failure?: SyncFailure;
   /** HITO 85: fusiones LWW detectadas en este pull (sólo si hubo alguna). */
   conflicts?: ConflictSummary;
+  /** HITO 86: cambios que el servidor rechazó para siempre (sólo si hubo). */
+  rejected?: RejectedSummary;
 }
 
 async function currentUserId(): Promise<string | undefined> {
@@ -56,6 +65,7 @@ async function currentUserId(): Promise<string | undefined> {
 }
 
 async function runSync(scope: PullScope = null): Promise<SyncOutcome> {
+  let pushRejected: RejectedSummary | undefined;
   try {
     // HITO 54: sin la llave instalada, un pull escribiría en claro lo que debe
     // quedar cifrado. Se espera la decisión (idempotente) antes de sincronizar.
@@ -116,13 +126,25 @@ async function runSync(scope: PullScope = null): Promise<SyncOutcome> {
                   .in('id', ids) as unknown as Promise<{ error: unknown }>,
             };
 
+            // HITO 86: las filas que ya fueron rechazadas con este mismo payload
+            // no se reenvían (el servidor las rechazaría igual). Siguen sucias en
+            // WatermelonDB y se declaran rechazadas otra vez, para que no se
+            // pierda el cambio ni se martille el servidor cada 5 minutos.
+            const collector = createRejectedCollector();
+            const previous = await readRejected();
+            const partitioned = partitionUnchangedRejects(
+              changes as unknown as Parameters<typeof partitionUnchangedRejects>[0],
+              previous,
+            );
+            for (const entry of partitioned.carried) collector.carry(entry);
+
             // HITO 42: el push va ordenado padre → hijo (events antes que sus
             // hijos) y filtra audit_logs (pull-only). Antes, el orden dependía
             // del orden de las colecciones: si un hijo se empujaba primero, la
             // FK abortaba el sync completo y el ciclo siguiente repetía el mismo
             // orden (livelock).
             await pushAllChanges(
-              changes as unknown as Record<string, ChangeSet>,
+              partitioned.changes as unknown as Record<string, ChangeSet>,
               pushClient,
               {
                 now: nowIso,
@@ -136,8 +158,26 @@ async function runSync(scope: PullScope = null): Promise<SyncOutcome> {
                   };
                   await enqueueFailed(rec);
                 },
+                // HITO 86: un rechazo permanente no aborta el push; se anota con
+                // su causa y la fila queda pendiente y visible.
+                onRejected: (table, row, error, op) => {
+                  const now = Date.now();
+                  if (op === 'soft-delete') {
+                    collector.carry(
+                      deletedRejectEntry(String(table), String(row.id ?? ''), error, now),
+                    );
+                    return;
+                  }
+                  collector.reject(String(table), row, error, now);
+                },
               },
             );
+
+            const summary = collector.summary();
+            if (summary.total > 0) pushRejected = summary;
+            // WatermelonDB sólo marca sincronizado lo que NO está acá; estas
+            // filas quedan sucias para reintentarse cuando cambien o se pidan.
+            return { experimentalRejectedIds: collector.rejectedIds() };
           }
         : undefined,
       // HITO 85: hook de WatermelonDB para observar cada fusión. Se devuelve
@@ -150,7 +190,12 @@ async function runSync(scope: PullScope = null): Promise<SyncOutcome> {
       },
     });
     const conflicts = collector.summary();
-    return conflicts.total > 0 ? { status: 'ok', conflicts } : { status: 'ok' };
+    const outcome: SyncOutcome = conflicts.total > 0 ? { status: 'ok', conflicts } : { status: 'ok' };
+    // HITO 86: los rechazos permanentes conviven con un pull correcto: el estado
+    // global sigue siendo 'ok' (lo demás se sincronizó) y el semáforo los muestra
+    // aparte, con su causa, para que no queden escondidos detrás de un verde.
+    if (pushRejected && pushRejected.total > 0) outcome.rejected = pushRejected;
+    return outcome;
   } catch (error) {
     // HITO 5: no todo fallo es "offline". Se clasifica la causa real (red, JWT,
     // RLS, esquema) y se expone para que la UI deje de ocultarla.

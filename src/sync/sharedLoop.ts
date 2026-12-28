@@ -21,6 +21,7 @@ import { createSupabaseRetryClient } from './retryClient';
 import { createSyncLoop, type SyncLoop } from './syncLoop';
 import { recordLastSyncAt } from './lastSync';
 import { recordConflicts } from './conflicts';
+import { recordRejected } from './rejectedRows';
 
 let sharedLoop: SyncLoop | null = null;
 
@@ -62,6 +63,9 @@ export function getSharedLoop(): SyncLoop {
         if (next.conflicts && next.conflicts.total > 0) {
           void recordConflicts(next.conflicts);
         }
+        // HITO 86: el resumen de rechazos se persiste (o se borra, si ya no hay)
+        // para que el aviso sobreviva al cierre y desaparezca al corregirse.
+        void recordRejected(next.rejected ?? { total: 0, byTable: {}, items: [] });
         useSyncUI.getState().set({ ...next, lastSyncAt: now });
         return;
       }

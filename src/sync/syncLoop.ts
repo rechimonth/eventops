@@ -1,6 +1,7 @@
 import { createSingleFlight } from './singleFlight';
 import type { SyncFailure, SyncFailureStatus } from './syncErrors';
 import type { ConflictSummary } from './conflicts';
+import type { RejectedSummary } from './rejectedRows';
 
 /**
  * HITO 26: un solo bucle de sincronización para toda la app.
@@ -31,6 +32,8 @@ export interface SyncLoopState {
   message?: string | null;
   /** HITO 85: resumen de conflictos del último pull, o `null` si no hubo. */
   conflicts?: ConflictSummary | null;
+  /** HITO 86: cambios rechazados para siempre por el servidor, o `null`. */
+  rejected?: RejectedSummary | null;
 }
 
 export interface SyncLoopDeps {
@@ -39,6 +42,7 @@ export interface SyncLoopDeps {
     status: Exclude<SyncLoopStatus, 'syncing'>;
     failure?: SyncFailure;
     conflicts?: ConflictSummary;
+    rejected?: RejectedSummary;
   }>;
   /** Drenaje de la cola de reintentos. No debe lanzar. */
   drain(): Promise<void>;
@@ -119,7 +123,11 @@ export function createSyncLoop(deps: SyncLoopDeps): SyncLoop {
         };
         // HITO 85: sólo un pull exitoso redefine los conflictos; un error no borra
         // el último resumen conocido.
-        if (outcome.status === 'ok') next.conflicts = outcome.conflicts ?? null;
+        if (outcome.status === 'ok') {
+          next.conflicts = outcome.conflicts ?? null;
+          // HITO 86: los rechazos sólo se redefinen con un pull+push exitoso.
+          next.rejected = outcome.rejected ?? null;
+        }
         deps.publish(next);
       } catch (error) {
         deps.publish({
