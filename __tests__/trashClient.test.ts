@@ -7,14 +7,15 @@ jest.mock('@react-native-async-storage/async-storage', () =>
 );
 
 import { listDeletedEvents, restoreDeletedEvent, type TrashStore } from '../src/trash/trashClient';
-import { TRASH_ERROR_TEXT, TRASH_LIMIT } from '../src/trash/trash';
+import { TRASH_ERROR_TEXT, TRASH_LIMIT, type TrashCursor } from '../src/trash/trash';
 
 const ID = '11111111-1111-4111-8111-111111111111';
 
 function store(
   overrides: Partial<TrashStore> = {},
-): TrashStore & { listCalls: number[]; restoreCalls: string[] } {
+): TrashStore & { listCalls: number[]; cursorCalls: (TrashCursor | null)[]; restoreCalls: string[] } {
   const listCalls: number[] = [];
+  const cursorCalls: (TrashCursor | null)[] = [];
   const restoreCalls: string[] = [];
   const base: TrashStore = {
     list: async () => ({ data: [], error: null }),
@@ -23,10 +24,12 @@ function store(
   };
   return {
     listCalls,
+    cursorCalls,
     restoreCalls,
-    list: async (limit: number) => {
+    list: async (limit: number, cursor: TrashCursor | null) => {
       listCalls.push(limit);
-      return base.list(limit);
+      cursorCalls.push(cursor);
+      return base.list(limit, cursor);
     },
     restore: async (id: string) => {
       restoreCalls.push(id);
@@ -76,6 +79,49 @@ describe('listDeletedEvents', () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.code).toBe('bad_response');
+  });
+
+  test('la primera página no manda cursor', async () => {
+    const fake = store();
+    await listDeletedEvents(fake);
+    expect(fake.cursorCalls).toEqual([null]);
+  });
+
+  test('una página llena reporta el cursor exacto de su última fila', async () => {
+    const rows = Array.from({ length: TRASH_LIMIT }, (_, index) => ({
+      id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+      name: `Evento ${index}`,
+      updated_at: '2026-12-20T10:00:00.123456+00:00',
+    }));
+    const result = await listDeletedEvents(store({ list: async () => ({ data: rows, error: null }) }));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.events).toHaveLength(TRASH_LIMIT);
+    expect(result.nextCursor).toEqual({
+      updatedAt: '2026-12-20T10:00:00.123456Z',
+      id: rows[rows.length - 1].id,
+    });
+  });
+
+  test('cargar más pasa el cursor de la página anterior al almacén', async () => {
+    const cursor: TrashCursor = { updatedAt: '2026-12-19T09:00:00.000001Z', id: ID };
+    const fake = store();
+    const result = await listDeletedEvents(fake, cursor);
+    expect(fake.cursorCalls).toEqual([cursor]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.nextCursor).toBeNull();
+  });
+
+  test('un cursor inválido no llega al servidor', async () => {
+    const fake = store();
+    const result = await listDeletedEvents(fake, { updatedAt: 'ayer', id: ID });
+    expect(fake.listCalls).toEqual([]);
+    expect(result).toEqual({
+      ok: false,
+      code: 'bad_response',
+      message: TRASH_ERROR_TEXT.bad_response,
+    });
   });
 });
 

@@ -994,6 +994,70 @@ begin
   raise notice 'HITO 88: privilegios de restore_event OK';
 end $$;
 
+-- HITO 89: el keyset de la papelera (updated_at exacto, id) no repite ni
+-- saltea filas cuando varios tombstones comparten reloj — que es lo normal:
+-- una cascada escribe todos los hijos con el mismo `now()`.
+do $$
+declare
+  v_all text[] := array[]::text[];
+  v_page text[];
+  v_cursor_at timestamptz;
+  v_cursor_id text;
+  v_pages int := 0;
+  v_row record;
+begin
+  create temp table keyset_probe (
+    id text primary key,
+    updated_at timestamptz not null
+  ) on commit drop;
+
+  insert into keyset_probe (id, updated_at) values
+    ('a', '2026-12-20 10:00:00.123456+00'),
+    ('b', '2026-12-20 10:00:00.123456+00'),
+    ('c', '2026-12-20 10:00:00.123456+00'),
+    ('d', '2026-12-20 09:00:00+00'),
+    ('e', '2026-12-19 09:00:00+00');
+
+  loop
+    v_pages := v_pages + 1;
+    if v_pages > 10 then
+      raise exception 'HITO 89: el keyset no avanza';
+    end if;
+
+    v_page := array[]::text[];
+    for v_row in
+      select id, updated_at
+        from keyset_probe
+       where v_cursor_at is null
+          or updated_at < v_cursor_at
+          or (updated_at = v_cursor_at and id < v_cursor_id)
+       order by updated_at desc, id desc
+       limit 2
+    loop
+      v_page := v_page || v_row.id;
+      v_cursor_at := v_row.updated_at;
+      v_cursor_id := v_row.id;
+    end loop;
+
+    v_all := v_all || v_page;
+    exit when cardinality(v_page) < 2;
+  end loop;
+
+  if cardinality(v_all) <> 5
+     or (select count(distinct x) from unnest(v_all) x) <> 5
+     or not (v_all @> array['a','b','c','d','e']) then
+    raise exception 'HITO 89: el keyset repitió o salteó filas: %', v_all;
+  end if;
+
+  if (select array_agg(id order by updated_at desc, id desc)
+        from (select id, updated_at from keyset_probe
+               order by updated_at desc, id desc limit 2) t) <> array['c','b'] then
+    raise exception 'HITO 89: la primera página no respeta el desempate por id';
+  end if;
+
+  raise notice 'HITO 89: keyset de la papelera sin repetir ni saltear OK';
+end $$;
+
 rollback;
 
 \echo 'RLS isolation suite: PASS'

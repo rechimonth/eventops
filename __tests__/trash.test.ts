@@ -7,9 +7,12 @@ jest.mock('@react-native-async-storage/async-storage', () =>
 import {
   formatTrashLine,
   isEventId,
+  mergeTrashPages,
   parseRestoreCount,
+  parseTrashPage,
   parseTrashRows,
   restoreOutcome,
+  trashCursorFilter,
   trashErrorOf,
   TRASH_ERROR_TEXT,
 } from '../src/trash/trash';
@@ -156,5 +159,87 @@ describe('formatTrashLine', () => {
     );
     expect(line).toContain('sin fecha');
     expect(line).toContain('hace unos segundos');
+  });
+});
+
+describe('trashCursorFilter', () => {
+  test('construye el keyset exacto con microsegundos y desempate por id', () => {
+    expect(
+      trashCursorFilter({ updatedAt: '2026-12-20T10:00:00.123456+00:00', id: ID_A }),
+    ).toBe(
+      `updated_at.lt.2026-12-20T10:00:00.123456Z,and(updated_at.eq.2026-12-20T10:00:00.123456Z,id.lt.${ID_A})`,
+    );
+  });
+
+  test('normaliza espacio y offset +00 sin perder precisión', () => {
+    expect(trashCursorFilter({ updatedAt: '2026-12-20 10:00:00.987654+00', id: ID_B })).toBe(
+      `updated_at.lt.2026-12-20T10:00:00.987654Z,and(updated_at.eq.2026-12-20T10:00:00.987654Z,id.lt.${ID_B})`,
+    );
+  });
+
+  test('un cursor con filtros inyectados o id inválido no se usa', () => {
+    expect(trashCursorFilter({ updatedAt: `${DELETED_AT},or(id.gt.0000)`, id: ID_A })).toBeNull();
+    expect(trashCursorFilter({ updatedAt: DELETED_AT, id: 'no-uuid' })).toBeNull();
+    expect(trashCursorFilter({ updatedAt: '', id: ID_A })).toBeNull();
+    expect(trashCursorFilter(null)).toBeNull();
+  });
+});
+
+describe('parseTrashPage', () => {
+  const row = (id: string, updatedAt: string) => ({ id, name: 'X', updated_at: updatedAt });
+
+  test('una página llena deja cursor con la última fila exacta', () => {
+    const parsed = parseTrashPage(
+      [row(ID_A, '2026-12-20T10:00:00.123456+00:00'), row(ID_B, '2026-12-19T09:00:00+00:00')],
+      2,
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.nextCursor).toEqual({
+      updatedAt: '2026-12-19T09:00:00Z',
+      id: ID_B,
+    });
+  });
+
+  test('una página corta no tiene continuación', () => {
+    const parsed = parseTrashPage([row(ID_A, DELETED_AT)], 2);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.nextCursor).toBeNull();
+  });
+
+  test('una página llena sin updated_at paginable es bad_response, no un corte silencioso', () => {
+    const parsed = parseTrashPage([{ id: ID_A, last_write_at: DELETED_AT }], 1);
+    expect(parsed).toEqual({
+      ok: false,
+      code: 'bad_response',
+      message: TRASH_ERROR_TEXT.bad_response,
+    });
+  });
+
+  test('un límite inválido cae al tamaño de página por defecto', () => {
+    const parsed = parseTrashPage([row(ID_A, DELETED_AT)], 0);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.nextCursor).toBeNull();
+  });
+});
+
+describe('mergeTrashPages', () => {
+  const event = (id: string): { id: string; name: string; eventDate: null; deletedAt: number } => ({
+    id,
+    name: id,
+    eventDate: null,
+    deletedAt: DELETED_MS,
+  });
+
+  test('deduplica por id conservando la primera aparición', () => {
+    const merged = mergeTrashPages([event(ID_A), event(ID_B)], [event(ID_B), event(ID_A)]);
+    expect(merged.map((item) => item.id)).toEqual([ID_A, ID_B]);
+  });
+
+  test('agrega las filas nuevas en el orden recibido', () => {
+    const merged = mergeTrashPages([event(ID_A)], [event(ID_B)]);
+    expect(merged.map((item) => item.id)).toEqual([ID_A, ID_B]);
   });
 });

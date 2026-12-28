@@ -8574,3 +8574,91 @@ recuperarlas:
 3. Una entrega real de Mercado Pago de punta a punta.
 4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+
+## HITO 89 — La papelera pagina: más de 50 eventos borrados ya son alcanzables: COMPLETADO
+
+### El agujero (verificado en el código, no supuesto)
+
+El HITO 88 lo dejó dicho como límite: `TRASH_LIMIT = 50`, una sola página. Con
+más de 50 tombstones, el organizador no tenía forma de llegar a los viejos: no
+había botón, cursor ni consulta de continuación. Un evento borrado hace meses
+era, en la práctica, irrecuperable desde la UI.
+
+La solución obvia (offset: `range 50..99`) **estaba mal** para esta pantalla:
+restaurar una fila la saca del filtro `is_deleted = true` y desplaza todos los
+offsets — el usuario que restaura un elemento de la página 1 y pide "más" se
+saltea exactamente un tombstone. Se implementó **keyset**.
+
+### La corrección (todo cliente; no hace falta migración)
+
+**`src/trash/trash.ts` (puro):**
+
+- `TrashCursor = { updatedAt: string; id: string }`. El reloj viaja como **texto
+  exacto** del servidor, no como epoch ms: Postgres guarda microsegundos y
+  `Date.parse` los trunca a milisegundos, así que `updated_at.eq.<cursor-ms>` no
+  coincidiría con la fila real y las filas con microsegundo superior quedarían
+  fuera de la página siguiente (pérdida silenciosa). Documentado en el tipo.
+- `trashCursorFilter(cursor)` → predicado PostgREST
+  `updated_at.lt.<ISO>,and(updated_at.eq.<ISO>,id.lt.<uuid>)`. Valida el ISO con
+  regex (rechaza comas/paréntesis inyectados), lo normaliza (`espacio`→`T`,
+  `+00`/`+00:00`→`Z`, sin tocar la fracción) y exige id uuid. Cursor no confiable
+  → `null`, y `listDeletedEvents` corta con `bad_response` **antes** de la red.
+- `parseTrashPage(raw, limit)` → `{ events, nextCursor }`. Página llena ⇒ cursor
+  con la última fila; página corta ⇒ `null`. Si la última fila de una página
+  llena no trae `updated_at` paginable → `bad_response`: frenar ahí perdería
+  tombstones sin avisar. `parseTrashRows` sigue existiendo para la UI y los tests.
+- `mergeTrashPages(existing, incoming)` → deduplica por id conservando el orden
+  (un tombstone cuyo reloj cambie entre páginas podría repetirse).
+
+**Cliente/hook/UI:** `TrashStore.list(limit, cursor)`, `listDeletedEvents(store,
+cursor)` devuelve `nextCursor`; la consulta ordena `updated_at desc, id desc`.
+El **desempate por id es obligatorio**: la cascada del HITO 87 escribe todos los
+hijos con el mismo `now()`, así que sólo ordenar por fecha saltearía filas.
+`useTrash` expone `refresh` (página 1), `loadMore` (agrega) y `hasMore`;
+restaurar **quita la fila y conserva el cursor** (el keyset no se desplaza, así
+que el organizador no vuelve a la página 1). El panel muestra "Mostrando N
+evento(s) borrado(s)" y un botón "Cargar más".
+
+### Pruebas (todas ejecutadas)
+
+- `__tests__/trash.test.ts` (**+7**) y `__tests__/trashClient.test.ts` (**+6**):
+  filtro keyset exacto con microsegundos, normalización de `+00`, rechazo de
+  inyección/id inválido, cursor de página llena (reloj exacto + id de la última
+  fila), página corta sin continuación, página llena sin `updated_at` =
+  `bad_response`, merge con duplicados, cursor inválido que no llega al almacén.
+- `supabase/tests/rls_isolation.mjs` (**+7**, PGlite con roles y claims reales):
+  5 tombstones escritos en **una sola sentencia** (mismo `updated_at`, empate
+  real), recorrido keyset completo contra la línea base de la papelera de A sin
+  repetir ni saltear, segunda página disjunta de la primera pese al empate, y un
+  tombstone de B que nunca aparece.
+- `supabase/tests/rls_isolation.sql` (**+1 DO block**, PostgreSQL 17 real):
+  mismo keyset sobre una tabla temporal con 3 relojes empatados; falla si repite,
+  saltea o si la primera página no respeta el desempate por id.
+- Estado verde local: jest **88 suites / 1398**, `test:logic` **1292**,
+  `test:sync:wm` **106**, `test:rls` **264**, `test:sync:pg` **78**,
+  `test:lww` **28**, `test:prune` **20**, `tsc --noEmit` OK, preflight OK.
+
+### Límites honestos
+
+- **Sigue necesitando conexión**: la papelera lee tombstones del servidor porque
+  el dispositivo los destruye al aplicar el pull (misma razón que HITO 88).
+- **Estabilidad del cursor**: si un tombstone cambia de `updated_at` entre dos
+  páginas puede repetirse (se deduplica) o quedar detrás del cursor y aparecer
+  recién al actualizar la papelera. No hay snapshot server-side.
+- **Página de 50, sin "cargar todo"**: cada toque de "Cargar más" es un request;
+  no hay precarga automática ni scroll infinito.
+- **Sin verificar en dispositivo/dev build**: validado por typecheck, tests del
+  cliente y suites de Postgres, no en UI real.
+
+### Pendientes (sin cambios respecto del HITO 88)
+
+1. Supabase staging: aplicar `0003..0029`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`,
+   `/health/ready`, `/health/cron`, `/.well-known/*`, `POST /payments/checkout`,
+   `POST /payments/reconcile`, `rpc restore_event`.
+2. Verificación en dispositivo/dev build (SecureStore, WatermelonDB **incl.
+   migración local v5→v6**, cámara, cifrado, Share, deep link, app links, panel
+   COBROS, semáforo, cascada de borrado y papelera paginada).
+3. Una entrega real de Mercado Pago de punta a punta.
+4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).

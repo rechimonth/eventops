@@ -2340,6 +2340,109 @@ ok(Number(svcRestore[0]?.n) === 1, 'HITO 88: service_role restores too');
 const svcGuest = (await rows('select is_deleted from public.guests where id = $1', [gA3Cascade]))[0];
 ok(svcGuest?.is_deleted === false, 'HITO 88: the restore cascade runs for service_role');
 
+// ---- HITO 89: paginación keyset de la papelera -----------------------------
+// El cursor es (updated_at exacto, id) y el orden es `updated_at desc, id desc`.
+// Los 5 tombstones se escriben en una sola sentencia, así que `now()` (0006) les
+// da el MISMO reloj: sin el desempate por id, la segunda página saltearía filas.
+// La papelera de A ya trae tombstones de HITOs anteriores, así que el conjunto
+// esperado es la línea base + estos 5.
+const baselineTrash = (
+  await as('authenticated', A, () =>
+    rows('select id from public.events where is_deleted = true'),
+  )
+).map((row) => row.id);
+const pagedEvents = Array.from({ length: 5 }, () => randomUUID());
+await db.query(
+  `insert into public.events (id, owner_id, name, event_date)
+   select unnest($1::uuid[]), $2, 'Paged', now()`,
+  [pagedEvents, A],
+);
+const marked = await as('authenticated', A, () =>
+  rows(
+    `update public.events set is_deleted = true, last_write_at = clock_timestamp()
+      where id = any($1::uuid[])
+      returning id, updated_at::text as updated_at`,
+    [pagedEvents],
+  ),
+);
+ok(marked.length === 5, 'HITO 89: se marcaron 5 tombstones para paginar');
+ok(
+  new Set(marked.map((row) => row.updated_at)).size === 1,
+  'HITO 89: los 5 tombstones comparten updated_at (empate real para el desempate por id)',
+);
+
+// Un tombstone de B con el mismo filtro: no debe aparecer en las páginas de A.
+const evBPaged = randomUUID();
+await db.query(
+  `insert into public.events (id, owner_id, name, event_date) values ($1, $2, 'B Paged', now())`,
+  [evBPaged, B],
+);
+await as('authenticated', B, () =>
+  rows(
+    `update public.events set is_deleted = true, last_write_at = clock_timestamp()
+      where id = $1`,
+    [evBPaged],
+  ),
+);
+
+// Misma condición que emite `trashCursorFilter` (PostgREST `or=lt,and(eq,lt)`).
+const fetchTrashPage = (cursor, size = 2) =>
+  as('authenticated', A, () =>
+    rows(
+      `select id, updated_at::text as updated_at
+         from public.events
+        where is_deleted = true
+          and ($1::timestamptz is null
+               or updated_at < $1::timestamptz
+               or (updated_at = $1::timestamptz and id < $2::uuid))
+        order by updated_at desc, id desc
+        limit $3`,
+      [cursor ? cursor.updatedAt : null, cursor ? cursor.id : null, size],
+    ),
+  );
+
+let cursor = null;
+const pagedIds = [];
+let pages = 0;
+for (;;) {
+  pages += 1;
+  if (pages > 10) {
+    ok(false, 'HITO 89: el keyset no avanza (posible bucle)');
+    break;
+  }
+  const page = await fetchTrashPage(cursor);
+  if (page.length === 0) break;
+  pagedIds.push(...page.map((row) => row.id));
+  if (page.length < 2) break;
+  const last = page[page.length - 1];
+  cursor = { updatedAt: last.updated_at, id: last.id };
+}
+
+ok(
+  sameSet(pagedIds, [...baselineTrash, ...pagedEvents]),
+  'HITO 89: el keyset recorre todos los tombstones de A sin perder la línea base',
+);
+ok(
+  pagedIds.length === baselineTrash.length + pagedEvents.length &&
+    new Set(pagedIds).size === pagedIds.length,
+  'HITO 89: sin filas repetidas ni salteadas',
+);
+ok(!pagedIds.includes(evBPaged), "HITO 89: la paginación no filtra filas del otro inquilino");
+
+const firstPage = await fetchTrashPage(null);
+const secondPage = await fetchTrashPage({
+  updatedAt: firstPage[firstPage.length - 1].updated_at,
+  id: firstPage[firstPage.length - 1].id,
+});
+ok(
+  firstPage.length === 2 && secondPage.length === 2,
+  'HITO 89: cada página respeta el tamaño pedido',
+);
+ok(
+  secondPage.every((row) => !firstPage.some((previous) => previous.id === row.id)),
+  'HITO 89: la segunda página no repite la primera (desempate por id con reloj empatado)',
+);
+
 await db.close();
 
 console.log(`\nRLS isolation: ${passed} passed, ${failed} failed`);

@@ -10,10 +10,20 @@
 import { classifySyncError } from '../sync/syncErrors';
 import { formatLastSync } from '../sync/lastSync';
 
-/** Mismo tope que el resto de los paneles: una página, sin paginar. */
+/** Filas por página de la papelera. */
 export const TRASH_LIMIT = 50;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Instante ISO con la precisión que manda Postgres (hasta microsegundos).
+ * `Date` sólo guarda milisegundos: truncar el reloj del cursor haría que
+ * `updated_at.eq.<cursor>` no coincida con la fila real y las que comparten
+ * microsegundo superior (`.123456`) quedaran fuera de la siguiente página.
+ * Por eso el cursor viaja como texto exacto, no como epoch ms.
+ */
+const CURSOR_TS_RE =
+  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}(:?\d{2})?)$/;
 
 export interface TrashEvent {
   id: string;
@@ -85,30 +95,122 @@ export type TrashParseResult =
   | { ok: true; events: TrashEvent[] }
   | { ok: false; code: 'bad_response'; message: string };
 
+/** Clave de la página siguiente (keyset): reloj exacto del tombstone + id. */
+export interface TrashCursor {
+  /** `updated_at` tal cual lo devolvió Postgres (texto, no epoch ms). */
+  updatedAt: string;
+  id: string;
+}
+
+function badResponse(): { ok: false; code: 'bad_response'; message: string } {
+  return { ok: false, code: 'bad_response', message: TRASH_ERROR_TEXT.bad_response };
+}
+
+/** Normaliza el ISO del servidor (`+00`, `+00:00`, espacio) y valida inyección. */
+function normalizeCursorTimestamp(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!CURSOR_TS_RE.test(trimmed)) return null;
+  return trimmed.replace(' ', 'T').replace(/\+00(:?00)?$/, 'Z');
+}
+
 /**
- * Filas de `events` con `is_deleted = true` -> entradas de papelera.
- * Estricto a propósito: una fila sin id válido o sin reloj de borrado no se
- * inventa ni se descarta en silencio; la lista entera se reporta inválida.
+ * Predicado PostgREST para "lo que va después de este cursor" con orden
+ * `updated_at desc, id desc`. Devuelve `null` si el cursor no es confiable:
+ * usarlo a ciegas repetiría la primera página o, peor, inyectaría filtros.
  */
-export function parseTrashRows(raw: unknown): TrashParseResult {
-  if (!Array.isArray(raw)) {
-    return { ok: false, code: 'bad_response', message: TRASH_ERROR_TEXT.bad_response };
-  }
-  const events: TrashEvent[] = [];
+export function trashCursorFilter(cursor: TrashCursor | null | undefined): string | null {
+  if (!cursor) return null;
+  const at = normalizeCursorTimestamp(cursor.updatedAt);
+  if (!at || !isEventId(cursor.id)) return null;
+  // `eq` + `lt` sobre el id resuelve los empates de reloj (una cascada escribe
+  // varios tombstones con el mismo `now()`), que un cursor sólo por fecha
+  // saltearía o repetiría.
+  return `updated_at.lt.${at},and(updated_at.eq.${at},id.lt.${cursor.id})`;
+}
+
+interface ParsedTrashRow {
+  event: TrashEvent;
+  cursorAt: string | null;
+}
+
+type ParsedRows =
+  | { ok: true; rows: ParsedTrashRow[] }
+  | { ok: false; code: 'bad_response'; message: string };
+
+function parseRows(raw: unknown): ParsedRows {
+  if (!Array.isArray(raw)) return badResponse();
+  const rows: ParsedTrashRow[] = [];
   for (const row of raw) {
     const id = field(row, 'id');
     // `updated_at` lo fija el servidor (0006) en el UPDATE del borrado; el
     // `last_write_at` del tombstone es el respaldo si el backend no lo manda.
     const deletedAt = toMs(field(row, 'updated_at')) ?? toMs(field(row, 'last_write_at'));
     if (typeof id !== 'string' || !UUID_RE.test(id) || deletedAt === null) {
-      return { ok: false, code: 'bad_response', message: TRASH_ERROR_TEXT.bad_response };
+      return badResponse();
     }
     const rawName = field(row, 'name');
     const name =
       typeof rawName === 'string' && rawName.trim() ? rawName.trim() : 'Evento sin nombre';
-    events.push({ id, name, eventDate: toMs(field(row, 'event_date')), deletedAt });
+    rows.push({
+      event: { id, name, eventDate: toMs(field(row, 'event_date')), deletedAt },
+      cursorAt: normalizeCursorTimestamp(field(row, 'updated_at')),
+    });
   }
-  return { ok: true, events };
+  return { ok: true, rows };
+}
+
+/**
+ * Filas de `events` con `is_deleted = true` -> entradas de papelera.
+ * Estricto a propósito: una fila sin id válido o sin reloj de borrado no se
+ * inventa ni se descarta en silencio; la lista entera se reporta inválida.
+ */
+export function parseTrashRows(raw: unknown): TrashParseResult {
+  const parsed = parseRows(raw);
+  if (!parsed.ok) return parsed;
+  return { ok: true, events: parsed.rows.map((row) => row.event) };
+}
+
+export type TrashPageResult =
+  | { ok: true; events: TrashEvent[]; nextCursor: TrashCursor | null }
+  | { ok: false; code: 'bad_response'; message: string };
+
+/**
+ * Página de papelera + cursor de continuación. Hay página siguiente cuando la
+ * página vino llena; el cursor es la última fila (orden `updated_at desc,
+ * id desc`). Si esa fila no trae un `updated_at` paginable no se inventa un
+ * cursor a medias: se reporta `bad_response`, porque detenerse ahí perdería
+ * tombstones sin avisar.
+ */
+export function parseTrashPage(raw: unknown, limit: number = TRASH_LIMIT): TrashPageResult {
+  const size =
+    typeof limit === 'number' && Number.isInteger(limit) && limit > 0 ? limit : TRASH_LIMIT;
+  const parsed = parseRows(raw);
+  if (!parsed.ok) return parsed;
+
+  const events = parsed.rows.map((row) => row.event);
+  if (events.length < size) return { ok: true, events, nextCursor: null };
+
+  const last = parsed.rows[parsed.rows.length - 1];
+  if (!last.cursorAt) return badResponse();
+  return { ok: true, events, nextCursor: { updatedAt: last.cursorAt, id: last.event.id } };
+}
+
+/**
+ * Une una página nueva a la lista ya cargada. El keyset es estable frente a
+ * restauraciones (la fila restaurada sale del filtro sin desplazar offsets),
+ * pero un tombstone cuyo reloj cambie entre páginas sí podría repetirse: se
+ * deduplica por id conservando el orden de llegada.
+ */
+export function mergeTrashPages(existing: TrashEvent[], incoming: TrashEvent[]): TrashEvent[] {
+  const seen = new Set(existing.map((event) => event.id));
+  const merged = [...existing];
+  for (const event of incoming) {
+    if (seen.has(event.id)) continue;
+    seen.add(event.id);
+    merged.push(event);
+  }
+  return merged;
 }
 
 export type RestoreCountResult =
