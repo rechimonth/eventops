@@ -904,6 +904,96 @@ begin
   raise notice 'HITO 83: cursor de conciliación sólo service_role OK';
 end $$;
 
+-- ===========================================================================
+-- HITO 88: la papelera restaura el evento y los hijos que borró la cascada
+-- ===========================================================================
+-- `restore_event` es INVOKER: corre con el RLS del llamante, así que sólo el
+-- dueño restaura. El camino positivo completo (manager, anon, idempotencia,
+-- relojes LWW, service_role) se ejercita con roles reales en
+-- `rls_isolation.mjs`; acá se comprueba sobre PostgreSQL real que la migración
+-- 0029 aplica, que la cascada inversa corre y que anon no puede invocarla.
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"11111111-1111-1111-1111-111111111111","role":"authenticated"}';
+
+do $$
+declare
+  v_ev constant uuid := 'a0000000-0000-0000-0000-000000000001';
+  v_manual constant uuid := 'a1000000-0000-0000-0000-0000000000ff';
+  v_rows int;
+  v_left int;
+begin
+  -- Un invitado borrado a mano por el dueño ANTES del evento: no es decisión de
+  -- la cascada y no debe revivir.
+  insert into public.guests (id, event_id, full_name) values (v_manual, v_ev, 'A manual delete');
+  update public.guests
+     set is_deleted = true, last_write_at = clock_timestamp(), last_writer = (current_setting('request.jwt.claims', true)::jsonb ->> 'sub')::uuid
+   where id = v_manual;
+
+  update public.events
+     set is_deleted = true, last_write_at = clock_timestamp()
+   where id = v_ev;
+  get diagnostics v_rows = row_count;
+  if v_rows <> 1 then raise exception 'HITO 88: el dueño no pudo borrar el evento (%)', v_rows; end if;
+
+  select count(*) into v_left
+    from (select id, is_deleted, last_writer from public.guests where event_id = v_ev
+          union all
+          select id, is_deleted, last_writer from public.providers where event_id = v_ev
+          union all
+          select id, is_deleted, last_writer from public.budget_items where event_id = v_ev
+          union all
+          select id, is_deleted, last_writer from public.timeline_nodes where event_id = v_ev) c
+   where not c.is_deleted;
+  if v_left <> 0 then raise exception 'HITO 88: la cascada dejó % hijos vivos', v_left; end if;
+
+  select public.restore_event(v_ev) into v_rows;
+  if v_rows <> 1 then raise exception 'HITO 88: la RPC no restauró el evento (%)', v_rows; end if;
+
+  if not exists (
+    select 1 from public.events
+     where id = v_ev and is_deleted = false and last_writer = 'owner:event-restore'
+  ) then
+    raise exception 'HITO 88: el evento no volvió vivo con la atribución de restauración';
+  end if;
+
+  select count(*) into v_left
+    from (select is_deleted, last_writer from public.guests where event_id = v_ev
+          union all
+          select is_deleted, last_writer from public.providers where event_id = v_ev
+          union all
+          select is_deleted, last_writer from public.budget_items where event_id = v_ev
+          union all
+          select is_deleted, last_writer from public.timeline_nodes where event_id = v_ev) c
+   where c.is_deleted and c.last_writer = 'owner:event-delete';
+  if v_left <> 0 then raise exception 'HITO 88: quedaron % hijos de la cascada sin restaurar', v_left; end if;
+
+  if not exists (
+    select 1 from public.guests
+     where id = v_manual and is_deleted
+       and last_writer = (current_setting('request.jwt.claims', true)::jsonb ->> 'sub')
+  ) then
+    raise exception 'HITO 88: el invitado borrado a mano revivió con el evento';
+  end if;
+
+  raise notice 'HITO 88: restaurar el evento revive sólo lo que borró la cascada OK';
+end $$;
+
+reset role;
+
+do $$
+begin
+  if has_function_privilege('anon', 'public.restore_event(uuid)', 'EXECUTE') then
+    raise exception 'HITO 88: anon puede ejecutar restore_event';
+  end if;
+  if not has_function_privilege('authenticated', 'public.restore_event(uuid)', 'EXECUTE') then
+    raise exception 'HITO 88: authenticated no puede ejecutar restore_event';
+  end if;
+  if not has_function_privilege('service_role', 'public.restore_event(uuid)', 'EXECUTE') then
+    raise exception 'HITO 88: service_role no puede ejecutar restore_event';
+  end if;
+  raise notice 'HITO 88: privilegios de restore_event OK';
+end $$;
+
 rollback;
 
 \echo 'RLS isolation suite: PASS'

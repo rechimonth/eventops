@@ -5,6 +5,24 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 88)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- El clon arrancó en `main` @ `9687a8e` (shallow). PASO 0: `git fetch --depth=50
+  origin openhands/eventops-sync-hardening` → **`b6c5084` (HITOS 1–87)**,
+  `git checkout -B openhands/eventops-sync-hardening FETCH_HEAD`,
+  `node scripts/preflight-branch.mjs` → OK. No se creó otra rama.
+- `node_modules` **no existía**: `npm ci --prefer-offline --no-audit --no-fund
+  --legacy-peer-deps` → OK.
+- Línea base verificada antes de escribir código: `npx jest --forceExit` →
+  **86 suites / 1356 tests** verde; `npm run typecheck` → OK.
+- PostgreSQL nativo no viene en el sandbox: se instaló una vez con
+  `sudo apt-get update && sudo apt-get install -y postgresql` (17) para correr
+  `test:rls:pg`; `scripts/test-rls.sh` levanta su propio clúster temporal.
+- Verificación final: jest **88/1385**, `test:logic` **1279**, `test:sync:wm`
+  **106**, `test:rls` **257**, `test:sync:pg` **78**, `test:lww` **28**,
+  `test:prune` **20**, `test:rls:pg` **PASS**, `typecheck` OK, `preflight` OK.
+
 ## Estado del entorno (ejecución HITO 86)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -8435,6 +8453,124 @@ el resultado 68/69 quedaba rojo por un contrato viejo, no por una regresión.
 2. Verificación en dispositivo/dev build (SecureStore, WatermelonDB **incl.
    migración local v5→v6**, cámara, cifrado, Share, deep link, app links, panel
    COBROS, semáforo, **botón “Borrar evento” con cascada**).
+3. Una entrega real de Mercado Pago de punta a punta.
+4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+
+## HITO 88 — La papelera: borrar un evento ya tiene vuelta atrás: COMPLETADO
+
+### El agujero (verificado en el código, no supuesto)
+
+HITO 87 hizo que borrar un evento cascadee a `guests`, `providers`,
+`budget_items` y `timeline_nodes`. El borrado es **lógico** (tombstone + LWW),
+así que las filas seguían existiendo en Postgres — pero la app no tenía forma de
+recuperarlas:
+
+- El dispositivo que borra **destruye** la copia local: `softDeleteRecord()` usa
+  `markAsDeleted()` y el pull aplica los tombstones como `deleted` (WatermelonDB
+  los destruye). No queda nada local que "des-borrar".
+- No existía RPC ni UI de restauración. `deleteRecord('events', …)` era de una
+  sola dirección: el organizador que borraba su único evento quedaba en "Sin
+  eventos todavía" **sin retorno** (el botón de crear no devuelve el anterior y
+  sus hijos no están en ningún sitio accesible).
+- `PROGRESS.md` del HITO 87 lo decía como límite: "No hay restauración".
+
+### La corrección
+
+**Servidor (`supabase/migrations/0029_event_restore_cascade.sql`, aditiva):**
+
+- `public.restore_event(p_event_id uuid) returns integer` — **INVOKER**, no
+  `security definer`: corre con el rol y el RLS del llamante, así que la política
+  de UPDATE de `0003` (dueño) decide sola. Un colaborador recibe `0`, no un
+  error; `anon` no tiene `EXECUTE` (42501). Devuelve cuántas filas restauró: `0`
+  = no existe / no es suyo / ya estaba vivo.
+- El reloj LWW lo pone **el servidor**: `last_write_at = greatest(clock_timestamp(),
+  old + 1ms)` y `last_writer = 'owner:event-restore'`. Un móvil con el reloj
+  atrasado no puede perder contra el tombstone; `0011` sigue siendo la autoridad
+  (`new > old` = resurrección explícita).
+- Trigger AFTER UPDATE `trg_events_cascade_restore` (vivo ← borrado) que restaura
+  los hijos marcados por la cascada de `0028` (`last_writer =
+  'owner:event-delete'`). **Un hijo borrado a mano por el usuario NO revive**: la
+  cascada no es dueña de esa decisión. Igual que `0028`, es `SECURITY DEFINER`
+  porque el UPDATE del evento ya pasó por RLS y la función sólo escribe los hijos
+  de ESE evento. `updated_at` lo sigue fijando `0006`, así que la restauración
+  llega a los demás dispositivos en el próximo pull.
+- Índice `idx_events_trash (owner_id, updated_at desc) where is_deleted` para el
+  listado de la papelera.
+
+**Cliente (todo code-only, sin backend propio nuevo):**
+
+- `src/trash/trash.ts` (puro): `parseTrashRows` (estricto: id uuid + reloj de
+  borrado; una fila inválida invalida la lista en vez de inventar datos),
+  `parseRestoreCount` (escalar o array de uno; cualquier otra forma es
+  `bad_response`, no un 0 silencioso), `restoreOutcome` (0 filas = "no se
+  restauró", explicado), `trashErrorOf` (reusa `classifySyncError`: red → `network`,
+  `42501` → `forbidden`, `PGRST301` → `unauthorized`, `42P01` → `schema`),
+  `formatTrashLine` (reusa `formatLastSync` para "borrado hace N").
+- `src/trash/trashClient.ts`: `listDeletedEvents` (`select … where is_deleted`,
+  RLS de `0003`/`0010` acota) y `restoreDeletedEvent` (`rpc restore_event`), con
+  `TrashStore` inyectable.
+- `src/hooks/useTrash.ts`: estado + **`getSharedLoop().syncNow()` después de
+  restaurar** (sin ese pull el organizador seguiría viendo "Sin eventos
+  todavía").
+- `src/trash/TrashPanel.tsx`, montado en el dashboard **en las dos ramas**: con
+  un evento abierto y en la pantalla "Sin eventos todavía" (el caso sin salida).
+
+### Pruebas (todas ejecutadas)
+
+- `__tests__/trash.test.ts` (**+19**) y `__tests__/trashClient.test.ts`
+  (**+10**): parseo estricto, formas inválidas, clasificación de errores
+  (red/RLS/sesión/esquema), id inválido que no llega al servidor, 0 filas como
+  fallo explícito.
+- `supabase/tests/rls_isolation.mjs` (**+24**, PGlite con roles y claims reales):
+  el dueño ve su tombstone en la papelera y el otro inquilino no; `anon` no lee;
+  un **manager** ve el evento compartido pero `restore_event` le devuelve 0
+  (RLS, no error) y el evento sigue borrado; `anon` no ejecuta la RPC (42501); el
+  dueño restaura 1 fila con `last_writer='owner:event-restore'` y reloj
+  estrictamente mayor; los 4 tipos de hijo cacheados vuelven vivos con el reloj
+  por encima de la cascada; el invitado borrado a mano **sigue** borrado con su
+  autor; un push posterior con el reloj viejo del tombstone **no** los vuelve a
+  borrar (0011); re-restaurar es no-op sin mover el reloj; no cruza eventos del
+  mismo dueño; `service_role` restaura igual.
+- `supabase/tests/sync_two_users.mjs` (**+8**, dos dispositivos del mismo dueño):
+  push del tombstone del evento → cascada en el servidor → el otro dispositivo
+  ve el evento como `deleted` en el pull → RPC de restauración → el mismo pull
+  vuelve a ofrecer el evento y el hijo como filas **vivas**; B nunca lo ve.
+- `supabase/tests/rls_isolation.sql` (**+2 DO blocks**, PostgreSQL 17 real):
+  borrar → cascada → `restore_event` → hijos vivos, el borrado a mano intacto;
+  privilegios `anon=false`, `authenticated=true`, `service_role=true`.
+- `0029` agregada a los tres runners (`test-rls.sh`, `rls_isolation.mjs` ×2 para
+  idempotencia, `sync_two_users.mjs`), como exige `migrationReplay`.
+- Estado verde local: jest **88 suites / 1385**, `test:logic` **1279**,
+  `test:sync:wm` **106**, `test:rls` **257**, `test:sync:pg` **78**,
+  `test:lww` **28**, `test:prune` **20**, `test:rls:pg` (PostgreSQL 17 real)
+  **PASS**, `tsc --noEmit` OK, preflight OK.
+
+### Límites honestos
+
+- **La papelera necesita conexión.** El evento borrado no existe en la base
+  local, así que listar y restaurar son lecturas/escrituras al servidor. Es la
+  única operación de la app que no puede ser local-first; sin red el panel dice
+  "Sin conexión" en vez de fingir una lista vacía.
+- **Sin `deleted_at` propio**: la papelera muestra `updated_at` del tombstone
+  (que es el instante del borrado, porque el único que escribe tombstones es un
+  UPDATE). Un evento borrado y luego tocado por otra vía mostraría esa fecha.
+- **Restaurar un evento no restaura `event_members`** ni las invitaciones: la
+  membresía es plano de control y nunca se cascadea (misma decisión que 87).
+- **Sin paginar**: `TRASH_LIMIT = 50` ordenado por `updated_at desc`; más de 50
+  eventos borrados requieren paginación.
+- **Sin verificar en dispositivo/dev build**: el panel se validó por typecheck,
+  tests del cliente y las suites de Postgres, no en UI real.
+
+### Pendientes (sin cambios respecto del HITO 87)
+
+1. Supabase staging: aplicar `0003..0029`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`,
+   `/health/ready`, `/health/cron`, `/.well-known/*`, `POST /payments/checkout`,
+   `POST /payments/reconcile`, `rpc restore_event`.
+2. Verificación en dispositivo/dev build (SecureStore, WatermelonDB **incl.
+   migración local v5→v6**, cámara, cifrado, Share, deep link, app links, panel
+   COBROS, semáforo, "Borrar evento" con cascada y **papelera/restaurar**).
 3. Una entrega real de Mercado Pago de punta a punta.
 4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).

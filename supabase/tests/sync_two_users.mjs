@@ -147,6 +147,8 @@ await db.exec(readSql('supabase/migrations/0026_payments_owner_read.sql'));
 // HITO 83: cursor del barrido de conciliación (sólo service_role).
 await db.exec(readSql('supabase/migrations/0027_payment_reconcile_cursor.sql'));
 await db.exec(readSql('supabase/migrations/0028_event_soft_delete_cascade.sql'));
+// HITO 88: la papelera restaura el evento y los hijos que borró la cascada.
+await db.exec(readSql('supabase/migrations/0029_event_restore_cascade.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
@@ -906,6 +908,110 @@ ok(
   emptyResult.requests === 0 && emptyStats.stats.softDeleteCalls === 0,
   'no ids means no soft-delete request',
 );
+
+// ---- HITO 88: restaurar un evento devuelve sus datos al pull --------------
+// Recorrido de dos dispositivos del MISMO dueño: el primero borra el evento
+// (el servidor cascadea), el segundo ve los tombstones como `deleted` en el
+// pull, el dueño restaura con la RPC que usa la app y el pull vuelve a ofrecer
+// el evento y sus hijos como filas vivas.
+const restoreEventId = randomUUID();
+const restoreGuestId = randomUUID();
+const restoreProviderId = randomUUID();
+
+function localEvent(id, name, iso, overrides = {}) {
+  return {
+    id,
+    owner_id: A,
+    name,
+    event_date: ms(iso),
+    is_deleted: false,
+    last_write_at: ms(iso),
+    created_at: ms(iso),
+    updated_at: ms(iso),
+    ...overrides,
+  };
+}
+
+await pushPull(pgClient(A), 'events', [localEvent(restoreEventId, 'Papelera A', T1)], {
+  now: T1,
+  writer: A,
+});
+await pushPull(
+  pgClient(A),
+  'guests',
+  [localGuest(restoreGuestId, restoreEventId, 'Guest restore', T1)],
+  { now: T1, writer: A },
+);
+await db.query(
+  `insert into public.providers (id, event_id, category, name, qr_token, last_write_at, updated_at)
+   values ($1, $2, 'catering', 'Provider restore', 'qr-restore', $3, $3)`,
+  [restoreProviderId, restoreEventId, T1],
+);
+
+// Dispositivo 1: borra el evento. Push = upsert del tombstone (is_deleted=true).
+const deleteEventPush = await pushPull(
+  pgClient(A),
+  'events',
+  [localEvent(restoreEventId, 'Papelera A', T2, { is_deleted: true })],
+  { now: T2, writer: A },
+);
+ok(deleteEventPush.pushed === 1, 'HITO 88: the owner pushes the event tombstone');
+const cascadedGuest = (
+  await rows('select is_deleted, last_writer from public.guests where id = $1', [restoreGuestId])
+)[0];
+ok(
+  cascadedGuest?.is_deleted === true && cascadedGuest.last_writer === 'owner:event-delete',
+  'HITO 88: the push of the event tombstone cascades on the server',
+);
+
+// Dispositivo 2 (mismo dueño): el pull lo ve como `deleted`, no como fila viva.
+const rawTrash = (await as('authenticated', A, () => rows('select * from public.events'))).filter(
+  (r) => r.id === restoreEventId,
+);
+const trashSplit = splitRemoteRows('events', rawTrash, new Set());
+ok(
+  trashSplit.deleted.includes(restoreEventId) &&
+    ![...trashSplit.created, ...trashSplit.updated].some((r) => r.id === restoreEventId),
+  'HITO 88: the other device pulls the event as a tombstone',
+);
+
+// El dueño restaura con la RPC de la papelera (PostgREST `rpc`).
+const restored = await as('authenticated', A, () =>
+  rows('select public.restore_event($1) as n', [restoreEventId]),
+);
+ok(Number(restored[0]?.n) === 1, 'HITO 88: the trash RPC restores one event');
+
+// Dispositivo 2: el mismo pull ahora ofrece el evento y el hijo restaurados.
+const rawAlive = (await as('authenticated', A, () => rows('select * from public.events'))).filter(
+  (r) => r.id === restoreEventId,
+);
+const aliveSplit = splitRemoteRows('events', rawAlive, new Set());
+ok(
+  aliveSplit.created.some((r) => r.id === restoreEventId) &&
+    !aliveSplit.deleted.includes(restoreEventId),
+  'HITO 88: after restoring, the event comes back as a live row in the pull',
+);
+const rawGuests = (
+  await as('authenticated', A, () => rows('select * from public.guests'))
+).filter((r) => r.id === restoreGuestId);
+const guestSplit = splitRemoteRows('guests', rawGuests, new Set());
+ok(
+  guestSplit.created.some((r) => r.id === restoreGuestId),
+  'HITO 88: the restored child is pulled as a live row again',
+);
+const restoredProvider = (
+  await rows('select is_deleted, last_writer from public.providers where id = $1', [restoreProviderId])
+)[0];
+ok(
+  restoredProvider?.is_deleted === false && restoredProvider.last_writer === 'owner:event-restore',
+  'HITO 88: the provider restored with the cascade attribution',
+);
+
+// El otro inquilino no ve ni el tombstone ni la restauración.
+const bSeesRestore = await as('authenticated', B, () =>
+  rows('select id from public.events where id = $1', [restoreEventId]),
+);
+ok(bSeesRestore.length === 0, "HITO 88: B never sees A's restored event");
 
 await db.close();
 

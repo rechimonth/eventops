@@ -270,6 +270,8 @@ await db.exec(readSql('supabase/migrations/0026_payments_owner_read.sql'));
 await db.exec(readSql('supabase/migrations/0027_payment_reconcile_cursor.sql'));
 // HITO 87: borrar un evento cascadea a sus hijos (trigger AFTER UPDATE).
 await db.exec(readSql('supabase/migrations/0028_event_soft_delete_cascade.sql'));
+// HITO 88: la papelera restaura el evento y los hijos que borró la cascada.
+await db.exec(readSql('supabase/migrations/0029_event_restore_cascade.sql'));
 
 const legacyRates = Object.fromEntries(
   (
@@ -1229,10 +1231,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0026_payments_owner_read.sql'));
   await db.exec(readSql('supabase/migrations/0027_payment_reconcile_cursor.sql'));
   await db.exec(readSql('supabase/migrations/0028_event_soft_delete_cascade.sql'));
+  await db.exec(readSql('supabase/migrations/0029_event_restore_cascade.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0028 can be applied twice (idempotent)');
+ok(idempotent, '0003..0029 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (
@@ -2100,6 +2103,242 @@ ok(
   bGuestAfter?.is_deleted === true && bGuestAfter.last_writer === 'owner:event-delete',
   'HITO 87: service_role deletes cascade too',
 );
+
+// ---- HITO 88: la papelera restaura el evento y sus hijos -------------------
+// `restore_event` es INVOKER (RLS de UPDATE decide) y la cascada inversa es un
+// trigger AFTER UPDATE sobre `events`. Se prueba con roles y claims reales:
+// un colaborador lee la papelera pero no restaura; el dueño sí; un invitado
+// borrado a mano no revive con el evento.
+const evA3 = randomUUID();
+const gA3Manual = randomUUID();
+const gA3Cascade = randomUUID();
+const pA3 = randomUUID();
+const bA3 = randomUUID();
+const tA3 = randomUUID();
+
+await db.query(
+  `insert into public.events (id, owner_id, name, event_date) values ($1, $2, 'A3', now())`,
+  [evA3, A],
+);
+await db.query(
+  `insert into public.guests (id, event_id, full_name, invite_slug) values
+     ($1, $3, 'G manual', 'slug-a3-manual'), ($2, $3, 'G cascade', 'slug-a3-cascade')`,
+  [gA3Manual, gA3Cascade, evA3],
+);
+await db.query(
+  `insert into public.providers (id, event_id, category, name, qr_token) values ($1, $2, 'catering', 'P A3', 'qr-a3')`,
+  [pA3, evA3],
+);
+await db.query(
+  `insert into public.budget_items (id, event_id, concept, amount) values ($1, $2, 'B A3', 10)`,
+  [bA3, evA3],
+);
+await db.query(
+  `insert into public.timeline_nodes (id, event_id, title, starts_at, ends_at) values ($1, $2, 'T A3', now(), now() + interval '1 hour')`,
+  [tA3, evA3],
+);
+// C (manager) colabora en evA3: puede escribir los hijos, no la raíz.
+await db.query(
+  `insert into public.event_members (event_id, user_id, role) values ($1, $2, 'manager')`,
+  [evA3, C],
+);
+
+// El dueño borra A MANO un invitado antes de borrar el evento: esa decisión no
+// la tomó la cascada, así que restaurar el evento no debe revivirla.
+const manualDelete = (
+  await as('authenticated', A, () =>
+    rows(
+      `update public.guests
+          set is_deleted = true,
+              last_write_at = clock_timestamp(),
+              last_writer = $1
+        where id = $2
+        returning last_write_at`,
+      [A, gA3Manual],
+    ),
+  )
+)[0];
+ok(manualDelete !== undefined, 'HITO 88: the owner can delete one guest by hand');
+
+const cascadeDelete = (
+  await as('authenticated', A, () =>
+    rows(
+      `update public.events
+          set is_deleted = true,
+              last_write_at = clock_timestamp(),
+              last_writer = $1
+        where id = $2
+        returning last_write_at`,
+      [A, evA3],
+    ),
+  )
+)[0];
+ok(cascadeDelete !== undefined, 'HITO 88: the owner soft-deletes the event');
+
+const cascadeState = Object.fromEntries(
+  (
+    await rows(
+      `select 'guests' as t, id, is_deleted, last_write_at, last_writer from public.guests where event_id = $1
+       union all
+       select 'providers', id, is_deleted, last_write_at, last_writer from public.providers where event_id = $1
+       union all
+       select 'budget_items', id, is_deleted, last_write_at, last_writer from public.budget_items where event_id = $1
+       union all
+       select 'timeline_nodes', id, is_deleted, last_write_at, last_writer from public.timeline_nodes where event_id = $1`,
+      [evA3],
+    )
+  ).map((r) => [`${r.t}:${r.id}`, r]),
+);
+ok(
+  Object.values(cascadeState).every((r) => r.is_deleted === true),
+  'HITO 88: the delete cascade reached every child',
+);
+
+// La papelera: el dueño lista su tombstone, el otro inquilino no lo ve.
+const trashA = await as('authenticated', A, () =>
+  rows('select id from public.events where is_deleted = true'),
+);
+ok(
+  trashA.some((r) => r.id === evA3),
+  'HITO 88: the owner sees the deleted event in the trash',
+);
+const trashB = await as('authenticated', B, () =>
+  rows('select id from public.events where is_deleted = true'),
+);
+ok(
+  !trashB.some((r) => r.id === evA3),
+  "HITO 88: another tenant's trash does not list it",
+);
+await rejects(
+  () => as('anon', null, () => rows('select id from public.events where is_deleted = true')),
+  'HITO 88: anon cannot read the trash (no anon policy on events)',
+);
+
+// Un colaborador puede ver el evento compartido (lectura), pero restaurar es
+// del dueño: la RPC corre como INVOKER y el RLS de UPDATE filtra a 0 filas.
+const managerRestore = await as('authenticated', C, () =>
+  rows('select public.restore_event($1) as n', [evA3]),
+);
+ok(
+  Number(managerRestore[0]?.n) === 0,
+  'HITO 88: a manager cannot restore the root event (0 rows, not an error)',
+);
+const stillDeleted = (await rows('select is_deleted from public.events where id = $1', [evA3]))[0];
+ok(stillDeleted?.is_deleted === true, 'HITO 88: the event is still deleted after the manager attempt');
+
+// anon no tiene privilegio de ejecución (ni de llegada): 42501, no 0 filas.
+await denied(
+  () => as('anon', null, () => rows('select public.restore_event($1) as n', [evA3])),
+  'HITO 88: anon cannot execute restore_event',
+);
+
+// El dueño restaura: 1 fila, y la cascada inversa revive a los hijos cacheados.
+const ownerRestore = await as('authenticated', A, () =>
+  rows('select public.restore_event($1) as n', [evA3]),
+);
+ok(Number(ownerRestore[0]?.n) === 1, 'HITO 88: the owner restores the event');
+
+const restoredEvent = (
+  await rows('select is_deleted, last_write_at, last_writer from public.events where id = $1', [evA3])
+)[0];
+ok(restoredEvent?.is_deleted === false, 'HITO 88: the restored event is alive again');
+ok(
+  restoredEvent?.last_writer === 'owner:event-restore',
+  "HITO 88: the restoration is attributed to owner:event-restore",
+);
+ok(
+  new Date(restoredEvent.last_write_at).getTime() > new Date(cascadeDelete.last_write_at).getTime(),
+  'HITO 88: the restoration clock beats the tombstone (LWW cannot re-delete it)',
+);
+
+const restoredChildren = Object.fromEntries(
+  (
+    await rows(
+      `select 'guests' as t, id, is_deleted, last_write_at, last_writer from public.guests where event_id = $1
+       union all
+       select 'providers', id, is_deleted, last_write_at, last_writer from public.providers where event_id = $1
+       union all
+       select 'budget_items', id, is_deleted, last_write_at, last_writer from public.budget_items where event_id = $1
+       union all
+       select 'timeline_nodes', id, is_deleted, last_write_at, last_writer from public.timeline_nodes where event_id = $1`,
+      [evA3],
+    )
+  ).map((r) => [`${r.t}:${r.id}`, r]),
+);
+const cascadeKeys = [`guests:${gA3Cascade}`, `providers:${pA3}`, `budget_items:${bA3}`, `timeline_nodes:${tA3}`];
+ok(
+  cascadeKeys.every((k) => restoredChildren[k]?.is_deleted === false),
+  `HITO 88: the cascaded children come back alive (got ${JSON.stringify(
+    cascadeKeys.map((k) => restoredChildren[k]?.is_deleted),
+  )})`,
+);
+ok(
+  cascadeKeys.every((k) => restoredChildren[k]?.last_writer === 'owner:event-restore'),
+  'HITO 88: restored children are attributed to owner:event-restore',
+);
+ok(
+  cascadeKeys.every(
+    (k) =>
+      new Date(restoredChildren[k].last_write_at).getTime() >
+      new Date(cascadeState[k].last_write_at).getTime(),
+  ),
+  'HITO 88: restored children clock beats the cascade (a stale push cannot re-delete them)',
+);
+
+// El invitado borrado a mano NO revive y conserva su autor.
+ok(
+  restoredChildren[`guests:${gA3Manual}`]?.is_deleted === true,
+  'HITO 88: a manually deleted guest stays deleted',
+);
+ok(
+  restoredChildren[`guests:${gA3Manual}`]?.last_writer === A,
+  'HITO 88: the manual delete keeps its own attribution',
+);
+
+// LWW: un push con el reloj viejo del tombstone no vuelve a borrar al hijo.
+await as('authenticated', A, () =>
+  rows(
+    `update public.guests
+        set is_deleted = true, last_write_at = $1, last_writer = $2
+      where id = $3`,
+    [cascadeState[`guests:${gA3Cascade}`].last_write_at, A, gA3Cascade],
+  ),
+);
+const afterStalePush = (
+  await rows('select is_deleted from public.guests where id = $1', [gA3Cascade])
+)[0];
+ok(
+  afterStalePush?.is_deleted === false,
+  'HITO 88: an older tombstone push cannot undo the restoration (0011 LWW)',
+);
+
+// Idempotente: restaurar de nuevo no restaura nada ni mueve relojes.
+const secondRestore = await as('authenticated', A, () =>
+  rows('select public.restore_event($1) as n', [evA3]),
+);
+ok(Number(secondRestore[0]?.n) === 0, 'HITO 88: restoring a live event is a no-op');
+const afterSecond = (
+  await rows('select last_write_at from public.events where id = $1', [evA3])
+)[0];
+ok(
+  new Date(afterSecond.last_write_at).getTime() === new Date(restoredEvent.last_write_at).getTime(),
+  'HITO 88: a no-op restore does not move the event clock',
+);
+
+// No cruza eventos: el evento borrado del mismo dueño sigue borrado.
+const otherEvent = (await rows('select is_deleted from public.events where id = $1', [evA1]))[0];
+ok(otherEvent?.is_deleted === true, "HITO 88: restoring one event does not revive the owner's other one");
+
+// service_role (backend) también puede restaurar y la cascada corre igual.
+await as('service_role', null, () =>
+  rows('update public.events set is_deleted = true, last_write_at = clock_timestamp() where id = $1', [evA3]),
+);
+const svcRestore = await as('service_role', null, () =>
+  rows('select public.restore_event($1) as n', [evA3]),
+);
+ok(Number(svcRestore[0]?.n) === 1, 'HITO 88: service_role restores too');
+const svcGuest = (await rows('select is_deleted from public.guests where id = $1', [gA3Cascade]))[0];
+ok(svcGuest?.is_deleted === false, 'HITO 88: the restore cascade runs for service_role');
 
 await db.close();
 

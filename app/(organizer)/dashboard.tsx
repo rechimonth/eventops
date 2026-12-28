@@ -16,6 +16,7 @@ import { GanttChart } from '../../src/components/GanttChart';
 import { BudgetBoard } from '../../src/components/BudgetBoard';
 import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
 import { LogoutButton } from '../../src/auth/LogoutButton';
+import { TrashPanel } from '../../src/trash/TrashPanel';
 import { useAuth } from '../../src/auth/AuthProvider';
 import { planInviteShare, shareInvitePlan, type InviteSharePlan } from '../../src/live/inviteShare';
 import { INVITE_ROTATION_WARNING, rotationPrompt } from '../../src/live/inviteRotation';
@@ -951,6 +952,8 @@ function DashboardLive() {
         />
         <Button title={creating ? 'Creando…' : 'Crear evento'} onPress={onCreate} disabled={creating} />
         {createError ? <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>{createError}</Text> : null}
+        {/* HITO 88: sin esto, borrar el último evento dejaba la app sin retorno. */}
+        <TrashPanel />
         <LogoutButton />
       </View>
     );
@@ -962,6 +965,7 @@ function DashboardLive() {
       actions={
         <>
           <LiveEventEditor key={eventId} />
+          <TrashPanel />
           <LiveCreateForms />
           <LiveManagePanel />
           <LiveMembersPanel key={`members:${eventId}`} />
