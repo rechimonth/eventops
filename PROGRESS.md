@@ -8329,3 +8329,112 @@ servidor) y el aviso queda a la vista hasta que la corrija o reintente.
 3. Una entrega real de Mercado Pago de punta a punta.
 4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+
+
+## HITO 87 — Borrar un evento ya borra sus datos: COMPLETADO
+
+### El agujero (verificado en el código, no supuesto)
+
+`src/lib/team.ts` documenta desde HITO 20 que el propietario puede **borrar el
+evento** (`canManageEvent`), pero no existía ninguna implementación: la UI sólo
+ofrecía borrar invitados, proveedores, ítems y nodos. `deleteRecord('events', …)`
+llamaba a `softDeleteRecord`, que marcaba **únicamente la fila raíz**.
+
+Consecuencia: los hijos de un evento borrado quedaban **vivos** en Postgres y en
+cada dispositivo. No se veían porque la lista de eventos excluye
+`is_deleted = true` y todo se consulta por `event_id`, pero seguían siendo
+legibles por el dueño y por los colaboradores, se re-traían en cada pull y
+consumían espacio local indefinidamente. Un dispositivo que borraba el evento
+sin tener todos los hijos en local no podía arreglarlo: sólo empujaba el
+tombstone de `events`.
+
+### La corrección (servidor autoritativo + cascada local)
+
+- `supabase/migrations/0028_event_soft_delete_cascade.sql` (nueva): trigger
+  `AFTER UPDATE ON public.events` con
+  `when (new.is_deleted and not coalesce(old.is_deleted, false))` que marca
+  `is_deleted = true` en `guests`, `providers`, `budget_items` y
+  `timeline_nodes` del evento. Es la autoridad: el push del tombstone del evento
+  —desde cualquier dispositivo, aun con datos parciales— deja el servidor
+  consistente.
+  - `last_write_at = greatest(clock_timestamp(), old + 1 ms)`: la cascada gana
+    siempre al reloj LWW (0011) sin romperlo; un push posterior con reloj viejo
+    no resucita la fila.
+  - `last_writer = 'owner:event-delete'`: la cascada se distingue de una edición
+    del cliente en la bitácora y en el pull.
+  - `SECURITY DEFINER`: el `UPDATE` del evento ya pasó por RLS (sólo el
+    propietario o `service_role`); la función sólo escribe `is_deleted = true`
+    en los hijos de **ese** evento, sin leer ni tocar otros inquilinos.
+  - Idempotente: los hijos ya borrados se omiten (`coalesce(is_deleted,false) =
+    false`), así que re-borrar no mueve el reloj ni duplica auditoría.
+  - `updated_at` lo sigue fijando 0006, así que los hijos llegan como tombstones
+    en el próximo pull de los demás dispositivos.
+- `src/db/eventCascade.ts` (nuevo, puro): `CASCADE_TABLES` y
+  `cascadeActionFor(_status)` → `destroy` (nunca sincronizado), `tombstone`
+  (sincronizado) o `skip` (ya borrado).
+- `src/db/repository.ts`: `softDeleteEvent()` marca el evento y sus hijos en
+  **una sola transacción local** (la UI se actualiza al instante, sin esperar al
+  pull) y `softDeleteRecord('events', …)` delega en ella. Los hijos creados sin
+  conexión se destruyen; los sincronizados se encolan como soft delete.
+- `app/(organizer)/dashboard.tsx`: botón **“Borrar evento”** en el editor,
+  visible sólo para el propietario (`event.ownerId === session.user.id`), con
+  confirmación nativa que nombra lo que se borra. Al borrar, el evento sale de
+  `observeEvents` y el panel vuelve a “Sin eventos todavía”.
+
+### Pruebas (todas ejecutadas)
+
+- `__tests__/eventCascade.test.ts` (**+7**): decisión por estado, lista de
+  tablas (sin raíz, sin pull-only, sin duplicados).
+- `__tests__/eventDelete.wm.test.ts` (**+6**, **WatermelonDB real**): evento con
+  un hijo de cada tabla sincronizado → todos quedan `deleted` y el push los
+  entrega en `deleted` (nunca como upsert); hijos creados offline se destruyen
+  sin encolarse; evento creado offline se destruye con su descendencia; no toca
+  los hijos de otro evento; `softDeleteRecord('events')` usa la cascada y es
+  idempotente; evento inexistente es no-op.
+- `supabase/tests/rls_isolation.mjs` (**+13**, PGlite con roles y claims
+  reales): el manager **no** puede borrar la raíz (0 filas, sin cascada); el
+  dueño sí y los 4 tipos de hijo quedan en tombstone con
+  `last_writer='owner:event-delete'` y reloj estrictamente mayor; re-borrar no
+  mueve el reloj; la cascada **no cruza de inquilino**; el otro evento del dueño
+  queda intacto; `service_role` también cascadea.
+- `0028` agregada a los tres runners (`test-rls.sh`, `rls_isolation.mjs` ×2 para
+  idempotencia, `sync_two_users.mjs`), como exige `migrationReplay`.
+- Estado verde local: jest **86 suites / 1356**, `test:logic` **73 / 1250**,
+  `test:sync:wm` **13 / 106**, `test:rls` **233**, `test:sync:pg` **70**,
+  `test:lww` **28**, `test:prune` **20**, `test:rls:pg` (PostgreSQL 17 real)
+  **PASS**, `tsc --noEmit` OK, preflight OK.
+
+### Corrección colateral (aserción obsoleta de HITO 86)
+
+`sync_two_users.mjs` seguía esperando que un lote cross-tenant **lanzara**.
+HITO 86 cambió ese contrato a propósito: un rechazo permanente se aísla por fila
+y se reporta en `rejected` (`pushBatch.ts` sólo relanza los reintentables). La
+aserción se actualizó para comprobar `pushed=0`, `rejected=N`, causa `42501` por
+fila y que no se persiste ninguna; la suite volvió a **70/70**. Sin este cambio
+el resultado 68/69 quedaba rojo por un contrato viejo, no por una regresión.
+
+### Límites honestos
+
+- **No hay restauración**: el borrado es lógico y el dueño podría recuperar las
+  filas con SQL, pero la app no ofrece “deshacer”.
+- **`event_members` se conserva**: la membresía es plano de control y no se
+  cascadea; un colaborador puede seguir leyendo por API las filas tombstone de
+  un evento borrado (la app las elimina en el pull). Cerrar eso requiere decidir
+  la semántica de restauración/organizaciones.
+- **Un manager no puede borrar**: RLS filtra su `UPDATE` a 0 filas (probado). Si
+  la UI mostrara el botón, el push quedaría rechazado y visible en el semáforo.
+- **Sin verificar en dispositivo**: el botón y la confirmación se validaron por
+  typecheck e integración con WatermelonDB, no en UI real.
+
+### Pendientes
+
+1. Supabase staging: aplicar `0003..0028`, correr `test:rls:pg`, `test:sync:pg`,
+   `test:lww`, `test:prune` y HTTP real de `/rsvp`, `/members/invite`, `/ai/*`,
+   `/health/ready`, `/health/cron`, `/.well-known/*`, `POST /payments/checkout`,
+   `POST /payments/reconcile`.
+2. Verificación en dispositivo/dev build (SecureStore, WatermelonDB **incl.
+   migración local v5→v6**, cámara, cifrado, Share, deep link, app links, panel
+   COBROS, semáforo, **botón “Borrar evento” con cascada**).
+3. Una entrega real de Mercado Pago de punta a punta.
+4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
+5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).

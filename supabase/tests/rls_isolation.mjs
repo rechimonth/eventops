@@ -268,6 +268,8 @@ await db.exec(readSql('supabase/migrations/0025_payments_ledger.sql'));
 await db.exec(readSql('supabase/migrations/0026_payments_owner_read.sql'));
 // HITO 83: cursor persistente del barrido de conciliación.
 await db.exec(readSql('supabase/migrations/0027_payment_reconcile_cursor.sql'));
+// HITO 87: borrar un evento cascadea a sus hijos (trigger AFTER UPDATE).
+await db.exec(readSql('supabase/migrations/0028_event_soft_delete_cascade.sql'));
 
 const legacyRates = Object.fromEntries(
   (
@@ -1226,10 +1228,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0025_payments_ledger.sql'));
   await db.exec(readSql('supabase/migrations/0026_payments_owner_read.sql'));
   await db.exec(readSql('supabase/migrations/0027_payment_reconcile_cursor.sql'));
+  await db.exec(readSql('supabase/migrations/0028_event_soft_delete_cascade.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0027 can be applied twice (idempotent)');
+ok(idempotent, '0003..0028 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (
@@ -1985,6 +1988,117 @@ await rejectsWith(
     ),
   '23503',
   'HITO 83: a cursor cannot be created for an unknown event',
+);
+
+
+// ---- HITO 87: borrar un evento cascadea a sus hijos ------------------------
+// La cascada vive en un trigger AFTER UPDATE (0028). Se prueba con roles y
+// claims reales: el manager no puede borrar la raíz, el dueño sí, y el
+// aislamiento entre inquilinos se mantiene.
+const childSnapshot = async () =>
+  Object.fromEntries(
+    (
+      await rows(
+        `select 'guests' as t, id, is_deleted, last_write_at, last_writer from public.guests where event_id = $1
+         union all
+         select 'providers', id, is_deleted, last_write_at, last_writer from public.providers where event_id = $1
+         union all
+         select 'budget_items', id, is_deleted, last_write_at, last_writer from public.budget_items where event_id = $1
+         union all
+         select 'timeline_nodes', id, is_deleted, last_write_at, last_writer from public.timeline_nodes where event_id = $1`,
+        [evA1],
+      )
+    ).map((r) => [`${r.t}:${r.id}`, r]),
+  );
+
+// Tests anteriores ya crearon (y alguno ya borró) hijos de evA1: la cascada
+// debe actuar sobre los que están VIVOS y dejar intactos los tombstones.
+const before87 = await childSnapshot();
+const liveBefore = Object.entries(before87).filter(([, r]) => r.is_deleted === false);
+ok(
+  liveBefore.length >= 4,
+  `HITO 87: evA1 has live children to cascade (got ${liveBefore.length})`,
+);
+
+// Un manager no puede borrar la raíz: RLS filtra el UPDATE (0 filas) y no hay cascada.
+const managerDelete = await as('authenticated', C, () =>
+  rows('update public.events set is_deleted = true where id = $1 returning id', [evA1]),
+);
+ok(managerDelete.length === 0, 'HITO 87: a manager cannot soft-delete the root event');
+const stillAlive = (await rows('select is_deleted from public.events where id = $1', [evA1]))[0];
+ok(stillAlive?.is_deleted === false, 'HITO 87: the event is still alive after the manager attempt');
+const afterManager = await childSnapshot();
+ok(
+  liveBefore.every(([k]) => afterManager[k].is_deleted === false),
+  'HITO 87: a blocked delete does not cascade',
+);
+
+// El propietario borra el evento: el servidor cascadea a las cuatro tablas.
+const ownerDelete = await as('authenticated', A, () =>
+  rows('update public.events set is_deleted = true where id = $1 returning id', [evA1]),
+);
+ok(ownerDelete.length === 1, 'HITO 87: the owner can soft-delete the event');
+
+const afterOwner = await childSnapshot();
+ok(
+  Object.values(afterOwner).every((r) => r.is_deleted === true),
+  `HITO 87: every child becomes a tombstone (got ${JSON.stringify(
+    Object.values(afterOwner).map((r) => r.is_deleted),
+  )})`,
+);
+ok(
+  liveBefore.every(([k]) => afterOwner[k].last_writer === 'owner:event-delete'),
+  'HITO 87: the cascade is attributed to owner:event-delete',
+);
+ok(
+  liveBefore.every(
+    ([k, r]) =>
+      new Date(afterOwner[k].last_write_at).getTime() > new Date(r.last_write_at).getTime(),
+  ),
+  'HITO 87: the cascade clock is strictly greater (LWW cannot resurrect)',
+);
+
+// Idempotente: repetir no vuelve a mover el reloj de los hijos.
+await as('authenticated', A, () =>
+  rows('update public.events set is_deleted = true where id = $1 returning id', [evA1]),
+);
+const afterAgain = await childSnapshot();
+ok(
+  Object.keys(afterOwner).every(
+    (k) =>
+      new Date(afterAgain[k].last_write_at).getTime() ===
+      new Date(afterOwner[k].last_write_at).getTime(),
+  ),
+  'HITO 87: re-deleting does not bump the children clock',
+);
+
+// Aislamiento: el otro inquilino no se toca y sigue leyendo lo suyo.
+const bGuest = await as('authenticated', B, () =>
+  rows('select is_deleted from public.guests where id = $1', [gB1]),
+);
+ok(
+  bGuest.length === 1 && bGuest[0].is_deleted === false,
+  'HITO 87: the cascade does not cross tenants',
+);
+const bEvent = await as('authenticated', B, () =>
+  rows('select is_deleted from public.events where id = $1', [evB1]),
+);
+ok(bEvent[0]?.is_deleted === false, 'HITO 87: the other tenant event is untouched');
+const aOther = await as('authenticated', A, () =>
+  rows('select is_deleted from public.events where id = $1', [evA2]),
+);
+ok(aOther[0]?.is_deleted === false, 'HITO 87: the owner other event is untouched');
+
+// El trigger corre también para service_role (backend), no solo para el cliente.
+await as('service_role', null, () =>
+  rows('update public.events set is_deleted = true where id = $1', [evB1]),
+);
+const bGuestAfter = (
+  await rows('select is_deleted, last_writer from public.guests where id = $1', [gB1])
+)[0];
+ok(
+  bGuestAfter?.is_deleted === true && bGuestAfter.last_writer === 'owner:event-delete',
+  'HITO 87: service_role deletes cascade too',
 );
 
 await db.close();

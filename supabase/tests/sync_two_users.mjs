@@ -146,6 +146,7 @@ await db.exec(readSql('supabase/migrations/0025_payments_ledger.sql'));
 await db.exec(readSql('supabase/migrations/0026_payments_owner_read.sql'));
 // HITO 83: cursor del barrido de conciliación (sólo service_role).
 await db.exec(readSql('supabase/migrations/0027_payment_reconcile_cursor.sql'));
+await db.exec(readSql('supabase/migrations/0028_event_soft_delete_cascade.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
@@ -774,11 +775,25 @@ const batchStored = await rows(
 ok(batchStored[0].n === BATCH_TOTAL, 'every batched row reached the server');
 
 // Un lote dirigido a otro tenant lo rechaza RLS y no persiste ninguna fila.
+// HITO 86: un rechazo permanente ya no se relanza; se aísla por fila y se
+// reporta en `rejected` (antes esta aserción esperaba una excepción).
 const evilIds = [randomUUID(), randomUUID(), randomUUID()];
 const evilBatch = evilIds.map((id, i) => localGuest(id, evB, `Evil ${i}`, T2));
-await rejects(
-  () => pushRowsBatched(pushBatchClient(A).client, 'guests', evilBatch, { now: T2, writer: A }),
-  'a batch aimed at another tenant is rejected by RLS',
+const evilRejected = [];
+const evilResult = await pushRowsBatched(pushBatchClient(A).client, 'guests', evilBatch, {
+  now: T2,
+  writer: A,
+  onRejected: (table, row, error) => {
+    evilRejected.push({ table, id: row.id, code: error?.code });
+  },
+});
+ok(
+  evilResult.pushed === 0 && evilResult.rejected === evilIds.length,
+  `a batch aimed at another tenant is rejected by RLS (pushed=${evilResult.pushed}, rejected=${evilResult.rejected})`,
+);
+ok(
+  evilRejected.length === evilIds.length && evilRejected.every((r) => r.code === '42501'),
+  'the RLS rejection is reported per row with code 42501',
 );
 const evilStored = await rows(
   'select id from public.guests where id in ($1, $2, $3)',

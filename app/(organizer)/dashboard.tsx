@@ -16,6 +16,7 @@ import { GanttChart } from '../../src/components/GanttChart';
 import { BudgetBoard } from '../../src/components/BudgetBoard';
 import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
 import { LogoutButton } from '../../src/auth/LogoutButton';
+import { useAuth } from '../../src/auth/AuthProvider';
 import { planInviteShare, shareInvitePlan, type InviteSharePlan } from '../../src/live/inviteShare';
 import { INVITE_ROTATION_WARNING, rotationPrompt } from '../../src/live/inviteRotation';
 import type { TNode } from '../../src/logistics/gantt';
@@ -113,7 +114,8 @@ function parseCoordinateInput(value: string): number | null {
 }
 
 function LiveEventEditor() {
-  const { eventId, events, updateEvent } = useLiveDB();
+  const { eventId, events, updateEvent, deleteRecord } = useLiveDB();
+  const { session } = useAuth();
   const event = events.find((e) => e.id === eventId);
   const [name, setName] = useState(event?.name ?? '');
   const [dateText, setDateText] = useState(event ? formatDateInput(event.eventDate) : '');
@@ -123,8 +125,40 @@ function LiveEventEditor() {
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   if (!event) return null;
+
+  // HITO 87: borrar el evento arrastra a sus hijos (0028 en el servidor y
+  // `softDeleteEvent` en local). Sólo el propietario puede hacerlo, igual que
+  // editar la raíz: RLS rechazaría el push de un colaborador.
+  const isOwner = !!session?.user?.id && event.ownerId === session.user.id;
+
+  const onDelete = () => {
+    setDeleteError(null);
+    Alert.alert(
+      'Borrar evento',
+      'Se van a borrar también sus invitados, proveedores, presupuesto y cronograma. No se puede deshacer.',
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Borrar',
+          style: 'destructive',
+          onPress: async () => {
+            setDeleting(true);
+            try {
+              await deleteRecord('events', event.id);
+            } catch (e) {
+              setDeleteError(e instanceof Error ? e.message : String(e));
+            } finally {
+              setDeleting(false);
+            }
+          },
+        },
+      ],
+    );
+  };
 
   const onSave = async () => {
     setFormError(null);
@@ -214,6 +248,19 @@ function LiveEventEditor() {
       <Button title={saving ? 'Guardando…' : 'Guardar evento'} onPress={onSave} disabled={saving} />
       {saved ? <Text style={{ fontFamily: 'monospace', color: '#3FB950' }}>Evento actualizado</Text> : null}
       {formError ? <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>{formError}</Text> : null}
+      {isOwner ? (
+        <View style={{ marginTop: 16 }}>
+          <Button
+            title={deleting ? 'Borrando…' : 'Borrar evento'}
+            color="#B42318"
+            disabled={deleting || saving}
+            onPress={onDelete}
+          />
+          {deleteError ? (
+            <Text style={{ fontFamily: 'monospace', color: '#FF6B6B' }}>{deleteError}</Text>
+          ) : null}
+        </View>
+      ) : null}
     </View>
   );
 }

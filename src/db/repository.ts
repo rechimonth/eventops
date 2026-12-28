@@ -5,6 +5,7 @@ import { newUuid } from '../lib/uuid';
 import { generateInviteSlug, isValidInviteSlug } from '../lib/inviteSlug';
 import { planInviteRotation } from '../live/inviteRotation';
 import { checkInKind, nextProviderStatus, PROVIDER_FLOW, type ProviderStatus } from '../logistics/dispatch';
+import { CASCADE_TABLES, cascadeActionFor } from './eventCascade';
 import {
   AuditLogModel,
   BudgetItemModel,
@@ -761,12 +762,18 @@ export type DeletableTable = 'events' | 'guests' | 'providers' | 'budget_items' 
  * que el push lo propague (soft delete). Uno nunca sincronizado se destruye:
  * WatermelonDB no permite `markAsDeleted` sobre `_status === 'created'`.
  * Idempotente: si el registro ya no existe (o ya es tombstone), no falla.
+ *
+ * HITO 87: borrar un `events` arrastra a sus hijos (`softDeleteEvent`). Sin eso,
+ * invitados, proveedores, presupuesto y cronograma quedaban vivos y se seguían
+ * trayendo en cada pull.
  */
 export async function softDeleteRecord(
   db: Database,
   table: DeletableTable,
   id: string,
 ): Promise<void> {
+  if (table === 'events') return softDeleteEvent(db, id);
+
   let record: Model;
   try {
     record = await db.get<Model>(table).find(id);
@@ -779,4 +786,45 @@ export async function softDeleteRecord(
     return;
   }
   await db.write(async () => record.markAsDeleted());
+}
+
+/**
+ * HITO 87: borra un evento y, en la misma transacción local, sus invitados,
+ * proveedores, ítems de presupuesto y nodos de cronograma.
+ *
+ * El servidor replica la cascada (migración 0028), así que empujar sólo el
+ * tombstone del evento bastaría; marcar los hijos igual deja la UI consistente
+ * al instante (sin esperar al pull) y propaga el borrado aunque el dispositivo
+ * no vuelva a sincronizar nunca.
+ *
+ * Los hijos nunca sincronizados se destruyen (no hay tombstone que empujar) y
+ * los ya borrados se omiten, igual que `softDeleteRecord`.
+ */
+export async function softDeleteEvent(db: Database, eventId: string): Promise<void> {
+  const events = db.get<EventModel>('events');
+  let event: EventModel;
+  try {
+    event = await events.find(eventId);
+  } catch {
+    return; // el evento ya no existe: nada que cascadear
+  }
+
+  const children = await Promise.all(
+    CASCADE_TABLES.map((table) =>
+      db.get<Model>(table).query(Q.where('event_id', eventId)).fetch(),
+    ),
+  );
+
+  await db.write(async () => {
+    for (const records of children) {
+      for (const record of records) {
+        const action = cascadeActionFor(record._raw._status);
+        if (action === 'destroy') await record.destroyPermanently();
+        else if (action === 'tombstone') await record.markAsDeleted();
+      }
+    }
+    const action = cascadeActionFor(event._raw._status);
+    if (action === 'destroy') await event.destroyPermanently();
+    else if (action === 'tombstone') await event.markAsDeleted();
+  });
 }
