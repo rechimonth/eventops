@@ -272,6 +272,8 @@ await db.exec(readSql('supabase/migrations/0027_payment_reconcile_cursor.sql'));
 await db.exec(readSql('supabase/migrations/0028_event_soft_delete_cascade.sql'));
 // HITO 88: la papelera restaura el evento y los hijos que borró la cascada.
 await db.exec(readSql('supabase/migrations/0029_event_restore_cascade.sql'));
+// HITO 90: restaurar una fila hija borrada por error (RPC INVOKER + RLS).
+await db.exec(readSql('supabase/migrations/0030_child_restore.sql'));
 
 const legacyRates = Object.fromEntries(
   (
@@ -1232,10 +1234,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0027_payment_reconcile_cursor.sql'));
   await db.exec(readSql('supabase/migrations/0028_event_soft_delete_cascade.sql'));
   await db.exec(readSql('supabase/migrations/0029_event_restore_cascade.sql'));
+  await db.exec(readSql('supabase/migrations/0030_child_restore.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0029 can be applied twice (idempotent)');
+ok(idempotent, '0003..0030 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (
@@ -2442,6 +2445,195 @@ ok(
   secondPage.every((row) => !firstPage.some((previous) => previous.id === row.id)),
   'HITO 89: la segunda página no repite la primera (desempate por id con reloj empatado)',
 );
+
+// ---- HITO 90: papelera de hijos (restore_child) ---------------------------
+// Borrar un invitado/proveedor/ítem/nodo por fila era irreversible: el cliente
+// destruye su copia local. `restore_child` es INVOKER, exige que el padre esté
+// vivo y visible, y suelta el reloj LWW en el servidor. Se prueba con roles y
+// claims reales, nunca como superusuario.
+const evChild = randomUUID();
+const evChildOther = randomUUID();
+const evChildDeleted = randomUUID();
+const gChild = randomUUID();
+const pChild = randomUUID();
+const bChild = randomUUID();
+const tChild = randomUUID();
+const gOther = randomUUID();
+const gDeleted = randomUUID();
+
+await db.query(
+  `insert into public.events (id, owner_id, name, event_date) values
+     ($1, $2, 'Child', now()), ($3, $2, 'ChildOther', now()), ($4, $2, 'ChildDeleted', now())`,
+  [evChild, A, evChildOther, evChildDeleted],
+);
+await db.query(
+  `insert into public.guests (id, event_id, full_name, invite_slug) values
+     ($1, $2, 'Guest child', 'slug-child-1'),
+     ($3, $4, 'Guest other', 'slug-child-2'),
+     ($5, $6, 'Guest deleted', 'slug-child-3')`,
+  [gChild, evChild, gOther, evChildOther, gDeleted, evChildDeleted],
+);
+await db.query(
+  `insert into public.providers (id, event_id, category, name, qr_token) values
+     ($1, $2, 'catering', 'Prov child', 'qr-child-1')`,
+  [pChild, evChild],
+);
+await db.query(
+  `insert into public.budget_items (id, event_id, concept, amount) values ($1, $2, 'Budget child', 5)`,
+  [bChild, evChild],
+);
+await db.query(
+  `insert into public.timeline_nodes (id, event_id, title, starts_at, ends_at) values
+     ($1, $2, 'Node child', now(), now() + interval '1 hour')`,
+  [tChild, evChild],
+);
+// C es manager del evento: puede escribir sus hijos (0010).
+await db.query(
+  `insert into public.event_members (event_id, user_id, role) values ($1, $2, 'manager')`,
+  [evChild, C],
+);
+
+const deleteChild = (table, id, eventId) =>
+  as('authenticated', A, () =>
+    rows(
+      `update public.${table}
+          set is_deleted = true,
+              last_write_at = clock_timestamp(),
+              last_writer = $1
+        where id = $2 and event_id = $3
+        returning last_write_at`,
+      [A, id, eventId],
+    ),
+  );
+
+const gChildTombstone = (await deleteChild('guests', gChild, evChild))[0];
+ok(gChildTombstone !== undefined, 'HITO 90: the owner deletes a guest by hand');
+await deleteChild('providers', pChild, evChild);
+await deleteChild('budget_items', bChild, evChild);
+await deleteChild('guests', gOther, evChildOther);
+
+const childTrashA = await as('authenticated', A, () =>
+  rows(
+    `select 'guests' as t, id from public.guests where event_id = $1 and is_deleted
+     union all
+     select 'providers', id from public.providers where event_id = $1 and is_deleted
+     union all
+     select 'budget_items', id from public.budget_items where event_id = $1 and is_deleted
+     union all
+     select 'timeline_nodes', id from public.timeline_nodes where event_id = $1 and is_deleted`,
+    [evChild],
+  ),
+);
+ok(
+  sameSet(childTrashA.map((r) => `${r.t}:${r.id}`), [
+    `guests:${gChild}`,
+    `providers:${pChild}`,
+    `budget_items:${bChild}`,
+  ]),
+  'HITO 90: the owner lists exactly the deleted children of that event',
+);
+const childTrashB = await as('authenticated', B, () =>
+  rows(`select id from public.guests where event_id = $1 and is_deleted`, [evChild]),
+);
+ok(childTrashB.length === 0, "HITO 90: another tenant's child trash is empty");
+await rejects(
+  () => as('anon', null, () => rows('select id from public.guests where is_deleted')),
+  'HITO 90: anon cannot read deleted children (no anon policy)',
+);
+
+// B no ve el evento, así que el guard del padre devuelve 0 (no un error) y la
+// fila sigue borrada.
+const crossRestore = await as('authenticated', B, () =>
+  rows(`select public.restore_child($1, 'guests', $2) as n`, [evChild, gChild]),
+);
+ok(Number(crossRestore[0]?.n) === 0, 'HITO 90: another tenant restores 0 rows');
+ok(
+  (await rows('select is_deleted from public.guests where id = $1', [gChild]))[0]?.is_deleted === true,
+  'HITO 90: the cross-tenant attempt left the row deleted',
+);
+
+// D es staff de OTRO evento: 0 filas, tampoco error.
+const staffRestore = await as('authenticated', D, () =>
+  rows(`select public.restore_child($1, 'budget_items', $2) as n`, [evChild, bChild]),
+);
+ok(Number(staffRestore[0]?.n) === 0, 'HITO 90: a staff member of another event restores 0 rows');
+
+await denied(
+  () => as('anon', null, () => rows(`select public.restore_child($1, 'guests', $2) as n`, [evChild, gChild])),
+  'HITO 90: anon cannot execute restore_child',
+);
+
+// Lista blanca: una tabla fuera de ella es un error de programación (22023),
+// no un 0 silencioso ni SQL dinámico a partir de texto libre.
+await rejectsWith(
+  () => as('authenticated', A, () => rows(`select public.restore_child($1, 'events', $2) as n`, [evChild, gChild])),
+  '22023',
+  'HITO 90: an unsupported table is rejected (22023)',
+);
+await rejectsWith(
+  () => as('authenticated', A, () => rows(`select public.restore_child($1, 'guests; drop table guests', $2) as n`, [evChild, gChild])),
+  '22023',
+  'HITO 90: table injection never reaches dynamic SQL',
+);
+
+// Un hijo de OTRO evento no coincide con `event_id = p_event_id`: 0 filas.
+const childMismatch = await as('authenticated', A, () =>
+  rows(`select public.restore_child($1, 'guests', $2) as n`, [evChild, gOther]),
+);
+ok(Number(childMismatch[0]?.n) === 0, 'HITO 90: a child of another event is not restored through this event');
+ok(
+  (await rows('select is_deleted from public.guests where id = $1', [gOther]))[0]?.is_deleted === true,
+  'HITO 90: the mismatched child is still deleted',
+);
+
+// El dueño restaura su invitado: 1 fila, reloj del servidor por encima del
+// tombstone (0011 acepta la resurrección) y autoría explícita.
+const ownRestore = await as('authenticated', A, () =>
+  rows(`select public.restore_child($1, 'guests', $2) as n`, [evChild, gChild]),
+);
+ok(Number(ownRestore[0]?.n) === 1, 'HITO 90: the owner restores the guest');
+const restoredGuest = (
+  await rows('select is_deleted, last_write_at, last_writer from public.guests where id = $1', [gChild])
+)[0];
+ok(restoredGuest?.is_deleted === false, 'HITO 90: the guest is alive again');
+ok(
+  restoredGuest?.last_writer === 'client:child-restore',
+  'HITO 90: the restoration is attributed to client:child-restore',
+);
+ok(
+  new Date(restoredGuest.last_write_at).getTime() > new Date(gChildTombstone.last_write_at).getTime(),
+  'HITO 90: the restoration clock beats the tombstone (LWW cannot re-delete it)',
+);
+const again = await as('authenticated', A, () =>
+  rows(`select public.restore_child($1, 'guests', $2) as n`, [evChild, gChild]),
+);
+ok(Number(again[0]?.n) === 0, 'HITO 90: restoring an already-live row is 0 rows');
+
+// C (manager) puede restaurar porque 0010 ya le permite escribir los hijos.
+const managerChildRestore = await as('authenticated', C, () =>
+  rows(`select public.restore_child($1, 'providers', $2) as n`, [evChild, pChild]),
+);
+ok(Number(managerChildRestore[0]?.n) === 1, 'HITO 90: a manager restores a child of the shared event');
+
+// Un hijo dentro de un evento BORRADO no se restaura por separado: la cascada
+// inversa de 0029 es la que decide. Se deja el evento borrado y se comprueba.
+await as('authenticated', A, () =>
+  rows(
+    `update public.events
+        set is_deleted = true, last_write_at = clock_timestamp(), last_writer = $1
+      where id = $2`,
+    [A, evChildDeleted],
+  ),
+);
+const orphanRestore = await as('authenticated', A, () =>
+  rows(`select public.restore_child($1, 'guests', $2) as n`, [evChildDeleted, gDeleted]),
+);
+ok(Number(orphanRestore[0]?.n) === 0, 'HITO 90: a child of a deleted event is not restored alone');
+ok(
+  (await rows('select is_deleted from public.guests where id = $1', [gDeleted]))[0]?.is_deleted === true,
+  'HITO 90: the child of the deleted event stayed deleted',
+);
+
 
 await db.close();
 

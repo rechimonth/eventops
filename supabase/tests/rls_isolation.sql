@@ -1058,6 +1058,100 @@ begin
   raise notice 'HITO 89: keyset de la papelera sin repetir ni saltear OK';
 end $$;
 
+-- HITO 90: papelera de hijos. `restore_child` es INVOKER y sólo restaura filas
+-- del evento indicado cuando el padre está vivo y visible para el llamante.
+-- También comprueba que la tabla va por lista blanca (22023), así que el texto
+-- del cliente nunca llega al SQL dinámico.
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"11111111-1111-1111-1111-111111111111","role":"authenticated"}';
+
+do $$
+declare
+  v_event uuid := 'a0000000-0000-0000-0000-0000000000f0';
+  v_guest uuid := 'a1000000-0000-0000-0000-0000000000f0';
+  v_other uuid := 'a1000000-0000-0000-0000-0000000000f1';
+  v_tomb  timestamptz;
+  v_n     int;
+  v_alive boolean;
+  v_writer text;
+  v_clock timestamptz;
+begin
+  insert into public.events (id, owner_id, name, event_date)
+    values (v_event, '11111111-1111-1111-1111-111111111111', 'Child trash', now());
+  insert into public.guests (id, event_id, full_name, invite_slug)
+    values (v_guest, v_event, 'Child guest', 'slug-hito90'),
+           (v_other, v_event, 'Other guest', 'slug-hito90b');
+
+  update public.guests
+     set is_deleted = true,
+         last_write_at = clock_timestamp(),
+         last_writer = 'test'
+   where id = v_guest
+   returning last_write_at into v_tomb;
+
+  -- Un hijo de OTRO evento no se restaura a través de éste.
+  select public.restore_child(v_event, 'guests', v_other) into v_n;
+  if v_n <> 0 then
+    raise exception 'HITO 90: un hijo vivo se contó como restaurado (%)', v_n;
+  end if;
+
+  -- Restauración real del tombstone.
+  select public.restore_child(v_event, 'guests', v_guest) into v_n;
+  if v_n <> 1 then
+    raise exception 'HITO 90: el dueño no restauró el invitado (%)', v_n;
+  end if;
+
+  select is_deleted, last_writer, last_write_at
+    into v_alive, v_writer, v_clock
+    from public.guests where id = v_guest;
+  if v_alive then
+    raise exception 'HITO 90: el invitado sigue borrado tras restaurar';
+  end if;
+  if v_writer <> 'client:child-restore' then
+    raise exception 'HITO 90: atribución inesperada %', v_writer;
+  end if;
+  if v_clock <= v_tomb then
+    raise exception 'HITO 90: el reloj de restauración no supera al tombstone';
+  end if;
+
+  -- Restaurar de nuevo no hace nada (ya está vivo).
+  select public.restore_child(v_event, 'guests', v_guest) into v_n;
+  if v_n <> 0 then
+    raise exception 'HITO 90: restaurar una fila viva devolvió %', v_n;
+  end if;
+
+  -- Lista blanca: 'events' y una inyección son 22023, no 0 silencioso.
+  begin
+    perform public.restore_child(v_event, 'events', v_guest);
+    raise exception 'HITO 90: tabla no restaurable aceptada';
+  exception when invalid_parameter_value then null;
+  end;
+  begin
+    perform public.restore_child(v_event, 'guests; drop table guests', v_guest);
+    raise exception 'HITO 90: inyección de tabla aceptada';
+  exception when invalid_parameter_value then null;
+  end;
+
+  raise notice 'HITO 90: papelera de hijos (restore_child) OK';
+end $$;
+
+reset role;
+
+do $$
+begin
+  if has_function_privilege('anon', 'public.restore_child(uuid,text,uuid)', 'execute') then
+    raise exception 'HITO 90: anon puede ejecutar restore_child';
+  end if;
+  if not has_function_privilege('authenticated', 'public.restore_child(uuid,text,uuid)', 'execute') then
+    raise exception 'HITO 90: authenticated no puede ejecutar restore_child';
+  end if;
+  if not has_function_privilege('service_role', 'public.restore_child(uuid,text,uuid)', 'execute') then
+    raise exception 'HITO 90: service_role no puede ejecutar restore_child';
+  end if;
+  raise notice 'HITO 90: privilegios de restore_child OK';
+end $$;
+
+
 rollback;
 
 \echo 'RLS isolation suite: PASS'

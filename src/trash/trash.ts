@@ -73,10 +73,13 @@ export function trashErrorOf(error: unknown): { code: TrashErrorCode; message: s
   }
 }
 
-/** Un id de evento es un uuid; el resto de los valores no llega al servidor. */
-export function isEventId(value: unknown): value is string {
+/** Un id de fila sincronizada es un uuid; nada más llega al servidor. */
+export function isUuid(value: unknown): value is string {
   return typeof value === 'string' && UUID_RE.test(value);
 }
+
+/** @deprecated usar `isUuid`; se conserva por compatibilidad de imports. */
+export const isEventId = isUuid;
 
 function field(row: unknown, key: string): unknown {
   return row && typeof row === 'object' ? (row as Record<string, unknown>)[key] : undefined;

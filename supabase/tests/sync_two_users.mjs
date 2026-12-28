@@ -149,6 +149,8 @@ await db.exec(readSql('supabase/migrations/0027_payment_reconcile_cursor.sql'));
 await db.exec(readSql('supabase/migrations/0028_event_soft_delete_cascade.sql'));
 // HITO 88: la papelera restaura el evento y los hijos que borró la cascada.
 await db.exec(readSql('supabase/migrations/0029_event_restore_cascade.sql'));
+// HITO 90: restaurar una fila hija borrada por error.
+await db.exec(readSql('supabase/migrations/0030_child_restore.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
@@ -1012,6 +1014,77 @@ const bSeesRestore = await as('authenticated', B, () =>
   rows('select id from public.events where id = $1', [restoreEventId]),
 );
 ok(bSeesRestore.length === 0, "HITO 88: B never sees A's restored event");
+
+// ---- HITO 90: restaurar un hijo borrado por fila --------------------------
+// El borrado por fila destruye la copia local del dispositivo que borra; el
+// otro dispositivo ve el tombstone. `restore_child` (INVOKER + RLS) revive la
+// fila y el pull siguiente la devuelve como viva.
+const childEvent = randomUUID();
+const childGuest = randomUUID();
+await as('authenticated', A, () =>
+  rows(
+    `insert into public.events (id, owner_id, name, event_date) values ($1, $2, 'Child sync', now())`,
+    [childEvent, A],
+  ),
+);
+await as('authenticated', A, () =>
+  rows(
+    `insert into public.guests (id, event_id, full_name, invite_slug) values ($1, $2, 'Guest sync', 'slug-sync-90')`,
+    [childGuest, childEvent],
+  ),
+);
+const childTomb = (
+  await as('authenticated', A, () =>
+    rows(
+      `update public.guests
+          set is_deleted = true, last_write_at = clock_timestamp(), last_writer = $1
+        where id = $2
+        returning last_write_at`,
+      [A, childGuest],
+    ),
+  )
+)[0];
+ok(childTomb !== undefined, 'HITO 90: the owner deletes the child by hand');
+
+const rawChildTrash = (
+  await as('authenticated', A, () => rows('select * from public.guests'))
+).filter((r) => r.id === childGuest);
+const childTrashSplit = splitRemoteRows('guests', rawChildTrash, new Set());
+ok(
+  childTrashSplit.deleted.includes(childGuest) &&
+    ![...childTrashSplit.created, ...childTrashSplit.updated].some((r) => r.id === childGuest),
+  'HITO 90: the other device pulls the child as a tombstone',
+);
+
+const childRestored = await as('authenticated', A, () =>
+  rows(`select public.restore_child($1, 'guests', $2) as n`, [childEvent, childGuest]),
+);
+ok(Number(childRestored[0]?.n) === 1, 'HITO 90: restore_child revives the row');
+ok(
+  new Date(
+    (await rows('select last_write_at from public.guests where id = $1', [childGuest]))[0].last_write_at,
+  ).getTime() > new Date(childTomb.last_write_at).getTime(),
+  'HITO 90: the server clock beats the tombstone, so a stale pull cannot re-delete it',
+);
+
+const rawChildAlive = (
+  await as('authenticated', A, () => rows('select * from public.guests'))
+).filter((r) => r.id === childGuest);
+const childAliveSplit = splitRemoteRows('guests', rawChildAlive, new Set());
+ok(
+  childAliveSplit.created.some((r) => r.id === childGuest) && !childAliveSplit.deleted.includes(childGuest),
+  'HITO 90: after restoring, the child comes back as a live row in the pull',
+);
+
+const bChildRestore = await as('authenticated', B, () =>
+  rows(`select public.restore_child($1, 'guests', $2) as n`, [childEvent, childGuest]),
+);
+ok(Number(bChildRestore[0]?.n) === 0, 'HITO 90: another tenant restores 0 rows');
+const bSeesChild = await as('authenticated', B, () =>
+  rows('select id from public.guests where id = $1', [childGuest]),
+);
+ok(bSeesChild.length === 0, "HITO 90: B never sees A's restored child");
+
 
 await db.close();
 

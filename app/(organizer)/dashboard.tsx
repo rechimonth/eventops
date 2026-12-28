@@ -17,6 +17,7 @@ import { BudgetBoard } from '../../src/components/BudgetBoard';
 import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
 import { LogoutButton } from '../../src/auth/LogoutButton';
 import { TrashPanel } from '../../src/trash/TrashPanel';
+import { ChildTrashPanel } from '../../src/trash/ChildTrashPanel';
 import { useAuth } from '../../src/auth/AuthProvider';
 import { planInviteShare, shareInvitePlan, type InviteSharePlan } from '../../src/live/inviteShare';
 import { INVITE_ROTATION_WARNING, rotationPrompt } from '../../src/live/inviteRotation';
@@ -968,6 +969,9 @@ function DashboardLive() {
           <TrashPanel />
           <LiveCreateForms />
           <LiveManagePanel />
+          {/* HITO 90: borrar una fila (invitado, proveedor, ítem, nodo) desde
+              las listas de arriba ya tiene vuelta atrás. */}
+          <ChildTrashPanel key={`childtrash:${eventId}`} eventId={eventId} />
           <LiveMembersPanel key={`members:${eventId}`} />
           <LiveAIPanel key={`ai:${eventId}`} />
           <QrCheckin key={`qr:${eventId}`} eventId={eventId} />
