@@ -18,6 +18,7 @@ import { SyncSemaphore } from '../../src/sync/SyncSemaphore';
 import { LogoutButton } from '../../src/auth/LogoutButton';
 import { TrashPanel } from '../../src/trash/TrashPanel';
 import { ChildTrashPanel } from '../../src/trash/ChildTrashPanel';
+import { GuestImportPanel } from '../../src/guests/GuestImportPanel';
 import { useAuth } from '../../src/auth/AuthProvider';
 import { planInviteShare, shareInvitePlan, type InviteSharePlan } from '../../src/live/inviteShare';
 import { INVITE_ROTATION_WARNING, rotationPrompt } from '../../src/live/inviteRotation';
@@ -813,6 +814,7 @@ function LiveManagePanel() {
   return (
     <View style={{ marginTop: 16 }}>
       <Text style={{ fontFamily: 'monospace', fontWeight: '700' }}>GESTIÓN DE INVITADOS</Text>
+      <GuestImportPanel />
       {guests.length === 0 ? (
         <Text style={{ fontFamily: 'monospace' }}>Sin invitados todavía</Text>
       ) : (

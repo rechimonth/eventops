@@ -5,6 +5,7 @@ import { newUuid } from '../lib/uuid';
 import { generateInviteSlug, isValidInviteSlug } from '../lib/inviteSlug';
 import { planInviteRotation } from '../live/inviteRotation';
 import { checkInKind, nextProviderStatus, PROVIDER_FLOW, type ProviderStatus } from '../logistics/dispatch';
+import type { GuestImportRow } from '../guests/guestCsv';
 import { CASCADE_TABLES, cascadeActionFor } from './eventCascade';
 import {
   AuditLogModel,
@@ -221,6 +222,45 @@ export async function createGuest(db: Database, input: NewGuestInput, writer?: s
       if (writer !== undefined) g.lastWriter = writer;
     }),
   );
+}
+
+/**
+ * HITO 92: alta masiva local-first. Una sola escritura (`batch`) para que la
+ * lista quede consistente y el sync la empuje como un conjunto de filas creadas;
+ * no toca la red, así que funciona igual sin conexión.
+ */
+export async function importGuests(
+  db: Database,
+  eventId: string,
+  rows: GuestImportRow[],
+  writer?: string,
+): Promise<number> {
+  if (!eventId.trim()) throw new Error('Elegí un evento antes de importar invitados');
+  if (rows.length === 0) throw new Error('No hay invitados para importar');
+  const guests = db.get<GuestModel>('guests');
+  const importedAt = now();
+
+  const prepared = rows.map((row) => {
+    const fullName = row.fullName.trim();
+    if (!fullName) throw new Error('Toda fila importada necesita un nombre');
+    return guests.prepareCreate((g) => {
+      g._raw.id = newUuid();
+      g.eventId = eventId;
+      g.fullName = fullName;
+      g.inviteSlug = generateInviteSlug();
+      if (row.phone !== undefined) g.phone = row.phone;
+      if (row.dietary !== undefined) g.dietary = row.dietary;
+      if (row.tableId !== undefined) g.tableId = row.tableId;
+      g.source = 'manual';
+      g.rsvp = 'pending';
+      g.isDeleted = false;
+      g.lastWriteAt = importedAt;
+      if (writer !== undefined) g.lastWriter = writer;
+    });
+  });
+
+  await db.write(async () => db.batch(...prepared));
+  return prepared.length;
 }
 
 export async function assignGuestTable(

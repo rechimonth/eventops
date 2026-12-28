@@ -5,6 +5,22 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 92)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- El clon arrancó en `main` @ `9687a8e` (shallow). PASO 0 antes de tocar nada:
+  `git fetch --depth=50 origin openhands/eventops-sync-hardening` →
+  **`a9641f4` (HITOS 1–91)**, `git checkout -B openhands/eventops-sync-hardening
+  FETCH_HEAD`, `node scripts/preflight-branch.mjs` → OK (HEAD = origin).
+  No se creó otra rama; `git status` sólo mostraba `.openhands/`.
+- `node_modules` **no existía**: `npm ci --prefer-offline --no-audit --no-fund
+  --legacy-peer-deps` → OK (exit 0).
+- Línea base verificada antes de escribir código: `npm run typecheck` → OK;
+  `npm run test:logic` → **1340** verde.
+- Verificación final: `test:logic` **1358**, `test:sync:wm` **110**,
+  `tsc --noEmit` OK.
+- No se tocó SQL ni RLS en este hito (el modelo de acceso no cambia).
+
 ## Estado del entorno (ejecución HITO 91)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -8931,7 +8947,71 @@ el mismo RLS de `0003`/`0010`.
 2. Verificación en dispositivo/dev build (SecureStore, WatermelonDB **incl.
    migración local v5→v6**, cámara, cifrado, Share, deep link, app links, panel
    COBROS, semáforo, cascada de borrado, papelera de eventos paginada y
-   papelera de hijos paginada).
+   papelera de hijos paginada, importación masiva de invitados).
 3. Una entrega real de Mercado Pago de punta a punta.
 4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
+
+
+## HITO 92 — Carga masiva de invitados (CSV/pegado) offline-first: COMPLETADO
+
+El organizador con una lista de 200 invitados sólo podía darlos de alta de a uno.
+Este hito agrega importación masiva que funciona **sin conexión**: parsea el texto,
+muestra qué va a crear y qué descarta, y escribe todo en WatermelonDB en un solo
+`batch`; el sync lo empuja después como filas creadas.
+
+### Qué se agregó
+
+- `src/guests/guestCsv.ts` (nuevo, puro): escáner RFC 4180 tolerante (comillas
+  dobles, `""` literal, saltos de línea dentro de comillas, BOM, CRLF),
+  **detección de separador** `,` / `;` / tab en la primera línea, encabezados con
+  alias y acentos (`nombre/name/full_name`, `teléfono/celular/whatsapp`,
+  `dieta/restricción/alergias`, `mesa/table`), mapeo posicional cuando no hay
+  encabezado, deduplicación (nombre normalizado + dígitos del teléfono; sin
+  teléfono, sólo nombre), teléfonos sin dígitos descartados con aviso, tope
+  `MAX_IMPORT_ROWS=300` y resumen para la UI.
+- `src/db/repository.ts#importGuests`: `db.write(() => db.batch(...prepareCreate))`,
+  UUID v4, slug de invitación único por fila, `source='manual'`, `rsvp='pending'`,
+  `last_write_at`/`last_writer` para LWW. Sin red: funciona offline.
+- `src/live/LiveProvider.tsx`: `importGuests(rows)` ligado al evento actual.
+- `src/guests/GuestImportPanel.tsx` (nuevo) montado en **GESTIÓN DE INVITADOS**
+  del dashboard: previsualización (listos + problemas por línea, primeros 5),
+  botón deshabilitado sin filas y mensaje de "guardados sin conexión".
+
+### Decisiones
+
+- **La previsualización es pura y previa a la escritura**: un pegado sucio se ve
+  antes de crear nada, en vez de descubrirlo con 200 filas ya cargadas.
+- **Tope explícito de 300 filas**, no truncado silencioso: pegar miles congela la
+  UI y arma un push enorme; el aviso dice cuántas quedaron afuera.
+- **Deduplicar por nombre+teléfono**, y por nombre solo cuando no hay teléfono:
+  pegar la misma lista dos veces es el error común; dos homónimos con teléfonos
+  distintos sí se importan.
+- **Un solo `batch`**: si algo falla, no queda media lista escrita.
+- **Sin columnas nuevas**: `source` sigue en el check `('contacts','manual','whatsapp')`;
+  no se migra el esquema por una función de cliente.
+
+### Pruebas (todas ejecutadas)
+
+- `__tests__/guestImport.test.ts` (**+18**): coma/punto y coma/tab, comillas con
+  separador y `""`, salto de línea entre comillas con numeración de líneas, BOM y
+  CRLF, alias con acentos y mayúsculas, mapeo posicional, fila sin nombre,
+  duplicado con teléfono reformateado, homónimos con teléfonos distintos,
+  teléfono inválido, tope de filas con un único aviso, texto vacío, comillas sin
+  cerrar, una sola columna, `phoneDigits` y resumen singular/plural.
+- `__tests__/guestImport.wm.test.ts` (**+4**, WatermelonDB real): batch de dos
+  filas con campos, `rsvp`/`source`/LWW/writer, ids UUID y slugs válidos y
+  distintos; filas `created` (sucias para el push); la lista observable del
+  evento las ve; sin filas / sin evento / nombre vacío no escribe nada.
+- Estado verde local: `test:logic` **1358** (antes 1340), `test:sync:wm` **110**
+  (antes 106), `tsc --noEmit` OK.
+
+### Límites honestos
+
+- **No se verificó en dispositivo/dev build**: validado por typecheck y tests con
+  WatermelonDB real, no en la UI de un teléfono.
+- **El parser no valida teléfonos por país**: descarta lo que no tiene dígitos,
+  pero no normaliza a E.164; el formato tipeado se conserva.
+- **Un CSV con coma decimal o comillas mal formadas** puede requerir comillas
+  explícitas; los problemas se informan por línea, no se adivinan.
+- **No importa proveedores/presupuesto**: este hito es sólo invitados.
