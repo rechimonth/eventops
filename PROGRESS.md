@@ -5,6 +5,40 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 96 — verificación independiente + runner)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- PASO 0 respetado: `npm run preflight` → OK (HEAD = `origin/openhands/eventops-sync-hardening`
+  @ `d50113a`). No se creó otra rama; `git status` sólo mostraba `.openhands/`.
+- **No se rehízo ningún hito.** Antes de tocar nada se leyó `PROGRESS.md` y se
+  comparó el diagnóstico del encargo contra el código real: los cuatro hitos del
+  mandato (RLS por propietario, almacenamiento local persistente, sync
+  bidireccional y drenaje del retry queue) ya están implementados en esta rama
+  (HITOS 1–95). No se encontró ningún defecto funcional que justifique reescribir.
+  Verificado por lectura: `src/db/database.ts` usa SQLite en producción y LokiJS
+  sólo en mocks/demos/web; `src/sync/mapping.ts` cubre `events` y las 7 tablas;
+  `models.ts` ↔ `watermelonSchema.ts` ↔ `schema.sql` alineados;
+  `src/sync/syncErrors.ts` separa offline/auth/forbidden/schema/crypto (no colapsa
+  en `offline`); `RetryQueue.ts` + `retryDrain.ts` drenan, hacen dead-letter y
+  reencolan.
+- **Verificación independiente en PostgreSQL 17 recién instalado** (no se confió
+  en el log; todo ejecutado en esta sesión):
+  - `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` → 1428 paquetes.
+  - `npm run typecheck` → OK.
+  - `npm run test:logic` → **1383 passed** (79 suites).
+  - `npm run test:sync:wm` → **120 passed** (15 suites, WatermelonDB real).
+  - `npm run test:lww` → **28 passed**.
+  - `npm run test:prune` → **20 passed**.
+  - `npm run test:sync:pg` (dos usuarios, PGlite) → **85 passed**.
+  - `npm run test:rls:pg` → **PASS** con rol `rls_tester` **NO superusuario**
+    (clúster temporal propio, `schema.sql` + migraciones `0002..0030`, dos
+    inquilinos sembrados). Esto es lo que el encargo exige: aislamiento RLS
+    probado sin privilegios que eludan RLS.
+- **Cambio de código de esta sesión:** `scripts/verify-all.mjs` + script
+  `npm run verify:all` (HITO 96, ver abajo). `npm run verify:all` ejecutado de
+  punta a punta → **7/7 pasos ok** (typecheck, logic, lww, prune, sync:pg,
+  sync:wm, rls:pg), exit 0.
+
 ## Estado del entorno (ejecución HITO 95 — verificación, sin código nuevo)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -9204,3 +9238,56 @@ recortaba la lista a 50 invitados en silencio.
   ya presentes en los datos o en `DEFAULT_TABLES`.
 - La lista visible se corta en 120 filas; el auto-acomodo y el resumen sí
   consideran a todos.
+
+## HITO 96 — Verificación completa en un comando (`npm run verify:all`): COMPLETADO
+
+### El agujero
+
+Cada sesión de OpenHands re-verificaba la línea base a mano con siete comandos
+distintos (`typecheck`, `test:logic`, `test:lww`, `test:prune`, `test:sync:pg`,
+`test:sync:wm`, `test:rls:pg`). El HITO 95 documenta que ese ritual, hecho a
+medias, terminó en trabajo duplicado: la sesión rehízo el HITO 1 antes de mirar
+el remoto. El CI (`build.yml`) corre la matriz, pero las sesiones locales /
+OpenHands no tenían un único comando equivalente (`scripts/verify.ps1` es sólo
+Windows y no corre las suites, sólo `tsc`).
+
+### Qué se agregó
+
+- `scripts/verify-all.mjs` (nuevo, multiplataforma): corre la matriz en orden de
+  menor a mayor costo, se detiene en el primer fallo y deja un resumen con
+  `ok/skip/FAIL` por paso. `STEPS` y `plan()` son puros (testeables) y el runner
+  sólo ejecuta cuando se lo invoca directamente.
+- **Salto honesto de PostgreSQL**: `test:rls:pg` es el único paso que exige un
+  servidor real. Si no hay `initdb` (ni `EVENTOPS_USE_EXTERNAL_PG=true`) se
+  marca `SKIP` con la razón, en vez de fallar o fingir verde. `--no-pg` fuerza
+  el salto.
+- `package.json`: script `verify:all` → `node scripts/verify-all.mjs`.
+
+### Decisiones
+
+- **Un comando, mismo orden que el CI**: reduce la fricción que causó el trabajo
+  duplicado, sin inventar una segunda fuente de verdad (los scripts `npm run`
+  siguen siendo la fuente; el runner sólo los orquesta).
+- **SKIP con causa, nunca verde falso**: si falta PostgreSQL, el paso de RLS se
+  declara omitido; no se reporta "ok" sin haber corrido.
+- **Los pasos LWW/prune/sync:pg no necesitan servidor** (usan PGlite embebido),
+  así que el runner sirve aunque no haya PostgreSQL instalado.
+
+### Pruebas (todas ejecutadas en esta sesión)
+
+- `npm run verify:all` de punta a punta → **7/7 pasos ok** (typecheck, logic,
+  lww, prune, sync:pg, sync:wm, rls:pg), exit 0, con PostgreSQL 17 recién
+  instalado en el sandbox.
+- Verificación independiente de la línea base (no se confió en el log del HITO 95):
+  `typecheck` OK, `test:logic` 1383, `test:sync:wm` 120, `test:lww` 28,
+  `test:prune` 20, `test:sync:pg` 85, `test:rls:pg` PASS como rol no superusuario.
+
+### Límites honestos
+
+- **No es producto nuevo**: los cuatro hitos del mandato ya estaban implementados;
+  esta sesión verifica y agrega tooling de reproducibilidad, no reescribe código
+  funcional que ya estaba verde. No se encontró ningún defecto funcional.
+- **`verify:all` no reemplaza al CI**: no construye la app EAS ni valida en
+  dispositivo. Sigue siendo typecheck + suites en Node/PostgreSQL.
+- **Sigue pendiente lo que exige staging/dispositivo/Mercado Pago** (ver
+  "Pendientes" del HITO 95): no es ejecutable en este sandbox.

@@ -18,6 +18,7 @@
     "test:sync:wm": "jest __tests__/syncEngine.wm.test.ts __tests__/repository.wm.test.ts __tests__/fieldEncryption.wm.test.ts __tests__/syncConcurrency.wm.test.ts __tests__/checkin.wm.test.ts __tests__/audit.wm.test.ts __tests__/pushAll.wm.test.ts __tests__/localTenant.wm.test.ts __tests__/payments.wm.test.ts __tests__/paymentsPull.wm.test.ts __tests__/conflicts.wm.test.ts __tests__/rejectedRows.wm.test.ts __tests__/eventDelete.wm.test.ts __tests__/guestImport.wm.test.ts __tests__/seating.wm.test.ts --forceExit",
     "test:e2e": "detox test",
     "preflight": "node scripts/preflight-branch.mjs",
+    "verify:all": "node scripts/verify-all.mjs",
     "typecheck": "tsc --noEmit",
     "sync:check": "ts-node scripts/check-sync.ts"
   },
