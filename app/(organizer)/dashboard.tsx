@@ -19,6 +19,7 @@ import { LogoutButton } from '../../src/auth/LogoutButton';
 import { TrashPanel } from '../../src/trash/TrashPanel';
 import { ChildTrashPanel } from '../../src/trash/ChildTrashPanel';
 import { GuestImportPanel } from '../../src/guests/GuestImportPanel';
+import { SeatingPanel } from '../../src/seating/SeatingPanel';
 import { useAuth } from '../../src/auth/AuthProvider';
 import { planInviteShare, shareInvitePlan, type InviteSharePlan } from '../../src/live/inviteShare';
 import { INVITE_ROTATION_WARNING, rotationPrompt } from '../../src/live/inviteRotation';
@@ -29,11 +30,14 @@ import type { TNode } from '../../src/logistics/gantt';
 // (offline-first); el syncEngine reconcilia con Supabase.
 
 interface DashboardData {
-  guests: { id: string; full_name?: string; rsvp_status: string }[];
+  guests: { id: string; full_name?: string; rsvp_status: string; tableId?: string | null }[];
   providers: { id: string; name: string; status: string; qr_token: string }[];
   gantt: TNode[];
   budget: { id?: string; concept: string; amount: number; taxRate?: number }[];
   advanceProvider: (id: string) => void;
+  assignTable: (guestId: string, tableId: string) => void | Promise<void>;
+  unassignTable: (guestId: string) => void | Promise<void>;
+  assignTables: (assignments: { guestId: string; tableId: string }[]) => void | Promise<void>;
 }
 
 function DashboardBody({
@@ -62,6 +66,12 @@ function DashboardBody({
           {g.full_name ?? g.id} · {g.rsvp_status}
         </Text>
       ))}
+      <SeatingPanel
+        guests={data.guests.map((g) => ({ id: g.id, name: g.full_name ?? g.id, tableId: g.tableId }))}
+        onAssign={data.assignTable}
+        onUnassign={data.unassignTable}
+        onAutoSeat={data.assignTables}
+      />
       <Text style={{ fontFamily: 'monospace', fontWeight: '700', marginTop: 12 }}>
         {delayedId ? 'GANTT — demo: maquillaje +30min' : 'GANTT'}
       </Text>
@@ -904,12 +914,18 @@ function LiveManagePanel() {
 }
 
 function DashboardMock() {
-  const { guests, providers, gantt, budget, advanceProvider } = useMockDB();
-  return <DashboardBody data={{ guests, providers, gantt, budget, advanceProvider }} demo delayedId="makeup" />;
+  const { guests, providers, gantt, budget, advanceProvider, assignTable, unassignTable, assignTables } = useMockDB();
+  return (
+    <DashboardBody
+      data={{ guests, providers, gantt, budget, advanceProvider, assignTable, unassignTable, assignTables }}
+      demo
+      delayedId="makeup"
+    />
+  );
 }
 
 function DashboardLive() {
-  const { eventId, events, guests, providers, gantt, budget, advanceProvider, loading, error, createEvent } = useLiveDB();
+  const { eventId, events, guests, providers, gantt, budget, advanceProvider, assignTable, unassignTable, assignTables, loading, error, createEvent } = useLiveDB();
   const eventName = events.find((event) => event.id === eventId)?.name;
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
@@ -963,7 +979,7 @@ function DashboardLive() {
   }
   return (
     <DashboardBody
-      data={{ guests, providers, gantt, budget, advanceProvider }}
+      data={{ guests, providers, gantt, budget, advanceProvider, assignTable, unassignTable, assignTables }}
       demo={false}
       actions={
         <>

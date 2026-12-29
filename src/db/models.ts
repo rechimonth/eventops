@@ -33,7 +33,7 @@ export class GuestModel extends Model {
   @encryptedField('invite_slug', 'guests') inviteSlug?: string;
   @field('rsvp_status') rsvp!: string;
   @encryptedField('dietary', 'guests') dietary?: string;
-  @field('table_id') tableId?: string;
+  @field('table_id') tableId?: string | null;
   @field('source') source?: string;
   @field('is_deleted') isDeleted!: boolean;
   @field('last_write_at') lastWriteAt!: number;

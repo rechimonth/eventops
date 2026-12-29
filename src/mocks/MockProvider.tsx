@@ -5,7 +5,7 @@ import { nextProviderStatus } from '../logistics/dispatch';
 
 // FASE 8: MockProvider — inyección de dependencias.
 // Si EXPO_PUBLIC_USE_MOCKS === 'true', las pantallas leen de aquí y NUNCA
-// tocan Supabase: SeatingPlanV2 y Mission Control renderizan sin crashear.
+// tocan Supabase: SeatingPanel y Mission Control renderizan sin crashear.
 
 interface MockDB {
   guests: MockGuest[];
@@ -13,6 +13,8 @@ interface MockDB {
   gantt: TNode[];
   budget: typeof MOCK_BUDGET;
   assignTable: (guestId: string, tableId: string) => void;
+  unassignTable: (guestId: string) => void;
+  assignTables: (assignments: { guestId: string; tableId: string }[]) => void;
   confirmRsvp: (guestId: string) => void;
   advanceProvider: (providerId: string) => void;
 }
@@ -30,6 +32,13 @@ export function MockProvider({ children }: { children: React.ReactNode }) {
     budget: MOCK_BUDGET,
     assignTable: (guestId, tableId) =>
       setGuests((gs) => gs.map((g) => (g.id === guestId ? { ...g, tableId } : g))),
+    unassignTable: (guestId) =>
+      setGuests((gs) => gs.map((g) => (g.id === guestId ? { ...g, tableId: null } : g))),
+    assignTables: (assignments) =>
+      setGuests((gs) => {
+        const byGuest = new Map(assignments.map((a) => [a.guestId, a.tableId]));
+        return gs.map((g) => (byGuest.has(g.id) ? { ...g, tableId: byGuest.get(g.id)! } : g));
+      }),
     confirmRsvp: (guestId) =>
       setGuests((gs) => gs.map((g) => (g.id === guestId ? { ...g, rsvp_status: 'confirmed' } : g))),
     advanceProvider: (providerId) =>

@@ -298,6 +298,63 @@ export async function assignGuestTable(
   );
 }
 
+/** Saca al invitado de su mesa. La columna remota es nullable, así que `null` viaja. */
+export async function unassignGuestTable(
+  db: Database,
+  guestId: string,
+  writer?: string,
+): Promise<GuestModel> {
+  const guest = await db.get<GuestModel>('guests').find(guestId);
+  if (guest.tableId === null || guest.tableId === undefined) return guest;
+  return db.write(async () =>
+    guest.update((g) => {
+      g.tableId = null;
+      g.lastWriteAt = now();
+      if (writer !== undefined) g.lastWriter = writer;
+    }),
+  );
+}
+
+/**
+ * Acomodo automático en una sola escritura: el panel calcula las asignaciones
+ * con `autoSeat` y las aplica acá. Valida todo antes de escribir, así una lista
+ * con un id inexistente no deja el salón a medio acomodar.
+ */
+export async function assignGuestTables(
+  db: Database,
+  assignments: ReadonlyArray<{ guestId: string; tableId: string }>,
+  writer?: string,
+): Promise<number> {
+  if (assignments.length === 0) return 0;
+
+  const byGuest = new Map<string, string>();
+  for (const { guestId, tableId } of assignments) {
+    const table = tableId.trim();
+    if (!table) throw new Error('La mesa necesita un identificador');
+    byGuest.set(guestId, table); // un invitado no puede quedar en dos mesas
+  }
+
+  const guests = db.get<GuestModel>('guests');
+  const entries = [...byGuest.entries()];
+  const found = await Promise.all(entries.map(([id]) => guests.find(id)));
+  const stamp = now();
+
+  await db.write(async () =>
+    db.batch(
+      ...found.map((guest, index) =>
+        guest.prepareUpdate((g) => {
+          g.tableId = entries[index][1];
+          g.lastWriteAt = stamp;
+          if (writer !== undefined) g.lastWriter = writer;
+        }),
+      ),
+    ),
+  );
+
+  return found.length;
+}
+
+
 export async function confirmGuestRsvp(
   db: Database,
   guestId: string,

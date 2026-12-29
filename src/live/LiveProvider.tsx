@@ -29,7 +29,7 @@ export interface LiveGuest {
   full_name: string;
   phone?: string;
   rsvp_status: string;
-  tableId?: string;
+  tableId?: string | null;
   dietary?: string;
   inviteSlug?: string;
 }
@@ -60,6 +60,8 @@ interface LiveDB {
   loading: boolean;
   error: string | null;
   assignTable: (guestId: string, tableId: string) => Promise<void>;
+  unassignTable: (guestId: string) => Promise<void>;
+  assignTables: (assignments: { guestId: string; tableId: string }[]) => Promise<void>;
   confirmRsvp: (guestId: string) => Promise<void>;
   advanceProvider: (providerId: string) => Promise<void>;
   createEvent: (name: string, eventDate: Date) => Promise<void>;
@@ -176,6 +178,14 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     await repo.assignGuestTable(database, guestId, tableId, await currentWriter());
   }, []);
 
+  const unassignTable = useCallback(async (guestId: string) => {
+    await repo.unassignGuestTable(database, guestId, await currentWriter());
+  }, []);
+
+  const assignTables = useCallback(async (assignments: { guestId: string; tableId: string }[]) => {
+    await repo.assignGuestTables(database, assignments, await currentWriter());
+  }, []);
+
   const confirmRsvp = useCallback(async (guestId: string) => {
     await repo.confirmGuestRsvp(database, guestId, await currentWriter());
   }, []);
@@ -284,6 +294,8 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       loading,
       error,
       assignTable,
+      unassignTable,
+      assignTables,
       confirmRsvp,
       advanceProvider,
       createEvent,
@@ -302,7 +314,7 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       setBudgetItemAmount,
       deleteRecord,
     }),
-    [eventId, events, guests, providers, gantt, budget, loading, error, assignTable, confirmRsvp, advanceProvider, createEvent, updateEvent, createGuest, importGuests, createProvider, createTimelineNode, updateGuest, rotateInvite, updateProvider, updateBudgetItem, updateTimelineNode, moveTimelineNode, createBudgetItem, setBudgetItemAmount, deleteRecord],
+    [eventId, events, guests, providers, gantt, budget, loading, error, assignTable, unassignTable, assignTables, confirmRsvp, advanceProvider, createEvent, updateEvent, createGuest, importGuests, createProvider, createTimelineNode, updateGuest, rotateInvite, updateProvider, updateBudgetItem, updateTimelineNode, moveTimelineNode, createBudgetItem, setBudgetItemAmount, deleteRecord],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

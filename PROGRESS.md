@@ -9090,3 +9090,88 @@ una segunda copia de cada invitado, y el organizador terminaba con 400 filas par
   nueva lista trae dieta o mesa distintas, no se aplican (no es un "merge").
 - **La comparación es por evento**: dos eventos distintos pueden tener el mismo
   invitado sin conflicto.
+
+## HITO 94 — El salón se acomoda desde el panel: plano, quitar de mesa y auto-acomodo: COMPLETADO
+
+### El agujero
+
+El acomodo de mesas existía a medias y no se podía usar. `src/seating/SeatingPlanV2.tsx`
+(y su antecesor `SeatingPlan.tsx`) no los renderizaba nadie: el organizador sólo
+podía tipear una etiqueta de mesa, invitado por invitado, en la lista de gestión.
+No había forma de ver la ocupación de un vistazo, de sacar a alguien de una mesa
+(`assignGuestTable` exige una mesa no vacía) ni de acomodar a 150 invitados sin
+repetir el tipeo 150 veces. La capacidad de cada mesa se declaraba en
+`tables.ts` pero no se usaba para nada, y el componente muerto además anidaba un
+`GestureHandlerRootView` dentro del `ScrollView` del dashboard (colapsa el alto) y
+recortaba la lista a 50 invitados en silencio.
+
+### Qué se agregó
+
+- `src/seating/plan.ts` (nuevo, sin React Native): `normalizeTableLabel`,
+  `buildSeatingPlan` (ocupación por mesa, sin mesa, sobrecupo, etiquetas libres
+  con capacidad desconocida) y `autoSeat` (acomodo determinista que **sólo**
+  sienta a quien no tiene mesa y nunca mueve a un invitado ya sentado), más
+  `seatingSummary`.
+- `src/db/repository.ts`: `unassignGuestTable` (deja `table_id = null`, la columna
+  remota es nullable) y `assignGuestTables` (valida todo, deduplica por invitado y
+  escribe en un solo `batch`; si un id no existe, no deja el salón a medio acomodar).
+- `src/db/models.ts`: `GuestModel.tableId` pasa a `string | null` (era
+  `string | undefined` aunque el pull ya traía `null` desde Postgres).
+- `src/live/LiveProvider.tsx` y `src/mocks/MockProvider.tsx`: `unassignTable` y
+  `assignTables` en ambos proveedores, para que el panel funcione igual en LIVE y
+  en modo demo.
+- `src/seating/SeatingPanel.tsx` (nuevo): chips de mesa con ocupación y aviso de
+  sobrecupo, mesa destino, tocar un invitado lo sienta ahí, "Quitar" lo saca,
+  "Acomodar automáticamente" aplica `autoSeat` en un batch y reporta cuántos
+  quedaron sin silla. Sin `GestureHandlerRootView`, sin recortes silenciosos
+  (muestra "Mostrando 120 de N"), con `accessibilityRole`/`accessibilityLabel`.
+- `app/(organizer)/dashboard.tsx`: sección MESAS montada en las dos ramas
+  (mock y live); `DashboardData` ahora lleva `tableId`, `assignTable`,
+  `unassignTable` y `assignTables`.
+- Se eliminaron `SeatingPlan.tsx` y `SeatingPlanV2.tsx` (código muerto que nadie
+  renderizaba; su lógica se reemplazó por `plan.ts` + `SeatingPanel.tsx`).
+
+### Decisiones
+
+- **La etiqueta de mesa sigue siendo libre** (`guests.table_id` no es FK): el
+  plano conoce la capacidad de M1/M2/M3 y muestra "capacidad desconocida" para
+  etiquetas que vengan de un CSV, en vez de inventar un número o esconderlas.
+- **El auto-acomodo no mueve a nadie**: reacomodar lo que el organizador ya
+  decidió sería destructivo y sorpresivo. Sólo llena sillas libres, en orden de
+  mesa y de invitado (determinista).
+- **Quien ya está sentado descuenta silla**: la primera versión de `autoSeat`
+  ignoraba a los sentados al calcular el lugar libre y sobrellenaba la mesa; lo
+  detectó el test antes de llegar a la UI.
+- **Una sola escritura** para el auto-acomodo: mismas razones que la carga masiva
+  (HITO 92), el sync empuja el conjunto como filas actualizadas.
+- **Sin gestos**: el MVP no arrastra; tocar es más robusto en listas largas y
+  evita el `GestureHandlerRootView` anidado que rompía el layout.
+
+### Pruebas (todas ejecutadas)
+
+- `__tests__/seating.test.ts` (**+14**): normalización de etiquetas; agrupación y
+  "sin mesa" (undefined/null/blanco); sobrecupo; etiquetas libres al final sin
+  capacidad; no duplica una mesa por espacios; `autoSeat` llena en orden y respeta
+  capacidad; no mueve sentados; **descuenta sillas ocupadas**; sin mesas deja a
+  todos sin silla; resumen singular/plural.
+- `__tests__/seating.wm.test.ts` (**+7**, WatermelonDB real): `unassignGuestTable`
+  pone `null` sin tocar nombre ni otros campos y registra `lastWriter`; es
+  idempotente; `assignGuestTables` acomoda varios en un batch (recorta la mesa);
+  gana la última asignación de un invitado repetido; lista vacía devuelve 0; mesa
+  en blanco se rechaza antes de escribir; un id inexistente no deja el salón a
+  medio acomodar.
+- Estado verde local: `test:logic` **1383** (antes 1369), `test:sync:wm` **120**
+  (antes 113), jest completo **94/1503** (antes 92/1482), `tsc --noEmit` OK.
+
+### Límites honestos
+
+- **No verificado en dispositivo/dev build**: typecheck + WatermelonDB real
+  (LokiJS). El layout del panel dentro del `ScrollView` no se vio en pantalla.
+- **Las mesas son etiquetas**: no hay tabla `tables`, ni formas/posiciones reales
+  en el plano, ni arrastre. `tables.ts` sólo aporta capacidad por etiqueta.
+- **El auto-acomodo no respeta afinidades** (parejas, familias): llena por orden
+  de lista. Tampoco reparte parejo: completa M1 antes de empezar M2.
+- **No se puede crear una mesa nueva desde el panel**: sólo se asignan etiquetas
+  ya presentes en los datos o en `DEFAULT_TABLES`.
+- La lista visible se corta en 120 filas; el auto-acomodo y el resumen sí
+  consideran a todos.

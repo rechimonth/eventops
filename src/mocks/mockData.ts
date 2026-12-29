@@ -3,7 +3,7 @@ import type { TNode } from '../logistics/gantt';
 // FASE 8: datos falsos para UI 100% desconectada del backend.
 // 15 invitados, 3 proveedores, 1 Gantt básico. Misma forma que Supabase.
 
-export interface MockGuest { id: string; full_name: string; phone: string; rsvp_status: 'pending' | 'confirmed' | 'declined'; dietary?: string; tableId?: string }
+export interface MockGuest { id: string; full_name: string; phone: string; rsvp_status: 'pending' | 'confirmed' | 'declined'; dietary?: string; tableId?: string | null }
 export interface MockProvider { id: string; category: string; name: string; status: string; qr_token: string; scheduled_at: number; duration_min: number }
 
 const NAMES: Array<[string, string, 'pending' | 'confirmed' | 'declined', string?]> = [
