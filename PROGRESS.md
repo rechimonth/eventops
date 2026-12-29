@@ -5,6 +5,78 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 98 — la cola de reintentos deja de perder cambios)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 respetado.** `node scripts/preflight-branch.mjs` → OK (HEAD = `origin/openhands/eventops-sync-hardening`
+  @ `9e7408a`, HITO 97). No se creó otra rama; `git status` sólo mostraba `.openhands/`.
+- **No se rehizo ningún hito.** Antes de tocar nada se leyó `PROGRESS.md` y se comparó el diagnóstico
+  del encargo contra el código real: los cuatro hitos del mandato (RLS por propietario, almacenamiento
+  local persistente, sync bidireccional y drenaje del retry queue) ya están implementados (HITOS 1–97).
+  La memoria inyectada seguía diciendo que EventOps era "stale pollution" de otro proyecto; se ignoró,
+  se verificó el remoto y se continuó desde la rama real.
+
+### Defecto real encontrado (sí, había uno)
+
+`src/sync/RetryQueue.ts` hace read-modify-write sobre una única clave de AsyncStorage: cada operación
+`load()` → mutar → `save()`. Dos operaciones que se cruzan leen la MISMA lista base y la segunda
+escritura pisa a la primera. Escenarios reales: el drenaje periódico (60 s) contra el "Reintentar"
+de la cuarentena, o dos fallos de push encolados casi a la vez. Resultado: **se pierde un cambio
+offline en silencio**, justo lo que la cola promete no perder.
+
+Reproducido con la `async-storage-mock` oficial, sin artificios: 3 de 4 casos fallaban antes del
+arreglo (dos encolados concurrentes → se perdía uno; encolado vs. drenaje → se borraba el recién
+encolado; requeue vs. encolado → se perdía el vivo).
+
+### Qué se agregó
+
+- `src/sync/RetryQueue.ts`: `serialize()` encadena toda mutación detrás de la anterior (`mutationTail`).
+  La cadena no se rompe si una operación falla: el error llega al llamador y la próxima sigue
+  disponible. Se envuelven `encolado`, `due`, `remove`, `reschedule`, `deadLetter`, `compactQueue`,
+  `requeueDeadLetters` y `discardDeadLetter`. Las lecturas de conteo (`pendingCount`, etc.) quedan
+  sin cerrojo: `setItem` reemplaza la cadena entera, no hay lectura a medias.
+- `__tests__/retryQueueConcurrency.test.ts` (**+4**): dos encolados concurrentes de filas distintas;
+  encolado concurrente con un drenaje; requeue de cuarentena concurrente con un encolado; un fallo
+  de escritura no deja la cola bloqueada.
+- `package.json`: el test nuevo entra a `test:logic` (si no, el CI no lo corre — la misma trampa
+  que el HITO 97 arregló para `verifyAll.test.ts`).
+
+### Verificación ejecutada (todo en esta sesión, nada inferido)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm ci --prefer-offline --legacy-peer-deps` | 1428 paquetes, exit 0 |
+| `npm run typecheck` (antes) | OK |
+| `npm run test:logic` (antes) | **1389 pasados** (80 suites) |
+| `npx jest __tests__/retryQueueConcurrency.test.ts` (antes del arreglo) | **3 de 4 fallan** (defecto reproducido) |
+| `npm run typecheck` (después) | exit 0 |
+| `npm run test:logic` (después) | **1393 pasados** (81 suites) |
+| `npm run test:sync:wm` | **120 pasados** (15 suites) |
+| `npm run verify:all` | **8/8 pasos ok**, exit 0 (preflight, typecheck, logic, lww, prune, sync:pg, sync:wm, rls:pg) |
+
+Detalle de `verify:all`: `lww` 28, `prune` 20, `sync:pg` 85, `rls:pg` **PASS** (clúster temporal
+propio, rol `rls_tester` no superusuario — no se elude RLS).
+
+**Mutation check** (romper, ver fallar, restaurar, `cmp`):
+- `serialize` reemplazado por un passthrough `return fn()` → 2 tests fallan (los de pérdida de cambios).
+- Restaurado con `cmp` idéntico y suite en verde otra vez.
+
+### Límites honestos
+
+- **No es producto nuevo**: el mandato ya estaba implementado (HITOS 1–97). Esta sesión arregla un
+  defecto de concurrencia real en la cola de reintentos y lo deja cubierto por tests.
+- La ventana de pérdida es real pero de baja probabilidad en uso normal (el drenaje está single-flighted
+  y el push encola secuencialmente); importa igual porque el mandato promete no perder cambios offline.
+- Sigue sin verificarse en dispositivo ni contra Supabase real / Mercado Pago (no hay en este sandbox).
+
+### Pendientes (sin cambios)
+
+- Aplicar `0003…0030` a un proyecto Supabase real y repetir allí `test:rls:pg` y `test:sync:pg`
+  (prohibido en este encargo).
+- Cierre exacto de la carrera de commit (cursor lógico), opcional.
+- La memoria del workspace no es versionable: si el arranque vuelve a inyectar la de `ops-tracker`,
+  hay que reescribirla antes de trabajar (ver AGENTS.md).
+
 ## Estado del entorno (ejecución HITO 97 — guarda de la matriz y cuarta recaída)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
