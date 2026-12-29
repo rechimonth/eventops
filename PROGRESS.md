@@ -1,9 +1,37 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-28
+Actualizado: 2026-12-29
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
+
+## Estado del entorno (ejecución HITO 95 — verificación, sin código nuevo)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **Incidente a medias evitado.** El clon arrancó en `main` @ `9687a8e` y esta
+  sesión rehizo el HITO 1 desde cero (migración `0003` propia + 52 tests en
+  jest) antes de mirar el remoto. El `git push` fue rechazado porque
+  `openhands/eventops-sync-hardening` ya estaba en HITO 94; ahí se detectó.
+  Ese trabajo duplicado quedó en la rama local `scratch/dup-hito1` y **no se
+  publicó**: habría pisado los HITOS 4–94. `scripts/preflight-branch.mjs` existe
+  justamente para esto y no se corrió primero.
+  **Regla para la próxima: `npm run preflight` antes de escribir una línea.**
+- Línea base verificada en esta ejecución (todo ejecutado, nada inferido):
+  - `npm ci` → 833 paquetes.
+  - `npm run test:rls:pg` → **PASS**. Clúster PostgreSQL 17 temporal creado con
+    `initdb`, rol `rls_tester` NO superusuario, `schema.sql` + migraciones
+    **0002..0030** aplicadas de cero y `rls_isolation.sql` completo.
+  - `npm run test:lww` → **28 passed**.
+  - `npm run test:prune` → **20 passed**.
+  - `npm run test:sync:pg` (dos usuarios, PGlite) → **85 passed**.
+  - `npm run test:logic` → **1383 passed** (79 suites).
+  - `npm run test:sync:wm` (WatermelonDB real) → **120 passed** (15 suites).
+  - `jest` completo → **94 suites / 1503 tests**, 0 fallos.
+  - `npm run typecheck` → OK.
+- Conclusión: los cuatro hitos del encargo (RLS por propietario, almacenamiento
+  local persistente, sync bidireccional y drenaje del retry queue) están
+  implementados y verdes. Lo que queda en "Pendientes" exige staging de
+  Supabase, un dispositivo real o Mercado Pago: no es ejecutable en este sandbox.
 
 ## Estado del entorno (ejecución HITO 93)
 
@@ -8854,7 +8882,8 @@ lista de gestión— seguía siendo irreversible:
 3. Una entrega real de Mercado Pago de punta a punta.
 4. (opcional) Cablear `/health/cron` a un monitor/alerting real.
 5. (opcional) Notificar al invitado cuando su enlace se rota (requiere canal).
-6. (opcional) Paginar la papelera de hijos si un evento supera 50 borrados.
+6. ~~(opcional) Paginar la papelera de hijos si un evento supera 50 borrados.~~
+   **Cerrado en el HITO 91** (keyset por tabla); la entrada estaba obsoleta.
 
 ## HITO 91 — La papelera de hijos pagina: más de 50 borrados por tabla ya son alcanzables: COMPLETADO
 
