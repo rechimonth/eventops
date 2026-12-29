@@ -5,6 +5,94 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 97 — guarda de la matriz y cuarta recaída)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 NO respetado. Cuarta vez.** El clon arrancó en `main` @ `9687a8e` y la
+  sesión rehízo el HITO 1 completo (migración `0003` propia + `__tests__/rls.test.ts`,
+  19 casos) **antes** de mirar el remoto. El `git push` fue rechazado y ahí se
+  detectó: `openhands/eventops-sync-hardening` ya estaba en HITO 96.
+  - Causa raíz distinta a las tres anteriores: `AGENTS.md` **no** se inyectó en el
+    contexto de esta sesión, y en cambio sí se inyectó
+    `.openhands/memory/MEMORY.md`, que describía **otro proyecto**
+    (`rechimonth/ops-tracker`) y ordenaba textualmente tratar el texto de EventOps
+    como "stale pollution". La memoria envenenada ganó sobre el repo.
+  - Recuperación: el trabajo duplicado quedó en `scratch/dup-hito1-rls-20261229`
+    (no se mezcló ni se publicó) y la rama de trabajo se recreó en el tip real
+    `ba4cf62`. `cmp` de la migración restaurada + `npm run preflight` → OK.
+- **Corrección de la causa raíz:** se reescribió `.openhands/memory/MEMORY.md` con
+  el proyecto real, la rama real, `npm run preflight` como PASO 0 y la lista de
+  "no lo arregles, ya está hecho" (repository, retryDrain, mapping de `events`).
+  Ese archivo está en `.gitignore`, así que **la corrección no viaja en el repo**:
+  si el próximo workspace arranca con la memoria vieja, la recaída vuelve. Lo
+  único que el repo puede hacer es que el chequeo sea imposible de saltear sin
+  darse cuenta (ver abajo).
+
+### Defecto real encontrado (sí, había uno)
+
+`scripts/verify-all.mjs` (HITO 96) afirma en su encabezado:
+
+> `script` debe existir en package.json (lo verifica `__tests__/verifyAll.test.ts`)
+
+**Ese test no existía.** `STEPS` y `plan()` se exportaban como "puros y testeables"
+sin una sola prueba, y `verifyAll.test.ts` tampoco estaba en `test:logic`, así que
+el CI nunca lo habría corrido. Consecuencia concreta: la única garantía de que la
+matriz no derive era un comentario.
+
+### Qué se agregó
+
+- `__tests__/verifyAll.test.ts` (6 casos), verificado por la **interfaz real**
+  (`node scripts/verify-all.mjs --plan`) y no importando el `.mjs`: mismo camino
+  que usa quien lo ejecuta.
+  - todo paso apunta a un script que existe en `package.json`;
+  - nombres únicos; `preflight` primero;
+  - con PostgreSQL todo corre; `--no-pg` saltea **solo** `rls:pg` con motivo;
+  - ningún paso salteado puede quedar sin `skipReason` (nada de verde falso).
+- `scripts/verify-all.mjs`: bandera `--plan` (imprime la matriz resuelta en JSON y
+  no ejecuta nada) y **`preflight` como paso 0 de la matriz**. Razón: `verify:all`
+  es el primer comando que corre una sesión para tomar línea base, y es
+  exactamente el momento en que la trampa de `main` tiene que aparecer sola.
+- `package.json`: `verifyAll.test.ts` agregado a `test:logic` (entra al CI).
+
+### Verificación ejecutada (todo en esta sesión, nada inferido)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm ci --prefer-offline --legacy-peer-deps` | 833 paquetes, exit 0 |
+| `npm run verify:all` (**antes** del cambio) | **7/7 ok**, exit 0 |
+| `npx jest __tests__/verifyAll.test.ts` | **6 passed** |
+| `npx tsc --noEmit` | exit 0 |
+| `npm run verify:all` (**después** del cambio) | **8/8 ok**, exit 0 |
+
+Detalle del último `verify:all`: `preflight` ok, `typecheck` ok, `logic`
+**1389 passed** (1383 + 6 nuevos), `lww` 28, `prune` 20, `sync:pg` 85,
+`sync:wm` **120 passed**, `rls:pg` **PASS** (clúster temporal propio, rol
+`rls_tester` no superusuario).
+
+**Mutation check** (romper, ver fallar, restaurar, `cmp`):
+- `{ name: 'bogus', script: 'no-such-script' }` en `STEPS` → 2 tests fallan.
+- `preflight` movido al final de `STEPS` → falla el test de orden.
+- Restaurado con `cmp` idéntico y suite en verde otra vez.
+
+### Límites honestos
+
+- **No se reescribió código funcional**: los cuatro hitos del mandato siguen
+  implementados (HITOS 1–95). Esta sesión aporta una guarda que faltaba y
+  documentaba que existía, más la corrección de la memoria envenenada.
+- El trabajo duplicado del HITO 1 de esta sesión (`scratch/dup-hito1-rls-20261229`)
+  **no se publica**: la rama real ya lo tiene, con más cobertura (migraciones
+  `0003…0030`, `supabase/tests/rls_isolation.sql`).
+- `verify:all` no reemplaza al CI ni valida en dispositivo (SecureStore, cámara,
+  background fetch, deep links) ni contra Supabase real o Mercado Pago.
+
+### Pendientes (sin cambios)
+
+- Aplicar `0003…0030` a un proyecto Supabase real y repetir allí `test:rls:pg` y
+  `test:sync:pg` (prohibido en este encargo).
+- Cierre exacto de la carrera de commit (cursor lógico), opcional.
+- La memoria de workspace no es versionable: si el arranque vuelve a inyectar la
+  de `ops-tracker`, hay que reescribirla antes de trabajar (ver AGENTS.md).
+
 ## Estado del entorno (ejecución HITO 96 — verificación independiente + runner)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).

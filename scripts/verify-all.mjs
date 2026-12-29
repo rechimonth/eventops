@@ -22,6 +22,9 @@ import { existsSync, readdirSync } from 'node:fs';
 // que levantan Postgres. `script` debe existir en package.json (lo verifica
 // __tests__/verifyAll.test.ts para que la lista no derive).
 export const STEPS = [
+  // PASO 0: el chequeo de rama va primero. Es el fallo que más caro salió en
+  // este repo (hitos reescritos sobre `main`, congelado en 9687a8e).
+  { name: 'preflight', script: 'preflight' },
   { name: 'typecheck', script: 'typecheck' },
   { name: 'logic', script: 'test:logic' },
   { name: 'lww', script: 'test:lww' },
@@ -67,6 +70,14 @@ function runStep(step) {
 function main() {
   const skipPg = process.argv.includes('--no-pg');
   const resolved = plan(STEPS, { pgAvailable: hasPostgres(), skipPg });
+
+  // `--plan` imprime la matriz resuelta y no ejecuta nada: lo usa
+  // __tests__/verifyAll.test.ts para verificar la lista sin correr 8 pasos.
+  if (process.argv.includes('--plan')) {
+    console.log(JSON.stringify(resolved.map(({ name, script, run, skipReason }) => ({ name, script, run, skipReason: skipReason ?? null }))));
+    return;
+  }
+
   const results = [];
 
   for (const step of resolved) {
