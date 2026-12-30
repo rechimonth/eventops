@@ -22,7 +22,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { pushPull } = require('../../.test-build/src/db/sync.js');
-const { splitRemoteRows } = require('../../.test-build/src/sync/mapping.js');
+const { splitRemoteRows, TABLE_COLUMNS, SYNC_TABLES } = require('../../.test-build/src/sync/mapping.js');
 const { classifySyncError } = require('../../.test-build/src/sync/syncErrors.js');
 const {
   pushRowsBatched,
@@ -151,6 +151,9 @@ await db.exec(readSql('supabase/migrations/0028_event_soft_delete_cascade.sql'))
 await db.exec(readSql('supabase/migrations/0029_event_restore_cascade.sql'));
 // HITO 90: restaurar una fila hija borrada por error.
 await db.exec(readSql('supabase/migrations/0030_child_restore.sql'));
+// HITO 100: `timeline_nodes` recupera su `created_at` (el push lo enviaba y
+// Postgres lo rechazaba con 42703).
+await db.exec(readSql('supabase/migrations/0031_timeline_created_at.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
@@ -1085,6 +1088,94 @@ const bSeesChild = await as('authenticated', B, () =>
 );
 ok(bSeesChild.length === 0, "HITO 90: B never sees A's restored child");
 
+// ---- HITO 100: el espejo local y el esquema remoto coinciden ---------------
+//
+// `localToRemote` arma el upsert recorriendo `TABLE_COLUMNS`. Una columna del
+// espejo que no exista en Postgres hace que TODO upsert de esa tabla sea
+// rechazado por esquema (42703), la fila vaya a cuarentena y la tabla no salga
+// nunca del dispositivo. Y una columna remota que falte en el espejo se pierde
+// en silencio al traerla. Esto se vigila columna por columna, en las dos
+// direcciones, contra el esquema real y no contra una foto del `schema.sql`.
+for (const table of SYNC_TABLES) {
+  const remoteCols = (
+    await rows(
+      `select column_name from information_schema.columns
+        where table_schema = 'public' and table_name = $1`,
+      [table],
+    )
+  ).map((r) => r.column_name);
+  const mirror = TABLE_COLUMNS[table];
+  const missingInDb = mirror.filter((c) => !remoteCols.includes(c));
+  const missingInMirror = remoteCols.filter((c) => !mirror.includes(c));
+  ok(
+    missingInDb.length === 0,
+    `${table}: every mirrored column exists remotely (missing: ${missingInDb.join(',') || 'none'})`,
+  );
+  ok(
+    missingInMirror.length === 0,
+    `${table}: every remote column is mirrored locally (missing: ${missingInMirror.join(',') || 'none'})`,
+  );
+}
+
+// ---- HITO 100: el cronograma viaja ----------------------------------------
+// `timeline_nodes` era la única tabla espejada sin `created_at` remoto: el push
+// mandaba la columna, Postgres la rechazaba y cada nodo del cronograma terminaba
+// en cuarentena. Se prueba el camino real (`localToRemote` dentro de `pushPull`),
+// no un payload a mano.
+const nodeA = randomUUID();
+const localNode = {
+  id: nodeA,
+  event_id: evA,
+  provider_id: null,
+  title: 'Montaje',
+  starts_at: ms(T1),
+  ends_at: ms(T2),
+  sort_order: 1,
+  is_deleted: false,
+  last_write_at: ms(T1),
+  last_writer: A,
+  created_at: ms(T1),
+  updated_at: ms(T1),
+};
+const pushNode = await (async () => {
+  try {
+    return await pushPull(pgClient(A), 'timeline_nodes', [localNode], { now: T1, writer: A });
+  } catch (error) {
+    return { error };
+  }
+})();
+ok(
+  !pushNode.error && pushNode.pushed === 1,
+  `A pushes a timeline node into its own event (${
+    pushNode.error?.code ?? pushNode.error?.message ?? `pushed ${pushNode.pushed}`
+  })`,
+);
+
+const storedNode = await rows(
+  'select event_id, created_at from public.timeline_nodes where id = $1',
+  [nodeA],
+);
+ok(
+  storedNode.length === 1 && storedNode[0].event_id === evA,
+  'timeline node persisted under event A',
+);
+ok(
+  storedNode[0] && new Date(storedNode[0].created_at).getTime() === ms(T1),
+  'the server keeps the creation time instead of dropping it',
+);
+
+const pullNodeA = await pushPull(pgClient(A), 'timeline_nodes', [], {});
+const pulledNode = pullNodeA.pulled.find((r) => r.id === nodeA);
+ok(
+  pulledNode && pulledNode.created_at === ms(T1),
+  `the pull brings the timeline node back with its created_at (${pulledNode?.created_at})`,
+);
+
+const pullNodeB = await pushPull(pgClient(B), 'timeline_nodes', [], {});
+ok(
+  !pullNodeB.pulled.some((r) => r.id === nodeA),
+  "B never pulls A's timeline node",
+);
 
 await db.close();
 

@@ -97,6 +97,7 @@ admin_psql "$DB_NAME" -f supabase/migrations/0027_payment_reconcile_cursor.sql >
 admin_psql "$DB_NAME" -f supabase/migrations/0028_event_soft_delete_cascade.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0029_event_restore_cascade.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0030_child_restore.sql >/dev/null
+admin_psql "$DB_NAME" -f supabase/migrations/0031_timeline_created_at.sql >/dev/null
 
 echo "[rls] cargando fixtures (2 inquilinos)"
 admin_psql "$DB_NAME" -f supabase/tests/seed.sql >/dev/null

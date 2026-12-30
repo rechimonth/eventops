@@ -274,6 +274,8 @@ await db.exec(readSql('supabase/migrations/0028_event_soft_delete_cascade.sql'))
 await db.exec(readSql('supabase/migrations/0029_event_restore_cascade.sql'));
 // HITO 90: restaurar una fila hija borrada por error (RPC INVOKER + RLS).
 await db.exec(readSql('supabase/migrations/0030_child_restore.sql'));
+// HITO 100: `timeline_nodes.created_at` (el push la enviaba y 42703 la rechazaba).
+await db.exec(readSql('supabase/migrations/0031_timeline_created_at.sql'));
 
 const legacyRates = Object.fromEntries(
   (
@@ -1235,10 +1237,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0028_event_soft_delete_cascade.sql'));
   await db.exec(readSql('supabase/migrations/0029_event_restore_cascade.sql'));
   await db.exec(readSql('supabase/migrations/0030_child_restore.sql'));
+  await db.exec(readSql('supabase/migrations/0031_timeline_created_at.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0030 can be applied twice (idempotent)');
+ok(idempotent, '0003..0031 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (

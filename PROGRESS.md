@@ -1,9 +1,102 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-29
+Actualizado: 2026-12-30
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
+
+## Estado del entorno (ejecución HITO 100 — el cronograma vuelve a viajar)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 respetado.** `node scripts/preflight-branch.mjs` → OK (HEAD = `origin/openhands/eventops-sync-hardening`
+  @ `030c341`, HITO 99). El clon arrancó en `main` (congelado en `9687a8e`) y **sin** `PROGRESS.md` ni
+  migración `0003`; se recuperó la rama real con `git fetch` + `git checkout -b` sobre ese tip. No se
+  creó una rama nueva; `git status` sólo mostraba `.openhands/`.
+- **Un hito, un defecto.** No se rehízo nada: los cuatro hitos del mandato siguen implementados
+  (HITOS 1–99). Esta sesión encuentra y arregla un desajuste de esquema que hacía que **el cronograma
+  completo no saliera nunca del dispositivo**.
+
+### Defecto real encontrado (no cosmético)
+
+`timeline_nodes` era la **única** de las siete tablas espejadas sin `created_at` en Postgres, aunque
+`src/sync/mapping.ts` (`TABLE_COLUMNS`), el esquema WatermelonDB (v6) y `TimelineNodeModel` la declaran
+desde el principio. `localToRemote` arma el upsert recorriendo `TABLE_COLUMNS`, así que **cada** fila
+de `timeline_nodes` viajaba con `created_at` y PostgREST la rechazaba:
+
+```
+code: 42703  error: column "created_at" does not exist
+hint: 'Perhaps you meant to reference the column "timeline_nodes.updated_at".'
+```
+
+`classifySyncError` la clasifica como fallo de esquema (no reintentable), así que la fila se descartaba
+del push y terminaba en la cola de cuarentena. Consecuencias, todas verificadas y no teóricas:
+
+1. **El cronograma no sincronizaba**: crear o editar un nodo en el dispositivo no llegaba nunca al
+   servidor ni a otro dispositivo, y el usuario sólo veía "pendientes" en la cuarentena.
+2. **El pull tampoco podía traerlo bien**: `created_at` es una columna de fecha obligatoria en
+   WatermelonDB; una fila remota sin esa columna dejaba el registro local incompleto.
+3. Pasó 99 hitos inadvertido porque **ningún test tocaba `timeline_nodes` contra el esquema real**:
+   las suites `.wm` usan mocks y los 85 casos de `sync_two_users.mjs` cubrían events, guests,
+   providers, budget_items, audit_logs y payments — nunca el cronograma.
+
+### Qué se agregó
+
+- `supabase/migrations/0031_timeline_created_at.sql` (nuevo, aditivo e idempotente): agrega
+  `created_at`, la rellena en las filas existentes con `coalesce(updated_at, starts_at, now())`
+  y recién entonces fija `default now()` + `not null` (la columna local es una fecha obligatoria;
+  una fila remota nula rompería la creación del registro al traerla).
+- `supabase/tests/sync_two_users.mjs` (**+19 aserciones**): (a) guarda de paridad **columna por
+  columna, en las dos direcciones**, de `TABLE_COLUMNS` contra `information_schema` de las siete
+  tablas — el desajuste se nombra solo (`missing: created_at`) en vez de aparecer como 42703 dentro
+  de un push; (b) el cronograma viaja de punta a punta por el camino real (`pushPull` →
+  `localToRemote` → upsert): A lo empuja, la fecha de creación sobrevive en el servidor, el pull la
+  devuelve como epoch ms y B nunca lo ve.
+- `supabase/tests/rls_isolation.mjs` y `scripts/test-rls.sh`: `0031` en las listas de aplicación y de
+  replay (lo exige `__tests__/migrationReplay.test.ts`; el mensaje ahora dice `0003..0031`).
+- **No se tocó `supabase/schema.sql`** a propósito: se probó agregando la columna ahí y el
+  **mutation check lo delató** — con la columna en la foto base, borrar la migración dejaba la suite
+  verde, o sea la guarda no probaba nada. La migración es el único camino por el que un despliegue
+  real recibe la columna, así que la prueba tiene que pasar por ahí.
+
+### Pruebas (todas ejecutadas en esta sesión)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` | exit 0 |
+| `npm run test:sync:pg` (**antes** del arreglo) | **2 `not ok`** + caída por 42703 (defecto reproducido) |
+| `npm run test:sync:pg` (**después**) | **104 pasados** (antes 85) |
+| `npm run test:rls` (PGlite, replay 0003..0031) | **290 pasados**, 0 fallos |
+| `npm run verify:all` (**después**, estado final) | **8/8 pasos ok**, exit 0 |
+| Aplicar `0031` dos veces en PostgreSQL 17 | 2ª pasada sólo `NOTICE: already exists` (idempotente) |
+| Backfill sobre una fila legada real | `created_at` = `updated_at` original (`2023-05-02 09:00:00+00`) |
+
+Detalle del último `verify:all`: `preflight` ok, `typecheck` ok, `logic` **1396**, `lww` 30,
+`prune` 22+20, `sync:pg` **104**, `sync:wm` 120, `rls:pg` **PASS** (clúster temporal propio,
+rol `rls_tester` no superusuario).
+
+**Mutation check** (romper, ver fallar, restaurar, `cmp`):
+- **M1**: la migración agrega `created_at_MUTANT` en vez de `created_at` → la suite muere con el
+  **mismo 42703** que sufría el usuario; restaurado con `cmp` idéntico.
+- **M2**: se quita `set not null` → la suite **sigue verde**. Se registra tal cual: el `not null`
+  es defensa en profundidad, no lo que las pruebas dependen; lo que las pruebas fijan es la columna
+  y su valor.
+
+### Límites honestos
+
+- **No verificado contra Supabase real** (prohibido en el encargo) ni en dispositivo.
+- La migración **debe aplicarse** en el despliegue: sin ella el push del cronograma sigue en 42703.
+  A diferencia de un fallo silencioso, ahora la guarda de paridad lo detecta antes de publicar.
+- El `created_at` de filas históricas es una **estimación** (`updated_at`, que para una fila que
+  nunca se editó es su momento de alta); no hay forma de recuperar la fecha real de creación.
+- Sigue sin verificarse en dispositivo ni contra Mercado Pago / staging (no hay en este sandbox).
+
+### Pendientes (sin cambios)
+
+- Aplicar `0003…0031` a un proyecto Supabase real y repetir allí `test:rls:pg` y `test:sync:pg`
+  (prohibido en este encargo).
+- Cierre exacto de la carrera de commit (cursor lógico), opcional.
+- La memoria del workspace no es versionable: `AGENTS.md` + `preflight` son la única guarda que
+  viaja en el repo (ver "PASO 0").
 
 ## Estado del entorno (ejecución HITO 99 — el RSVP público vuelve a pasar por `rsvp_by_slug`)
 
@@ -9566,3 +9659,112 @@ createApp"`) sólo comprobaba el payload del UPDATE, así que dio verde durante 
 - No se agregó reintento del lado del invitado: si el backend está caído sigue viendo el error que ya
   mostraba la pantalla pública (`rsvpClient`), no una confirmación falsa.
 - Queda abierto lo que exige staging/Mercado Pago (ver Pendientes del estado HITO 99).
+
+## HITO 100 — El cronograma vuelve a viajar (`timeline_nodes.created_at`): COMPLETADO
+
+### El agujero
+
+`timeline_nodes` era la única de las siete tablas espejadas sin `created_at` en Postgres.
+`schema.sql` la declaró sin esa columna y `0002`/`0004` agregaron `is_deleted`, `updated_at`,
+`last_write_at` y `last_writer` — pero nunca `created_at`. Del lado del cliente,
+`src/sync/mapping.ts` (`TABLE_COLUMNS`), `watermelonSchema.ts` (v6) y `TimelineNodeModel` la
+declaran desde el primer día.
+
+Como `localToRemote` construye el upsert recorriendo `TABLE_COLUMNS`, **toda** fila de
+`timeline_nodes` viajaba con `created_at` y PostgREST la rechazaba por esquema:
+
+```
+code: 42703
+error: column "created_at" does not exist
+hint: 'Perhaps you meant to reference the column "timeline_nodes.updated_at".'
+```
+
+`classifySyncError` lo trata como error no reintentable: la fila se saca del push y cae en la
+cuarentena. En la práctica **el cronograma no sincronizaba nunca**: se podía crear y editar en el
+dispositivo, la pantalla de sync mostraba "pendientes", y nada llegaba al servidor ni a otro
+dispositivo. El pull tampoco podía completar el registro local, porque `created_at` es una columna
+de fecha **obligatoria** en WatermelonDB.
+
+Sobrevivió 99 hitos porque el cronograma era el único tipo de registro que **ningún test mandaba al
+esquema real**: las suites `.wm` trabajan con mocks, y los 85 casos de `sync_two_users.mjs` cubrían
+`events`, `guests`, `providers`, `budget_items`, `audit_logs` y `payments`.
+
+### Reproducción (antes del arreglo)
+
+```
+not ok - timeline_nodes: every mirrored column exists remotely (missing: created_at)
+not ok - A pushes a timeline node into its own event (42703)
+error: column "created_at" does not exist
+```
+
+### Qué se cambió
+
+- `supabase/migrations/0031_timeline_created_at.sql` (nuevo): `add column if not exists created_at
+  timestamptz` → backfill `coalesce(updated_at, starts_at, now())` → `set default now()` →
+  `set not null`. Aditivo, idempotente y sin tocar migraciones aplicadas.
+- `supabase/tests/sync_two_users.mjs` (**+19 aserciones**):
+  - guarda de paridad de columnas, **las dos direcciones**, `TABLE_COLUMNS` vs `information_schema`
+    para las siete tablas (14 aserciones). Es la guarda que faltaba: nombra la columna que sobra o
+    falta en vez de dejar que el defecto aparezca como 42703 dentro de un push.
+  - el cronograma viaja de punta a punta por el camino real (`pushPull` → `localToRemote` → upsert):
+    A lo empuja, el servidor conserva la fecha de creación, el pull la devuelve como epoch ms y B no
+    lo ve (5 aserciones).
+- `supabase/tests/rls_isolation.mjs` + `scripts/test-rls.sh`: `0031` en las listas de aplicación y de
+  replay (`migrationReplay.test.ts` exige que todo runner la aplique, y que `rls_isolation` la
+  replaye para probar idempotencia). El mensaje pasó a `0003..0031`.
+
+### Decisiones
+
+- **Migración nueva, no edición de `schema.sql`.** Un despliegue existente sólo recibe cambios por
+  migraciones. Se probó además agregar la columna a `schema.sql` y el mutation check lo delató: con
+  la columna en la foto base, la suite quedaba verde aunque la migración no existiera — la guarda
+  habría sido decorativa. Por eso `schema.sql` queda intacto.
+- **`not null`, a diferencia de las tablas hermanas.** `created_at` local es fecha obligatoria; una
+  fila remota nula rompería la creación del registro en el pull. El backfill corre antes, así que
+  ninguna fila existente queda sin valor.
+- **El backfill usa `updated_at`**, no `now()`: para una fila que nunca se editó, `updated_at` es su
+  momento de alta (el trigger de `0006` lo fija al insertar). Es la mejor estimación disponible; la
+  fecha real de creación de filas viejas es irrecuperable.
+- **La guarda es de esquema, no de payload.** Se compara contra `information_schema` del esquema real
+  construido con `schema.sql` + todas las migraciones, no contra una lista escrita a mano que también
+  podría quedar desactualizada.
+
+### Pruebas (todas ejecutadas en esta sesión)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` | exit 0 |
+| `npm run test:sync:pg` (**antes**) | 2 `not ok` + caída por 42703 |
+| `npm run test:sync:pg` (**después**) | **104 pasados**, 0 fallos (antes 85) |
+| `npm run test:rls` (PGlite, replay 0003..0031) | **290 pasados**, 0 fallos |
+| `npm run verify:all` (**estado final**) | **8/8 pasos ok**, exit 0 |
+| `0031` aplicada dos veces (PostgreSQL 17) | idempotente (`NOTICE: already exists`) |
+| Backfill sobre fila legada real | `created_at` = `updated_at` original (`2023-05-02 09:00:00+00`) |
+
+`verify:all` final: `preflight` ok, `typecheck` ok, `logic` **1396**, `lww` 30, `prune` 22+20,
+`sync:pg` **104**, `sync:wm` 120, `rls:pg` **PASS** (clúster temporal propio, rol `rls_tester`
+no superusuario — RLS se ejerce, no se elude).
+
+**Mutation check** (romper, ver fallar, restaurar, `cmp`):
+- **M1** — la migración agrega `created_at_MUTANT`: la suite muere con el **mismo 42703** que sufría el
+  usuario. Restaurado con `cmp` idéntico.
+- **M2** — se quita `set not null`: la suite **sigue verde**. Registrado tal cual, sin maquillaje: el
+  `not null` es defensa en profundidad, no lo que las pruebas fijan (fijan la columna y su valor).
+
+### Límites honestos
+
+- **No verificado contra Supabase real** (prohibido en el encargo) ni en dispositivo/dev build.
+- La migración **tiene que aplicarse** en el despliegue; sin ella el push del cronograma sigue en
+  42703. Lo que cambia es que ahora la guarda de paridad lo detecta antes de publicar.
+- La guarda cubre **columnas**, no tipos ni constraints: un `timestamptz` remoto contra un `text`
+  local seguiría pasando la paridad.
+- El `created_at` de las filas históricas es una estimación (`updated_at`), no la fecha real.
+- Sigue sin probarse en dispositivo ni contra Mercado Pago / staging.
+
+### Pendientes (actualizados)
+
+- Aplicar `0003…0031` a un proyecto Supabase real y repetir allí `test:rls:pg` y `test:sync:pg`
+  (prohibido en este encargo).
+- Cierre exacto de la carrera de commit (cursor lógico), opcional.
+- Extender la guarda de paridad a **tipos** de columna (`timestamp` local vs `timestamptz` remoto),
+  no sólo nombres: hoy un cambio de tipo pasaría inadvertido igual que pasó `created_at`.
