@@ -335,6 +335,29 @@ async function deniedTo(role) {
 ok(await deniedTo('anon'), 'anon cannot execute rsvp_by_slug');
 ok(await deniedTo('authenticated'), 'authenticated cannot execute rsvp_by_slug');
 
+// HITO 99: el endpoint público dejó de llamar a esta función durante el
+// refactor a `createApp` y volvió a hacer un UPDATE directo con el reloj del
+// servidor. Con el reloj del cliente adelantado ese UPDATE lo descarta el
+// trigger LWW (0 filas) y el endpoint respondía 404: el RSVP se perdía en
+// silencio. Queda constancia de por qué el endpoint usa la función.
+const directUpdate = await as('service_role', null, () =>
+  db.query(
+    `update public.guests
+        set rsvp_status = 'declined', last_write_at = clock_timestamp()
+      where invite_slug = $1 and is_deleted = false
+      returning id`,
+    [slug],
+  ),
+);
+ok(
+  directUpdate.rows.length === 0,
+  'HITO 99: a direct UPDATE with the server clock loses to a future client clock (0 rows)',
+);
+ok(
+  (await guestRow(gR)).rsvp_status === 'pending',
+  'HITO 99: the discarded UPDATE leaves the RSVP pending (the old endpoint answered 404)',
+);
+
 const applied = await as('service_role', null, async () => Number((await callRsvp(slug, 'confirmed', 'vegano')).rows[0].n));
 const afterRsvp = await guestRow(gR);
 ok(applied === 1, 'rsvp_by_slug updates the guest matched by slug');

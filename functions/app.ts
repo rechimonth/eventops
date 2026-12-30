@@ -476,22 +476,23 @@ export function createApp(deps: AppDeps): express.Express {
     }
     try {
       const sb = createServiceClient();
-      // HITO 63: `dietary` solo se escribe si viene como string. El cliente
-      // público lo omite cuando el invitado no escribió nada; pisarlo con ''
-      // borraba una dieta que el invitado ya había dejado en un RSVP anterior.
-      const patch: Record<string, unknown> = {
-        rsvp_status: status ?? 'confirmed',
-        last_write_at: new Date().toISOString(),
-      };
-      if (typeof dietary === 'string') patch.dietary = dietary.slice(0, 200);
-      const { data, error } = await sb
-        .from('guests')
-        .update(patch)
-        .eq('invite_slug', slug)
-        .eq('is_deleted', false)
-        .select('id');
+      // La escritura pública pasa por `rsvp_by_slug` (0012), no por un UPDATE
+      // directo: la función adelanta `last_write_at` por encima del reloj del
+      // cliente (un teléfono adelantado hacía que el trigger LWW de 0011
+      // descartara el RSVP y el invitado recibiera un 404), marca
+      // `last_writer = 'public:rsvp'` y no resucita invitados ni eventos
+      // borrados. `p_dietary: null` conserva la dieta guardada (HITO 63).
+      const { data, error } = await sb.rpc('rsvp_by_slug', {
+        p_slug: slug,
+        p_status: status ?? 'confirmed',
+        p_dietary: typeof dietary === 'string' ? dietary : null,
+      });
       if (error) throw error;
-      if (!data?.length) return void res.status(404).json({ ok: false });
+      const updated = typeof data === 'number' ? data : Number(data ?? 0);
+      // Una respuesta que no es un contador no se interpreta como "no existe":
+      // decirle al invitado que su enlace no sirve sería mentir.
+      if (!Number.isFinite(updated)) throw new Error('RSVP_RESPONSE_INVALID');
+      if (updated === 0) return void res.status(404).json({ ok: false });
       res.json({ ok: true });
     } catch {
       res.status(500).json({ ok: false });

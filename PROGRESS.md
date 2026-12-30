@@ -5,6 +5,82 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 99 — el RSVP público vuelve a pasar por `rsvp_by_slug`)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 respetado.** `node scripts/preflight-branch.mjs` → OK (HEAD = `origin/openhands/eventops-sync-hardening`
+  @ `1d4b556`, HITO 98). El clon arrancó en `main` (congelado en `9687a8e`); se recuperó la rama real
+  con `git fetch origin openhands/eventops-sync-hardening` y `git checkout -b` sobre ese tip. No se creó
+  una rama nueva; `git status` sólo mostraba `.openhands/`.
+- **Un hito, un defecto.** No se rehízo nada: los cuatro hitos del mandato siguen implementados
+  (HITOS 1–98). Esta sesión arregla una regresión introducida por el refactor del HITO 47 y la deja
+  cubierta por tests que miran la costura real, no el payload del UPDATE.
+
+### Defecto real encontrado (regresión, no código faltante)
+
+El commit `606a44b` (HITO 47, "extrae las rutas a `functions/app.ts`") reescribió `POST /rsvp` como un
+`UPDATE` directo sobre `guests` y **perdió la RPC `rsvp_by_slug`** que el HITO 29 había creado
+(migración `0012`). Los "tests de regresión del refactor" miraban el payload del `UPDATE`, así que
+fijaron el retroceso en lugar de detectarlo.
+
+Consecuencias reales, no cosméticas:
+
+1. **Un RSVP se pierde en silencio.** Si la fila del invitado tiene `last_write_at` adelantado respecto
+   del reloj del servidor (un teléfono con la fecha mal), el trigger LWW de `0011` descarta el `UPDATE`
+   del backend, el endpoint responde **404** y la confirmación nunca se guarda. Reproducido en PGlite:
+   0 filas afectadas y `rsvp_status` sigue en `pending`.
+2. `last_writer` deja de valer `'public:rsvp'`: la UI no puede distinguir una confirmación pública de
+   una edición local, y se pierde la atribución que el HITO 29 declaró.
+3. El `UPDATE` directo no aplica la guarda de `0012` sobre invitados de eventos borrados.
+
+### Qué se cambió
+
+- `functions/app.ts`: `POST /rsvp` llama a `sb.rpc('rsvp_by_slug', { p_slug, p_status, p_dietary })`.
+  `p_dietary: null` cuando el cliente no manda texto (conserva la dieta guardada, HITO 63); `0` filas →
+  404; error de la RPC → 500; una respuesta que no es un contador → 500 (no se finge 404, que le diría
+  al invitado que su enlace no existe).
+- `__tests__/serverAuth.test.ts`: los 4 tests de `/rsvp` del refactor se reemplazan por 7 que fijan la
+  costura real: la RPC se llama con los argumentos exactos, **no hay ninguna escritura a tabla**
+  (`from()`/`update()` vacíos), y se cubren 400 (slug), 404 (0 filas), 500 (error) y 500 (respuesta
+  inválida).
+- `supabase/tests/lww_conflict.mjs` (**+2**): evidencia de la pérdida silenciosa — un `UPDATE` directo
+  con reloj del servidor contra una fila con reloj futuro afecta 0 filas y deja el RSVP en `pending`.
+
+### Verificación ejecutada (todo en esta sesión, nada inferido)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm ci --prefer-offline --legacy-peer-deps` | exit 0 |
+| `npm run verify:all` (**antes** del cambio) | **7 ok + 1 skip** (`rls:pg` sin `initdb`), exit 0 |
+| `npx tsc --noEmit` (después) | exit 0 |
+| `npx jest __tests__/serverAuth.test.ts __tests__/rateLimit.test.ts` | **33 pasados** |
+| `npm run test:lww` | **30 pasados** (antes 28) |
+| `npm run verify:all` (**después**) | **8/8 pasos ok**, exit 0 |
+
+Detalle del último `verify:all`: `preflight` ok, `typecheck` ok, `logic` **1396** (antes 1393),
+`lww` **30**, `prune` **21**, `sync:pg` **85**, `sync:wm` **120**, `rls:pg` **PASS** (clúster temporal
+propio, rol `rls_tester` no superusuario). Se instaló PostgreSQL 17 en el sandbox para que el paso de
+RLS no quedara salteado.
+
+**Mutation check** (romper, ver fallar, restaurar, `cmp`): restaurado el `UPDATE` directo en
+`functions/app.ts` → **5 de los 7** tests de `/rsvp` fallan; arreglo restaurado con `cmp` idéntico y la
+suite vuelve a verde.
+
+### Límites honestos
+
+- **No verificado contra Supabase real** (prohibido en el encargo) ni en dispositivo.
+- El endpoint ahora **depende de que `0012` esté aplicada**. Si un despliegue no la tiene, todos los
+  RSVP responden 500 (falla visible y ruidosa) en vez de perderse en silencio; la migración ya estaba
+  en la lista de replay de los tests de RLS/LWW, así que el esquema esperado la incluye.
+- El reloj del cliente sigue siendo el reloj LWW: la función lo adelanta 1 ms por RSVP, no lo ignora;
+  una edición posterior con reloj mayor sigue ganando (comportamiento buscado).
+
+### Pendientes (sin cambios)
+
+- Aplicar `0003…0030` a un proyecto Supabase real y repetir allí `test:rls:pg` y `test:sync:pg`
+  (prohibido en este encargo).
+- Cierre exacto de la carrera de commit (cursor lógico), opcional.
+
 ## Estado del entorno (ejecución HITO 98 — la cola de reintentos deja de perder cambios)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -9451,3 +9527,42 @@ Windows y no corre las suites, sólo `tsc`).
   dispositivo. Sigue siendo typecheck + suites en Node/PostgreSQL.
 - **Sigue pendiente lo que exige staging/dispositivo/Mercado Pago** (ver
   "Pendientes" del HITO 95): no es ejecutable en este sandbox.
+
+## HITO 99 — El RSVP público vuelve a pasar por `rsvp_by_slug` (fin de la regresión del HITO 47): COMPLETADO
+
+### El agujero
+
+El refactor `606a44b` movió las rutas a `functions/app.ts` y, al reescribirlas, cambió `POST /rsvp`
+de la RPC `rsvp_by_slug` (0012) a un `UPDATE` directo con `last_write_at = now()`. Es exactamente el
+código que el HITO 29 había reemplazado: con el reloj del invitado adelantado, el trigger LWW descarta
+la escritura y el endpoint responde 404. El test que debía protegerlo (`"regresiones del refactor a
+createApp"`) sólo comprobaba el payload del UPDATE, así que dio verde durante 52 hitos.
+
+### Por qué importa
+
+- Confirmar o rechazar es la acción central del invitado: un 404 silencioso es pérdida de datos del
+  usuario final, no un detalle de atribución.
+- `last_writer = 'public:rsvp'` permite que la UI y la auditoría distingan el canal público; sin él,
+  una confirmación por enlace se ve igual que una edición local.
+- La guarda "no tocar invitados de eventos borrados" vive en la función; el UPDATE directo la salteaba.
+
+### Cambios
+
+- `functions/app.ts` (mínimo, sin tocar el resto del backend): la ruta valida slug/estado igual que
+  antes y delega en `rsvp_by_slug`; mapea `0 → 404`, error o respuesta no numérica `→ 500`.
+- `__tests__/serverAuth.test.ts`: 7 tests de contrato del endpoint (RPC + args exactos, cero escrituras
+  a tabla, 400/404/500/500, `p_dietary` null vs texto).
+- `supabase/tests/lww_conflict.mjs` (**+2**): la prueba de que el camino viejo pierde contra el reloj
+  del cliente, para que no vuelva a parecer "una forma más de escribir lo mismo".
+
+### Estado verde
+
+`verify:all` 8/8: `logic` 1396, `lww` 30, `prune` 21, `sync:pg` 85, `sync:wm` 120, `rls:pg` PASS,
+`typecheck` limpio, `preflight` OK.
+
+### Límites honestos
+
+- Sin staging ni dispositivo: no se verificó contra un Supabase real ni con la app instalada.
+- No se agregó reintento del lado del invitado: si el backend está caído sigue viendo el error que ya
+  mostraba la pantalla pública (`rsvpClient`), no una confirmación falsa.
+- Queda abierto lo que exige staging/Mercado Pago (ver Pendientes del estado HITO 99).

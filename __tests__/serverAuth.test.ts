@@ -58,6 +58,8 @@ function fakeUserClient(opts: {
 function fakeServiceClient(opts: {
   rsvpResult?: { data: unknown; error: unknown };
   invitationRpc?: { data: unknown; error: unknown };
+  /** Respuesta de `rsvp_by_slug`; por defecto 1 fila actualizada. */
+  rsvpRpc?: { data: unknown; error: unknown };
 }): FakeServiceClient {
   const used: string[] = [];
   const rpcCalls: { fn: string; args: unknown }[] = [];
@@ -68,6 +70,7 @@ function fakeServiceClient(opts: {
     updates,
     rpc: async (fn: string, args?: Record<string, unknown>) => {
       rpcCalls.push({ fn, args });
+      if (fn === 'rsvp_by_slug') return opts.rsvpRpc ?? { data: 1, error: null };
       return opts.invitationRpc ?? { data: null, error: { message: 'not used in these tests' } };
     },
     from(table: string) {
@@ -101,6 +104,7 @@ async function withServer(
     guestsError?: unknown;
     rsvpResult?: { data: unknown; error: unknown };
     invitationRpc?: { data: unknown; error: unknown };
+    rsvpRpc?: { data: unknown; error: unknown };
   },
   fn: (h: Harness) => Promise<void>,
 ): Promise<void> {
@@ -113,6 +117,7 @@ async function withServer(
   const serviceClient = fakeServiceClient({
     rsvpResult: opts.rsvpResult ?? { data: [], error: null },
     invitationRpc: opts.invitationRpc,
+    rsvpRpc: opts.rsvpRpc,
   });
   let serviceCreations = 0;
   let userCreations = 0;
@@ -298,14 +303,30 @@ describe('regresiones del refactor a createApp', () => {
     });
   });
 
-  it('/rsvp público usa el cliente service_role acotado al slug', async () => {
-    await withServer({ rsvpResult: { data: [{ id: 'g1' }], error: null } }, async (h) => {
+  // HITO 99: el refactor a `createApp` (HITO 47) reescribió `POST /rsvp` como
+  // un UPDATE directo sobre `guests` y perdió la RPC `rsvp_by_slug` (0012).
+  // Los tests de entonces sólo miraban el payload del UPDATE, así que el
+  // retroceso pasó desapercibido: sin la función, un invitado con el reloj
+  // adelantado volvía a recibir 404 y perdía su confirmación, y `last_writer`
+  // dejaba de marcar el origen público. Estos tests fijan la costura real.
+  it('/rsvp escribe por la RPC `rsvp_by_slug`, no con un UPDATE de tabla', async () => {
+    await withServer({}, async (h) => {
       const res = await post(h.port, '/rsvp', { slug: 'abcdefgh1234', status: 'confirmed' });
+
       expect(res.status).toBe(200);
       expect(res.json).toEqual({ ok: true });
       expect(h.serviceCreations()).toBe(1);
-      expect(h.serviceClient.used).toEqual(['guests']);
       expect(h.userCreations()).toBe(0);
+      expect(h.serviceClient.rpcCalls).toEqual([
+        {
+          fn: 'rsvp_by_slug',
+          args: { p_slug: 'abcdefgh1234', p_status: 'confirmed', p_dietary: null },
+        },
+      ]);
+      // Un UPDATE directo saltearía el reloj monotónico, `last_writer` y la
+      // guarda de eventos borrados de 0012, y es exactamente lo que regresionó.
+      expect(h.serviceClient.used).toEqual([]);
+      expect(h.serviceClient.updates).toEqual([]);
     });
   });
 
@@ -318,29 +339,49 @@ describe('regresiones del refactor a createApp', () => {
   });
 
   // HITO 63: la pantalla pública omite `dietary` cuando el invitado no escribe
-  // nada. Antes el backend lo convertía en '' y borraba la dieta que el invitado
-  // ya había dejado en un RSVP anterior.
-  it('/rsvp sin dieta conserva la dieta guardada (no la pisa con vacío)', async () => {
-    await withServer({ rsvpResult: { data: [{ id: 'g1' }], error: null } }, async (h) => {
+  // nada. `p_dietary: null` conserva la dieta que el invitado ya había dejado;
+  // mandar '' la borraba.
+  it('/rsvp sin dieta manda `p_dietary: null` (no pisa la dieta guardada)', async () => {
+    await withServer({}, async (h) => {
       const res = await post(h.port, '/rsvp', { slug: 'abcdefgh1234', status: 'confirmed' });
 
       expect(res.status).toBe(200);
-      expect(h.serviceClient.updates).toHaveLength(1);
-      const { table, payload } = h.serviceClient.updates[0];
-      expect(table).toBe('guests');
-      expect('dietary' in payload).toBe(false);
-      expect(payload.rsvp_status).toBe('confirmed');
-      expect(typeof payload.last_write_at).toBe('string');
+      expect(h.serviceClient.rpcCalls).toHaveLength(1);
+      expect((h.serviceClient.rpcCalls[0].args as Record<string, unknown>).p_dietary).toBeNull();
     });
   });
 
-  it('/rsvp con dieta la escribe; un tipo raro se ignora', async () => {
-    await withServer({ rsvpResult: { data: [{ id: 'g1' }], error: null } }, async (h) => {
+  it('/rsvp con dieta la manda; un tipo raro se descarta', async () => {
+    await withServer({}, async (h) => {
       await post(h.port, '/rsvp', { slug: 'abcdefgh1234', status: 'declined', dietary: 'celíaco' });
       await post(h.port, '/rsvp', { slug: 'abcdefgh1234', status: 'declined', dietary: 42 });
 
-      expect(h.serviceClient.updates.map((u) => u.payload.dietary)).toEqual(['celíaco', undefined]);
-      expect(h.serviceClient.updates.every((u) => u.payload.rsvp_status === 'declined')).toBe(true);
+      const args = h.serviceClient.rpcCalls.map((c) => c.args as Record<string, unknown>);
+      expect(args.map((a) => a.p_dietary)).toEqual(['celíaco', null]);
+      expect(args.map((a) => a.p_status)).toEqual(['declined', 'declined']);
+    });
+  });
+
+  it('/rsvp devuelve 404 cuando la RPC no actualiza ninguna fila', async () => {
+    await withServer({ rsvpRpc: { data: 0, error: null } }, async (h) => {
+      const res = await post(h.port, '/rsvp', { slug: 'abcdefgh1234', status: 'confirmed' });
+      expect(res.status).toBe(404);
+      expect(res.json).toEqual({ ok: false });
+    });
+  });
+
+  it('/rsvp devuelve 500 si la RPC falla (no finge 404)', async () => {
+    await withServer({ rsvpRpc: { data: null, error: { message: 'rpc down' } } }, async (h) => {
+      const res = await post(h.port, '/rsvp', { slug: 'abcdefgh1234', status: 'confirmed' });
+      expect(res.status).toBe(500);
+      expect(res.json).toEqual({ ok: false });
+    });
+  });
+
+  it('/rsvp no interpreta una respuesta sin contador como "no existe"', async () => {
+    await withServer({ rsvpRpc: { data: { updated: 1 }, error: null } }, async (h) => {
+      const res = await post(h.port, '/rsvp', { slug: 'abcdefgh1234', status: 'confirmed' });
+      expect(res.status).toBe(500);
     });
   });
 });
