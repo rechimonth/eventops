@@ -157,6 +157,9 @@ await db.exec(readSql('supabase/migrations/0030_child_restore.sql'));
 // HITO 100: `timeline_nodes` recupera su `created_at` (el push lo enviaba y
 // Postgres lo rechazaba con 42703).
 await db.exec(readSql('supabase/migrations/0031_timeline_created_at.sql'));
+// HITO 102: las fechas obligatorias (created_at / updated_at del cursor) dejan
+// de admitir NULL.
+await db.exec(readSql('supabase/migrations/0032_required_timestamps_not_null.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
@@ -1124,14 +1127,42 @@ const remoteKindOf = (column) => {
   if (JSON_COLUMNS.has(column)) return 'json';
   return 'string';
 };
+
+// HITO 102: `data_type = 'numeric'` no dice cuántos dígitos ni decimales guarda
+// la columna. Un `tax_rate` con escala < 4 redondea 0.105 → 0.11 (exactamente el
+// defecto que 0018 corrigió: 10,5% cobrado como 11%); un `amount` con escala < 2
+// pierde centavos en silencio. El dinero no tolera el redondeo que un `data_type`
+// genérico deja pasar, así que se vigila precisión/escala con un mínimo.
+// `payments.amount` es una vista sobre el libro mayor: information_schema
+// también reporta su precisión, así que entra en la misma guarda.
+const MONEY_MINIMUM = {
+  amount: { precision: 12, scale: 2 },
+  tax_rate: { precision: 5, scale: 4 },
+};
+
+// Columnas que el pull exige NO nulas: la identidad y las fechas obligatorias de
+// todo modelo local. `last_write_at` queda fuera (0011: NULL = epoch, a
+// propósito) y `audit_logs.created_at` también (pull-only; mapping.ts compensa).
+// `payments` no se afirma: su nulabilidad es del libro mayor, no del espejo.
+const REQUIRED_NOT_NULL = {
+  events: ['id', 'created_at', 'updated_at', 'is_deleted'],
+  guests: ['id', 'created_at', 'updated_at', 'is_deleted'],
+  providers: ['id', 'created_at', 'updated_at', 'is_deleted'],
+  budget_items: ['id', 'created_at', 'updated_at', 'is_deleted'],
+  timeline_nodes: ['id', 'created_at', 'updated_at', 'is_deleted'],
+  audit_logs: ['id', 'updated_at'],
+};
+
 for (const table of SYNC_TABLES) {
   const remote = await rows(
-    `select column_name, data_type from information_schema.columns
+    `select column_name, data_type, numeric_precision, numeric_scale, is_nullable
+       from information_schema.columns
       where table_schema = 'public' and table_name = $1`,
     [table],
   );
   const remoteCols = remote.map((r) => r.column_name);
   const remoteType = new Map(remote.map((r) => [r.column_name, r.data_type]));
+  const remoteMeta = new Map(remote.map((r) => [r.column_name, r]));
   const mirror = TABLE_COLUMNS[table];
   const missingInDb = mirror.filter((c) => !remoteCols.includes(c));
   const missingInMirror = remoteCols.filter((c) => !mirror.includes(c));
@@ -1156,6 +1187,36 @@ for (const table of SYNC_TABLES) {
   ok(
     typeMismatches.length === 0,
     `${table}: every mirrored column has the expected remote type (${typeMismatches.join(', ') || 'ok'})`,
+  );
+  // HITO 102: el dinero conserva suficientes dígitos y decimales.
+  const precisionMismatches = Object.entries(MONEY_MINIMUM)
+    .filter(([c]) => mirror.includes(c) && remoteMeta.has(c))
+    .map(([c, min]) => {
+      const meta = remoteMeta.get(c);
+      const precision = Number(meta.numeric_precision);
+      const scale = Number(meta.numeric_scale);
+      const enough =
+        Number.isInteger(precision) &&
+        Number.isInteger(scale) &&
+        precision >= min.precision &&
+        scale >= min.scale;
+      return enough
+        ? null
+        : `${c}=numeric(${meta.numeric_precision ?? '?'},${meta.numeric_scale ?? '?'}) (want >= numeric(${min.precision},${min.scale}))`;
+    })
+    .filter(Boolean);
+  ok(
+    precisionMismatches.length === 0,
+    `${table}: money columns keep enough precision/scale (${precisionMismatches.join(', ') || 'ok'})`,
+  );
+  // HITO 102: las fechas obligatorias no admiten NULL.
+  const nullableRequired = (REQUIRED_NOT_NULL[table] ?? []).filter((c) => {
+    const meta = remoteMeta.get(c);
+    return meta ? meta.is_nullable !== 'NO' : false;
+  });
+  ok(
+    nullableRequired.length === 0,
+    `${table}: required columns are NOT NULL (nullable: ${nullableRequired.join(',') || 'none'})`,
   );
 }
 
@@ -1217,6 +1278,58 @@ const pullNodeB = await pushPull(pgClient(B), 'timeline_nodes', [], {});
 ok(
   !pullNodeB.pulled.some((r) => r.id === nodeA),
   "B never pulls A's timeline node",
+);
+
+// ---- HITO 102: el dinero sobrevive el viaje sin redondeo ------------------
+// Prueba de comportamiento, no de catálogo: empuja el mayor monto que
+// numeric(12,2) admite y un IVA de 10,5% (el caso exacto que 0018 corrigió),
+// por el camino real (`pushPull` → `localToRemote` → upsert), y exige que el
+// servidor devuelva los mismos valores. Si la escala bajara, `0.105` volvería
+// como `0.11` y el importe perdería centavos.
+const budgetA = randomUUID();
+const localBudget = {
+  id: budgetA,
+  event_id: evA,
+  concept: 'Catering',
+  amount: 9999999999.99,
+  tax_rate: 0.105,
+  is_deleted: false,
+  last_write_at: ms(T1),
+  last_writer: A,
+  created_at: ms(T1),
+  updated_at: ms(T1),
+};
+const pushBudget = await (async () => {
+  try {
+    return await pushPull(pgClient(A), 'budget_items', [localBudget], { now: T1, writer: A });
+  } catch (error) {
+    return { error };
+  }
+})();
+ok(
+  !pushBudget.error && pushBudget.pushed === 1,
+  `A pushes a budget item with a max-precision amount (${
+    pushBudget.error?.code ?? pushBudget.error?.message ?? `pushed ${pushBudget.pushed}`
+  })`,
+);
+
+const storedBudget = await rows(
+  'select amount::text as amount, tax_rate::text as tax_rate from public.budget_items where id = $1',
+  [budgetA],
+);
+ok(
+  storedBudget.length === 1 && storedBudget[0].amount === '9999999999.99',
+  `the amount keeps every digit and every cent (${storedBudget[0]?.amount})`,
+);
+ok(
+  storedBudget[0] && storedBudget[0].tax_rate === '0.1050',
+  `the tax rate keeps four decimals, not 0.11 (${storedBudget[0]?.tax_rate})`,
+);
+
+const pullBudgetB = await pushPull(pgClient(B), 'budget_items', [], {});
+ok(
+  !pullBudgetB.pulled.some((r) => r.id === budgetA),
+  "B never pulls A's budget item",
 );
 
 await db.close();

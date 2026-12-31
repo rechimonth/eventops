@@ -5,6 +5,18 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 102 — la guarda vigila precisión/escala y nulabilidad)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 respetado.** El clón arrancó en `main` (congelado en `9687a8e`) y **sin** `PROGRESS.md`
+  ni migración `0003`; se recuperó la rama real con `git fetch` + `git checkout -B` sobre
+  `FETCH_HEAD` = `1c866a0` (HITO 101). No se creó una rama nueva; `git status` sólo mostraba
+  `.openhands/`. Los cuatro hitos del mandato siguen implementados (HITOS 1–102).
+- **Un hito, un defecto.** Esta sesión cierra el pendiente que el HITO 101 dejó abierto: la guarda de
+  paridad miraba `data_type`, pero no **precisión/escala** ni **nulabilidad**.
+- `npm ci` (una sola vez, `--legacy-peer-deps`) → exit 0. `postgresql 17` instalado sólo para
+  `rls:pg` y para el backfill real (clúster temporal propio como rol no superusuario).
+
 ## Estado del entorno (ejecución HITO 101 — la guarda de esquema vigila el TIPO, no sólo el NOMBRE)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -9885,3 +9897,124 @@ eludida).
   no sólo a `data_type`.
 - Cierre exacto de la carrera de commit (cursor lógico), opcional.
 
+
+## HITO 102 — La guarda vigila precisión/escala del dinero y nulabilidad de las fechas: COMPLETADO
+
+### El agujero (el pendiente que dejó el HITO 101)
+
+El HITO 101 ató la guarda de paridad a `data_type`, pero `data_type = 'numeric'` **no dice cuántos
+dígitos ni decimales** guarda la columna, y la nulabilidad no se miraba en absoluto. Dos fallos
+silenciosos quedaban invisibles:
+
+1. **Escala monetaria.** Un `tax_rate numeric(5,4)` degradado a `numeric(5,2)` redondea
+   `0.105 → 0.11`: es exactamente el defecto que `0018` corrigió (10,5% cobrado como 11%). Un
+   `amount` con escala < 2 pierde centavos. `data_type` sigue diciendo `numeric` en todos esos casos,
+   así que el 42703/`timestamp`-vs-`timestamptz` del HITO 100/101 no los detecta.
+2. **Nulabilidad de las fechas obligatorias.** Todo modelo local declara `created_at`/`updated_at`
+   como no nulos (`@readonly @date('created_at') createdAt!: Date`) y el pull incremental usa
+   `updated_at > lastPulledAt` como cursor. Una fila remota con `created_at` NULL deja el registro
+   local incompleto (la misma clase que el `created_at` *ausente* del HITO 100, por el otro lado); una
+   fila con `updated_at` NULL queda invisible para el cursor de todos los equipos.
+
+### Estado real verificado (no asumido)
+
+Se aplicó `bootstrap.sql` + `schema.sql` + `0002…0032` a un PostgreSQL 17 real y se volcó
+`information_schema.columns` (`data_type`, `numeric_precision`, `numeric_scale`, `is_nullable`) de
+las siete tablas. Hallazgos:
+
+- **Precisión/escala: hoy todo correcto.** `budget_items.amount` = `numeric(12,2)`,
+  `budget_items.tax_rate` = `numeric(5,4)` (0018), `payments.amount` = `numeric(12,2)` (vista sobre
+  `private.payments`). No hay defecto vivo; la guarda cierra la clase.
+- **Nulabilidad: había un hueco real de DDL.** `events.created_at` (nullable en `schema.sql`),
+  `events.updated_at` (nullable, es el cursor), `guests/providers/budget_items.created_at` nullable
+  aunque los cinco modelos locales las exigen. En la práctica el `default now()` y el trigger de
+  `0006` nunca las dejaban nulas, así que **no había bug vivo**, pero el esquema no lo garantizaba.
+- `guests.last_write_at` **es** nullable a propósito: `0011` documenta que NULL cuenta como epoch
+  (el reloj más viejo) en LWW. **No se fuerza NOT NULL** — cambiaría la semántica.
+- `audit_logs.created_at` **es** nullable a propósito: es pull-only y `mapping.ts` lo compensa.
+
+### Qué se cambió
+
+- `supabase/migrations/0032_required_timestamps_not_null.sql` (nuevo, aditivo e idempotente):
+  backfill `created_at = coalesce(created_at, updated_at, now())` y luego `set default now()` +
+  `set not null` en `events, guests, providers, budget_items, timeline_nodes`; ídem
+  `events.updated_at` (coalesce con `last_write_at`). No toca `last_write_at` ni
+  `audit_logs.created_at` (razones arriba). El `set not null` convierte en garantía lo que antes era
+  coincidencia del trigger.
+- `supabase/tests/sync_two_users.mjs` (**+18 aserciones**):
+  - **Precisión/escala:** la misma consulta de la guarda ahora trae `numeric_precision`/
+    `numeric_scale`. Para cada columna monetaria se exige un **mínimo**
+    (`MONEY_MINIMUM`: `amount ≥ (12,2)`, `tax_rate ≥ (5,4)`); el mensaje nombra la columna y el tipo
+    real (`tax_rate=numeric(5,2) (want >= numeric(5,4))`). Un mínimo (no una igualdad) resiste un
+    ensanche legítimo y atrapa cualquier degradación de dígitos o decimales.
+  - **Nulabilidad:** `REQUIRED_NOT_NULL` afirma `is_nullable = 'NO'` para identidad, `created_at`,
+    `updated_at`, `is_deleted` de las cinco tablas sincronizadas y `updated_at` de `audit_logs`.
+  - **Prueba de comportamiento del dinero:** empuja por el camino real (`pushPull` → `localToRemote`
+    → upsert) el máximo monto de `numeric(12,2)` (`9999999999.99`) y un IVA de `0.105` (el caso de
+    0018), y exige que el servidor devuelva `amount::text = '9999999999.99'` y
+    `tax_rate::text = '0.1050'`. B no lo ve. Esto prueba la propiedad ("no se redondea"), no el
+    catálogo: si la escala bajara, `0.105` volvería `0.11`.
+- `supabase/tests/rls_isolation.mjs` (aplicar + replay), `scripts/test-rls.sh` y
+  `supabase/tests/sync_two_users.mjs`: `0032` en las listas (lo exige `__tests__/migrationReplay.test.ts`;
+  el mensaje de idempotencia ahora dice `0003..0032`).
+
+### Por qué el mínimo y la prueba de comportamiento juntos
+
+Un catálogo exacto (`== numeric(12,2)`) se rompe si mañana se ensancha a `numeric(14,2)`
+legítimamente. Un mínimo atrapa toda degradación (menos dígitos o menos decimales) sin congelar el
+ancho. La prueba de comportamiento cierra el círculo: no confía en el catálogo, ejercita el upsert y
+compara el valor devuelto. Las dos señalan lo mismo desde lados distintos (declarado vs. observado).
+
+### Pruebas (todas ejecutadas en esta sesión)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` | exit 0 |
+| `npm run test:sync:pg` (**después**) | **129 pasados**, 0 fallos (antes 111; +18) |
+| `npm run test:rls` (PGlite, replay 0003..0032) | **290 pasados**, 0 fallos |
+| `npm run verify:all` (**estado final**) | **8/8 pasos ok**, exit 0 |
+| Aplicar `0032` dos veces en PostgreSQL 17 | 2ª pasada exit 0 (idempotente) |
+| Backfill sobre una fila legada real (trigger desactivado) | `created_at` = `updated_at` original (`2023-05-02 09:00:00+00`), luego `is_nullable = NO` |
+
+`verify:all` final: `preflight` ok, `typecheck` ok, `logic` **1396**, `lww` 30, `prune` 22+20,
+`sync:pg` **129**, `sync:wm` 120, `rls:pg` **PASS** (clúster temporal propio, rol `rls_tester` no
+superusuario).
+
+**Mutation check** (romper, ver fallar, restaurar, `cmp`):
+- **M1 — precisión.** `schema.sql`: `budget_items.amount numeric(12,2)` → `numeric(4,2)`. Falla la
+  guarda `budget_items: money columns keep enough precision/scale (amount=numeric(4,2) (want >=
+  numeric(12,2)))` **y** la prueba de comportamiento (`22003` overflow al empujar). 4 fallos.
+  Restaurado, `cmp` idéntico.
+- **M2 — escala.** `0018`: `tax_rate numeric(5,4)` → `numeric(5,2)`. Falla
+  `tax_rate=numeric(5,2) (want >= numeric(5,4))` **y** la prueba devuelve `0.11` — el incidente de
+  0018 reproducido. 2 fallos. Restaurado, `cmp` idéntico.
+- **M3 — nulabilidad.** `0032`: se saca `guests` del array. Falla
+  `guests: required columns are NOT NULL (nullable: created_at)`. 1 fallo. Restaurado, `cmp` idéntico.
+
+### Decisiones
+
+- **La nulabilidad se limita a las columnas que el pull exige.** No se fuerza NOT NULL en
+  `last_write_at` (0011: NULL = epoch) ni en `audit_logs.created_at` (pull-only, compensado). Forzar
+  esos dos cambiaría comportamiento documentado.
+- **No se afirma nulabilidad de `payments`.** Es una vista sobre el libro mayor (pull-only); su
+  nulabilidad es del libro, no del espejo.
+- **La expectativa de precisión vive en el test**, como `REMOTE_TYPES_BY_KIND` del HITO 101: es una
+  propiedad del **esquema remoto**, no de la serialización, así que no hay constante en `mapping.ts`
+  de la que derivarla sin inventar una lista paralela.
+
+### Límites honestos
+
+- **No verificado contra Supabase real** (prohibido en el encargo) ni en dispositivo/dev build.
+- La guarda de nulabilidad cubre las columnas que el **pull** exige, no la nulabilidad completa del
+  espejo. La dirección inversa (remoto `NOT NULL` que el modelo local tratara como opcional → `23502`
+  en el push) no está cubierta: no existe hoy una fuente legible de "opcional" local.
+- `0025`/`0026` mantienen `payments.amount numeric(12,2)`; la guarda la vigila, la prueba de
+  comportamiento no la ejercita (no es escribible desde la app).
+
+### Pendientes (actualizados)
+
+- Aplicar `0003…0032` a un proyecto Supabase real y repetir allí `test:rls:pg` y `test:sync:pg`
+  (prohibido en este encargo).
+- Cubrir la dirección inversa de nulabilidad (remoto NOT NULL vs. local opcional) si se expone una
+  fuente de "opcional" local.
+- Cierre exacto de la carrera de commit (cursor lógico), opcional.
