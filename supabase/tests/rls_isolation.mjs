@@ -2733,6 +2733,49 @@ ok(
 );
 
 
+// ==========================================================================
+// HITO 106: ninguna política de datos del evento puede quedar permisiva.
+//
+// El comportamiento no alcanza para detectarlo: con `with check (true)` en el
+// UPDATE de `events`, la política SELECT del propietario rechaza la fila nueva
+// («new row violates row-level security policy»), así que todas las aserciones
+// de aislamiento siguen pasando y la política permisiva queda invisible. Y sin
+// `WITH CHECK` PostgreSQL usa la expresión `USING` como check, de modo que
+// quitarlo tampoco cambia nada observable. Se inspeccionan las políticas.
+//
+// Sólo las PERMISSIVE otorgan acceso; una RESTRICTIVE con `using (true)` es
+// deliberada y correcta (no puede conceder nada, sólo restar), como
+// `providers_dependency_tenant_update` de 0014.
+// ==========================================================================
+const loosePolicies = await rows(
+  `select tablename || '.' || policyname as name
+     from pg_policies
+    where schemaname = 'public'
+      and tablename in (${dataTables})
+      and permissive = 'PERMISSIVE'
+      and (qual = 'true' or with_check = 'true')
+    order by 1`,
+);
+ok(
+  loosePolicies.length === 0,
+  `HITO 106: no permissive policy on event data uses \`true\` as its expression (got ${loosePolicies.map((r) => r.name).join(', ') || 'none'})`,
+);
+
+const missingCheck = await rows(
+  `select tablename || '.' || policyname as name
+     from pg_policies
+    where schemaname = 'public'
+      and tablename in (${dataTables})
+      and permissive = 'PERMISSIVE'
+      and cmd in ('INSERT', 'UPDATE', 'ALL')
+      and with_check is null
+    order by 1`,
+);
+ok(
+  missingCheck.length === 0,
+  `HITO 106: every permissive INSERT/UPDATE policy declares WITH CHECK (got ${missingCheck.map((r) => r.name).join(', ') || 'none'})`,
+);
+
 await db.close();
 
 console.log(`\nRLS isolation: ${passed} passed, ${failed} failed`);

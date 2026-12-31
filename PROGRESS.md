@@ -5,6 +5,29 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 106 — el HITO 1 se rehizo por no recuperar la rama)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 NO respetado, y queda registrado como el error de la sesión.** El clón arrancó en `main`
+  (`9687a8e`), donde no existen `PROGRESS.md`, `AGENTS.md` ni las migraciones `0003…0033`, y el
+  agente creó `openhands/eventops-sync-hardening` **desde `main`** en vez de recuperarla. Resultado:
+  se rehizo el HITO 1 desde cero (una `0003` propia y una suite RLS de 56 aserciones) creyendo que
+  el repo no tenía trabajo previo. Al hacer `git fetch origin openhands/eventops-sync-hardening`
+  apareció la rama real (punta `5fa1775`, HITO 105) y el trabajo duplicado se descartó: la `0003`
+  real ya era equivalente y `0010/0012/0017` la habían superado.
+  - El commit duplicado quedó preservado en la rama local `backup/hito1-from-main` (`717a4bf`).
+    **No se empuja**: no aporta nada sobre lo que ya hay.
+  - Regla para la próxima sesión: `git fetch` + `git checkout -B … FETCH_HEAD` **antes** de crear o
+    mover cualquier rama; `node scripts/preflight-branch.mjs` es la guarda, correrlo primero.
+- Estado al cerrar: `openhands/eventops-sync-hardening` = `5fa1775` (HITO 105) + el commit de esta
+  sesión (sólo `supabase/tests/rls_isolation.mjs` y este archivo).
+- `npm ci` (una sola vez, `--legacy-peer-deps`) → exit 0. `postgresql 17` instalado.
+- **Baseline re-verificado en este entorno:** `npm run verify:all` → **8/8 pasos ok**, exit 0:
+  preflight ok, typecheck ok, logic **1408**, lww 30, prune 22+20, sync:pg **159**, sync:wm **120**,
+  rls:pg **PASS**. Coincide exactamente con el HITO 105: sin regresión ni deriva de entorno.
+- Hito nuevo: **HITO 106** (guardas estructurales de políticas permisivas). `npm run test:rls`
+  pasó de 290 a **292** aserciones.
+
 ## Estado del entorno (ejecución HITO 105 — la dirección pull de la nulabilidad queda cerrada)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -10459,3 +10482,93 @@ Ninguna mutación sobrevivió: las cinco cláusulas de la migración y las dos g
   se gestionan por su propio cliente (`membersClient.ts`, `invitationsClient.ts`). Si alguna vez se
   sincronizan offline, necesitan el mismo trío de guardas (nombres, tipos, nulabilidad).
 
+
+---
+
+## HITO 106 — Ninguna política PERMISSIVE de datos del evento puede quedar permisiva: COMPLETADO
+
+### El agujero
+
+Las 292 aserciones del suite RLS son de comportamiento: leen, escriben y borran como A, B, anon.
+Ninguna inspeccionaba `pg_policies`. Eso deja un hueco demostrado por mutación:
+
+> un `with check (true)` en la política `UPDATE` de `events` deja pasar la cesión de un evento a
+> otro usuario, pero **el suite no lo veía** — o lo veía de rebote, con una excepción no capturada
+> que abortaba la corrida entera.
+
+Y quitar el `WITH CHECK` de un `UPDATE` no cambia nada observable: PostgreSQL usa la expresión
+`USING` como check cuando falta. Es decir, la cláusula podía desaparecer sin que ninguna prueba
+lo notara, aunque es justo la que documenta que `owner_id` es inmutable.
+
+### Qué se cambió
+
+`supabase/tests/rls_isolation.mjs` (**+42 líneas**, bloque `HITO 106` antes de `db.close()`):
+
+- **guarda de política permisiva**: ninguna política `PERMISSIVE` sobre las 6 tablas de datos del
+  evento puede usar `true` como expresión (`qual` o `with_check`).
+- **guarda de `WITH CHECK` explícito**: toda política `PERMISSIVE` `INSERT`/`UPDATE`/`ALL` sobre
+  esas tablas debe declarar `with_check`.
+
+### La primera corrida encontró un falso positivo (y por eso el alcance importa)
+
+Sin filtrar por `permissive`, la guarda falló con
+`providers.providers_dependency_tenant_update`. Es una política **`as restrictive`** de `0014`:
+
+```sql
+create policy providers_dependency_tenant_update on public.providers
+  as restrictive for update to authenticated
+  using (true)
+  with check (depends_on is null or public.provider_in_my_tenant(depends_on));
+```
+
+`using (true)` ahí es deliberado y correcto: una política `RESTRICTIVE` sólo puede **restar** a las
+`PERMISSIVE`, así que `true` significa «no resto nada por `USING`; la tenencia ya la deciden las
+permisivas». La guarda se acotó a `permissive = 'PERMISSIVE'`, que es donde `true` sí concede.
+
+### Pruebas (ejecutadas en esta sesión)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm run test:rls` (PGlite) **antes** | 290 pasados, 0 fallos |
+| `npm run test:rls` (PGlite) **después** | **292 pasados**, 0 fallos (+2) |
+| `npm run verify:all` (**estado final**) | **8/8 pasos ok**, exit 0 |
+
+`verify:all` final: preflight ok, typecheck ok, logic 1408, lww 30, prune 22+20, sync:pg 159,
+sync:wm 120, rls:pg PASS.
+
+**Mutation check** (romper, ver fallar, restaurar, `cmp` idéntico):
+
+- **M1 — `events_owner_update` con `with check (true)`** → el suite falla, pero **por una vía sucia**:
+  `not ok - A cannot hand its own event to B (expected rejection, got success)` y después la corrida
+  **aborta** con una excepción no capturada en un `insert into public.guests`, sin imprimir el
+  resumen ni llegar al bloque `HITO 106`. Es decir: M1 se detecta, pero la guarda estructural no
+  llega a ejecutarse en ese escenario.
+- **M2 — quitar el `with check` de `events_owner_update`** → **falla limpio, por la guarda nueva**:
+  `not ok - HITO 106: every permissive INSERT/UPDATE policy declares WITH CHECK (got events.events_owner_update)`,
+  `RLS isolation: 291 passed, 1 failed`. Restaurado, `cmp` idéntico.
+
+### Límites honestos
+
+- **La guarda de `true` no se pudo ver disparar dentro del suite completo.** Es determinista (con
+  M1 la consulta devuelve `events.events_owner_update`), pero bajo M1 el suite muere antes por una
+  excepción no capturada, así que su valor real hoy es el de red de seguridad para políticas
+  permisivas que el comportamiento **no** ejerza (una tabla o una columna que ninguna aserción
+  toque). No se afirma más que eso.
+- El aborto por excepción no capturada bajo M1 es un defecto **del suite**, no del esquema: una
+  política permisiva debería reportarse como fallo y no tumbar el resto de la corrida. Queda como
+  pendiente concreto (envolver las aserciones de comportamiento para que un error inesperado cuente
+  como fallo en lugar de abortar).
+- Sólo cubre las 6 tablas de datos del evento. `event_members`, `event_invitations` y las tablas de
+  rate-limit no se afirman acá.
+- No verificado contra Supabase real (prohibido en el encargo).
+
+### Pendientes (actualizados)
+
+- **Envolver las aserciones del suite RLS** para que una excepción inesperada cuente como fallo y la
+  corrida llegue al final (lo destapó M1 de este hito).
+- Aplicar `0003…0033` a un proyecto Supabase real y repetir allí `test:rls:pg` y `test:sync:pg`
+  (prohibido en este encargo).
+- Cierre exacto de la carrera de commit (cursor lógico), opcional.
+- `event_members`/`event_invitations` no están en el espejo de sincronización ni en estas guardas:
+  se gestionan por su propio cliente. Si alguna vez se sincronizan offline, necesitan el mismo trío
+  de guardas (nombres, tipos, nulabilidad).
