@@ -93,6 +93,29 @@ export const BOOLEAN_COLUMNS: ReadonlySet<string> = new Set(['is_deleted']);
 // así que la bitácora guarda su `diff` como texto JSON.
 export const JSON_COLUMNS: ReadonlySet<string> = new Set(['diff']);
 
+// Contrato de nulabilidad local: las columnas que el esquema WatermelonDB marca
+// `isOptional` (se entregan como `null` con la clave presente, no ausente). Se
+// declara acá —como TABLE_COLUMNS— para que el guard de paridad remoto
+// (`supabase/tests/sync_two_users.mjs`) lo contraste contra `is_nullable` del
+// servidor sin importar WatermelonDB; `mapping.test.ts` lo coteja contra el
+// esquema real para que no se desincronice.
+export const LOCAL_OPTIONAL_COLUMNS: Record<SyncTable, readonly string[]> = {
+  events: ['venue', 'venue_lat', 'venue_lng', 'last_writer'],
+  guests: ['phone', 'invite_slug', 'dietary', 'table_id', 'source', 'last_writer'],
+  providers: ['phone', 'scheduled_at', 'depends_on', 'last_writer'],
+  budget_items: ['last_writer'],
+  timeline_nodes: ['provider_id', 'last_writer'],
+  audit_logs: ['event_id', 'diff'],
+  payments: ['event_id', 'status_detail', 'currency'],
+};
+
+// Columnas que el push omite cuando el valor local es null, delegando en el
+// DEFAULT del servidor. Sólo aplica a columnas opcionales localmente cuyo
+// servidor sabe generarlas: enviar el null explícito violaría el NOT NULL
+// (23502) aunque el DEFAULT exista. El guard de paridad exige que cada una
+// tenga un DEFAULT remoto, así que la omisión no deja la columna sin valor.
+export const PUSH_OMITS_WHEN_NULL: ReadonlySet<string> = new Set(['invite_slug']);
+
 export type RawRow = Record<string, unknown>;
 
 export interface TableChanges {
@@ -164,6 +187,16 @@ export function localToRemote(table: SyncTable, row: RawRow, clock: PushClock = 
   const out: RawRow = {};
   for (const column of TABLE_COLUMNS[table]) {
     if (!(column in plain)) continue;
+    // HITO 104: un null local en una columna que el servidor sabe generar se
+    // omite para que aplique su DEFAULT. Mandarla como NULL explícito rompería
+    // el NOT NULL (23502) y la fila quedaría en cuarentena aunque el servidor
+    // pudiera resolverla solo (invite_slug, DEFAULT en 0009).
+    if (
+      PUSH_OMITS_WHEN_NULL.has(column) &&
+      (plain[column] === null || plain[column] === undefined)
+    ) {
+      continue;
+    }
     if (column === 'id') {
       out.id = plain[column];
     } else if (JSON_COLUMNS.has(column)) {

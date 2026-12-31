@@ -25,6 +25,7 @@ const { pushPull } = require('../../.test-build/src/db/sync.js');
 const {
   splitRemoteRows, TABLE_COLUMNS, SYNC_TABLES,
   DATE_COLUMNS, NUMBER_COLUMNS, BOOLEAN_COLUMNS, JSON_COLUMNS,
+  LOCAL_OPTIONAL_COLUMNS, PUSH_OMITS_WHEN_NULL,
 } = require('../../.test-build/src/sync/mapping.js');
 const { classifySyncError } = require('../../.test-build/src/sync/syncErrors.js');
 const {
@@ -888,6 +889,39 @@ ok(
   `an out-of-range amount is quarantined as 22003 (pushed=${budgetResult.pushed}, rejected=${budgetResult.rejected}, code=${budgetRejected[0]?.code})`,
 );
 
+// ---- HITO 104: un `invite_slug` nulo no se empuja como NULL ----------------
+// El esquema local declara `invite_slug` opcional: WatermelonDB entrega la
+// columna como `invite_slug: null` (clave presente), no ausente. El push la
+// mandaba como NULL explícito y chocaba con el NOT NULL del servidor (23502)
+// aunque 0009 le puso un DEFAULT que sabe generarla. Un invitado legado sin
+// slug quedaba en cuarentena para siempre; debe sincronizarse y recibir el
+// slug del servidor.
+const sluglessId = randomUUID();
+const slugless = localGuest(sluglessId, evA, 'Sin slug', T2, { invite_slug: null });
+let sluglessError = null;
+try {
+  await pushPull(pgClient(A), 'guests', [slugless], { now: T2, writer: A });
+} catch (error) {
+  sluglessError = error;
+}
+ok(
+  sluglessError === null,
+  `a guest with a null invite_slug still pushes (error=${sluglessError?.code ?? 'none'})`,
+);
+const slugRow = await rows('select invite_slug from public.guests where id = $1', [sluglessId]);
+ok(
+  slugRow.length === 1 &&
+    typeof slugRow[0].invite_slug === 'string' &&
+    slugRow[0].invite_slug.length > 0,
+  `the server generated an invite_slug for the guest (got=${slugRow[0]?.invite_slug ?? 'none'})`,
+);
+const slugPull = await pushPull(pgClient(A), 'guests', [], { since: 0 });
+const pulledSlug = slugPull.pulled.find((r) => r.id === sluglessId)?.invite_slug;
+ok(
+  typeof pulledSlug === 'string' && pulledSlug.length > 0,
+  'the generated invite_slug comes back on pull',
+);
+
 // Eventos sin owner_id dentro de un lote toman auth.uid().
 const autoIds = [randomUUID(), randomUUID()];
 const autoEvents = autoIds.map((id, i) => ({
@@ -1229,7 +1263,7 @@ const REQUIRED_NOT_NULL = {
 
 for (const table of SYNC_TABLES) {
   const remote = await rows(
-    `select column_name, data_type, numeric_precision, numeric_scale, is_nullable
+    `select column_name, data_type, numeric_precision, numeric_scale, is_nullable, column_default
        from information_schema.columns
       where table_schema = 'public' and table_name = $1`,
     [table],
@@ -1291,6 +1325,25 @@ for (const table of SYNC_TABLES) {
   ok(
     nullableRequired.length === 0,
     `${table}: required columns are NOT NULL (nullable: ${nullableRequired.join(',') || 'none'})`,
+  );
+  // HITO 104: nulabilidad en la dirección inversa. Una columna opcional local
+  // (WatermelonDB la entrega como null con la clave presente) que el servidor
+  // exige NOT NULL haría 23502 en cada push de una fila sin valor. Se permite
+  // sólo si el push la omite cuando es null y el servidor tiene un DEFAULT que
+  // la genera; si no, es un hazard real que hay que cerrar.
+  const pushHazards = (LOCAL_OPTIONAL_COLUMNS[table] ?? [])
+    .filter((c) => remoteMeta.has(c) && remoteMeta.get(c).is_nullable !== 'YES')
+    .map((c) => {
+      const omits = PUSH_OMITS_WHEN_NULL.has(c);
+      const hasDefault = remoteMeta.get(c)?.column_default != null;
+      return omits && hasDefault
+        ? null
+        : `${c} (remote NOT NULL; omit=${omits}, default=${hasDefault})`;
+    })
+    .filter(Boolean);
+  ok(
+    pushHazards.length === 0,
+    `${table}: locally-optional columns are nullable or server-generated (hazards: ${pushHazards.join(', ') || 'none'})`,
   );
 }
 

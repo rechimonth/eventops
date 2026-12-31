@@ -5,6 +5,20 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 104 — un `invite_slug` nulo ya no se empuja como NULL)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 respetado.** El clón arrancó en `main` (congelado en `9687a8e`) y **sin** `PROGRESS.md`
+  ni migración `0003`; se recuperó la rama real con `git fetch` + `git checkout -B` sobre
+  `FETCH_HEAD` = `5576414` (HITO 103). `node scripts/preflight-branch.mjs` → OK. No se creó una rama
+  nueva; `git status` sólo mostraba `.openhands/`. Los cuatro hitos del mandato siguen implementados
+  (HITOS 1–104).
+- **Un hito, un defecto.** Esta sesión cierra el pendiente que los HITOS 102/103 dejaron abierto: la
+  guarda de paridad miraba la nulabilidad en una sola dirección (columnas obligatorias deben ser
+  `NOT NULL`), pero no la **inversa** (columna opcional local que el servidor exige `NOT NULL`).
+- `npm ci` (una sola vez, `--legacy-peer-deps`) → exit 0. `postgresql 17` instalado sólo para que
+  `rls:pg` corra de verdad (clúster temporal propio como rol no superusuario).
+
 ## Estado del entorno (ejecución HITO 103 — una fila veneno no bloquea la tabla)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -10152,4 +10166,144 @@ propio, rol `rls_tester` no superusuario).
   (prohibido en este encargo).
 - Exponer una fuente legible de "opcional" local para afirmar la nulabilidad en la dirección inversa
   (remoto `NOT NULL` vs. local opcional) — sigue abierto; `23502` ya no es invisible.
+- Cierre exacto de la carrera de commit (cursor lógico), opcional.
+
+## HITO 104 — Nulabilidad en la dirección inversa: un `invite_slug` nulo ya no se empuja como NULL: COMPLETADO
+
+### El agujero
+
+La guarda de paridad (`supabase/tests/sync_two_users.mjs`) afirmaba la nulabilidad en **una sola**
+dirección: `REQUIRED_NOT_NULL` (id/created_at/updated_at/is_deleted) debe ser `NOT NULL` en el
+servidor. No existía una fuente legible de "opcional local" para afirmar la dirección **inversa**:
+una columna que WatermelonDB marca `isOptional` (y entrega como `null` con la clave presente) pero
+que el servidor exige `NOT NULL`. El caso concreto es `guests.invite_slug`:
+
+- local: `{ name: 'invite_slug', isOptional: true }` (`watermelonSchema.ts` v6);
+- remoto: `0009_invite_slug_capability.sql` le puso `DEFAULT replace(gen_random_uuid()::text,'-','')`
+  y **`set not null`**.
+
+`localToRemote` recorre `TABLE_COLUMNS` y, como la fila cruda de WatermelonDB **sí** trae la clave
+`invite_slug` con valor `null`, la enviaba como `NULL` explícito. El `NULL` explícito gana sobre el
+`DEFAULT`, así que el servidor respondía:
+
+```
+code: 23502  message: null value in column "invite_slug" of relation "guests" violates not-null constraint
+```
+
+`classifySyncError` (HITO 103) lo clasifica como permanente → la fila va a cuarentena. Pero el
+servidor **sabe** generar el slug solo (tiene `DEFAULT`): bastaba con no mandar la columna. Un
+invitado sin slug —por ejemplo, legado de la migración local v3→v4, que agregó la columna como
+opcional— quedaba en cuarentena para siempre aunque el servidor pudiera resolverlo.
+
+### Reproducción (antes del arreglo)
+
+Por el camino real (`pushPull` → `localToRemote` → upsert con RLS real), un `guests` con
+`invite_slug: null` (clave presente, no ausente):
+
+```
+not ok - a guest with a null invite_slug still pushes (error=23502)
+not ok - the server generated an invite_slug for the guest (got=none)
+not ok - the generated invite_slug comes back on pull
+Two-user sync integration: 133 passed, 3 failed
+```
+
+Nota: los tests previos no lo detectaban porque el helper `localGuest` **omite** la clave
+`invite_slug` (no la pone en `null`), así que el `INSERT` ya no la incluía y el `DEFAULT` aplicaba.
+WatermelonDB real, en cambio, siempre entrega la clave con `null` para una columna opcional.
+
+### Qué se cambió
+
+- `src/sync/mapping.ts` (**+33 líneas**):
+  - `LOCAL_OPTIONAL_COLUMNS`: contrato de nulabilidad local (columnas `isOptional` por tabla).
+    Declarado como `TABLE_COLUMNS`; el guard remoto lo contrasta contra `is_nullable`, y
+    `mapping.test.ts` lo coteja contra `watermelonSchema` para que no se desincronice.
+  - `PUSH_OMITS_WHEN_NULL = new Set(['invite_slug'])`: columnas que el push omite cuando el valor
+    local es `null`, delegando en el `DEFAULT` del servidor.
+  - `localToRemote`: si la columna está en `PUSH_OMITS_WHEN_NULL` y el valor es `null`/`undefined`,
+    `continue` (no se agrega al payload) → el `DEFAULT` remoto la llena.
+- `supabase/tests/sync_two_users.mjs` (**+55/-1**):
+  - importa `LOCAL_OPTIONAL_COLUMNS` y `PUSH_OMITS_WHEN_NULL`;
+  - la consulta a `information_schema.columns` ahora trae `column_default`;
+  - **guarda inversa**: por cada columna opcional local que el servidor exige `NOT NULL`, sólo se
+    tolera si el push la omite cuando es null **y** el servidor tiene un `DEFAULT`; si no, es un
+    hazard y la aserción falla.
+  - **test real** (HITO 104): un `guests` con `invite_slug: null` se empuja sin error, el servidor
+    genera el slug (32 hex) y el pull lo devuelve.
+- `__tests__/mapping.test.ts` (**+50 líneas**): `LOCAL_OPTIONAL_COLUMNS` coincide con `isOptional`
+  del esquema real (parametrizado por tabla); las columnas omitidas-si-null existen y son opcionales;
+  `localToRemote('guests', { invite_slug: null })` no incluye la clave, pero un slug real sí viaja.
+
+### Pruebas (todas ejecutadas en esta sesión)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` | exit 0 |
+| `npm run test:sync:pg` (**antes**) | **133 pasados, 3 fallos** (`error=23502`, fila no guardada) |
+| `npm run test:sync:pg` (**después**) | **143 pasados**, 0 fallos (+10) |
+| `npx jest __tests__/mapping.test.ts` | **37 pasados** (+9) |
+| `npm run verify:all` (**estado final**) | **8/8 pasos ok**, exit 0 |
+| `npm run test:rls` (PGlite) | no ejecutado: no se tocó `rls_isolation.mjs` (la cobertura es `rls:pg`, que sí corrió) |
+
+`verify:all` final: `preflight` ok, `typecheck` ok, `logic` **1406** (+9), `lww` 30, `prune` 22+20,
+`sync:pg` **143** (+10), `sync:wm` 120, `rls:pg` **PASS** (PostgreSQL 17 real, clúster temporal
+propio, rol `rls_tester` no superusuario).
+
+**Mutation check** (romper, ver fallar, restaurar, `cmp`):
+- **M1 — desactivar la omisión en `localToRemote`** (`PUSH_OMITS_WHEN_NULL.has(column) &&` →
+  `false &&`) → **3 fallos**, `a guest with a null invite_slug still pushes (error=23502)`.
+  Restaurado, `cmp` idéntico.
+- **M2 — desactivar la excepción de la guarda** (`return omits && hasDefault` → `return false && ...`)
+  → **1 fallo**, `guests: locally-optional columns are nullable or server-generated (hazards:
+  invite_slug (remote NOT NULL; omit=true, default=true))`. Restaurado, `cmp` idéntico.
+- **M3 — desincronizar `LOCAL_OPTIONAL_COLUMNS.guests`** (quitar `'invite_slug'`) → **2 fallos**:
+  `guests: LOCAL_OPTIONAL_COLUMNS coincide con isOptional` y `las columnas omitidas-si-null son
+  opcionales y están espejadas`. Restaurado, `cmp` idéntico.
+
+### Diagnóstico de nulabilidad completo (medido contra el esquema real)
+
+Al construir el contrato se midió, con PGlite aplicando `schema.sql` + `0002…0032`, la nulabilidad
+efectiva de las siete tablas contra `isOptional` local. Además de `invite_slug`, aparecen columnas
+**localmente obligatorias pero remotamente anulables** (hazard de **pull**: una fila remota con
+`NULL` haría que WatermelonDB rechace asignar `null` a una columna no opcional):
+
+- `guests/providers/budget_items/timeline_nodes.event_id` (FK sin `NOT NULL`);
+- `providers.duration_min` (`int default 60`, anulable);
+- `timeline_nodes.sort_order` (`int default 0`, anulable).
+
+No son alcanzables con el código actual (la app siempre setea esos valores; los `DEFAULT` cubren
+inserciones), pero son huecos de invariante reales. **Se dejan para el HITO 105** (dirección pull),
+con la medición registrada para no re-descubrirla. `payments` es una vista: `information_schema`
+reporta todas sus columnas como anulables y por eso la guarda de nulabilidad no la afirma (sólo
+entra en la de nombres/tipos/precisión).
+
+### Decisiones
+
+- **Omitir el null, no relajar el `NOT NULL`.** `0009` endureció `invite_slug` a propósito (cada
+  invitado nace con una capability); revertirlo habilitaría invitados sin token. Omitir la columna
+  cuando es null conserva el endurecimiento y deja que el `DEFAULT` haga su trabajo.
+- **Excepción explícita y verificada, no silenciosa.** La guarda no "sabe" que el push omite: lo
+  exige declarado en `PUSH_OMITS_WHEN_NULL` **y** con `DEFAULT` remoto (si no hay default, la
+  omisión dejaría la columna sin valor y volvería el `23502`). Así la excepción no puede tapar un
+  caso nuevo.
+- **Contrato declarado + cotejado contra el esquema real.** Igual que `TABLE_COLUMNS`, la lista es
+  una foto que un test contrasta contra `watermelonSchema`; si alguien agrega/quito `isOptional`
+  sin actualizarla, M3 lo detecta.
+
+### Límites honestos
+
+- **No verificado contra Supabase real** (prohibido en el encargo) ni en dispositivo. La reproducción
+  usa PGlite (WASM) con roles y claims reales; el `DEFAULT`/`NOT NULL` y el `23502` son del motor
+  PostgreSQL, no de un mock.
+- El slug generado por el servidor sólo llega al dispositivo en el siguiente **pull**; hasta
+  entonces la fila local sigue con `invite_slug` nulo (pero ya sincronizada, no en cuarentena).
+- La dirección **pull** (local obligatorio vs. remoto anulable) sigue sin guarda: `event_id`,
+  `duration_min`, `sort_order` — HITO 105.
+
+### Pendientes (actualizados)
+
+- HITO 105: cerrar la dirección pull (hacer `NOT NULL` en el servidor `event_id` de las cuatro
+  tablas hijas, `providers.duration_min`, `timeline_nodes.sort_order`, con backfill) o marcar esas
+  columnas opcionales localmente; y añadir la aserción inversa a la guarda.
+- Aplicar `0003…0032` a un proyecto Supabase real y repetir allí `test:rls:pg` y `test:sync:pg`
+  (prohibido en este encargo).
 - Cierre exacto de la carrera de commit (cursor lógico), opcional.

@@ -3,6 +3,8 @@ import {
   NUMBER_COLUMNS,
   SYNC_TABLES,
   TABLE_COLUMNS,
+  LOCAL_OPTIONAL_COLUMNS,
+  PUSH_OMITS_WHEN_NULL,
   isoToMs,
   localToRemote,
   maxUpdatedAtMs,
@@ -240,5 +242,53 @@ describe('paridad mapping <-> watermelonSchema', () => {
     for (const c of [...DATE_COLUMNS, ...NUMBER_COLUMNS]) {
       expect(all.has(c)).toBe(true);
     }
+  });
+
+  // HITO 104: el contrato de nulabilidad local no puede desincronizarse del
+  // esquema real; el guard de paridad remoto lo usa para detectar columnas
+  // opcionales localmente que el servidor exige NOT NULL (23502 en el push).
+  test.each([...SYNC_TABLES])('%s: LOCAL_OPTIONAL_COLUMNS coincide con isOptional', (table) => {
+    const schemaOptional = (
+      schema.tables as unknown as Record<
+        string,
+        { columnArray: { name: string; isOptional: boolean }[] }
+      >
+    )[table]
+      .columnArray.filter((c) => c.isOptional)
+      .map((c) => c.name)
+      .sort();
+    expect([...LOCAL_OPTIONAL_COLUMNS[table as SyncTable]].sort()).toEqual(schemaOptional);
+  });
+
+  // Las columnas que el push omite cuando son null tienen que existir en el
+  // espejo y ser opcionales localmente: si no, la omisión sería un error de
+  // tipeo que dejaría de proteger nada.
+  test('las columnas omitidas-si-null son opcionales y están espejadas', () => {
+    const optional = new Set(SYNC_TABLES.flatMap((t) => LOCAL_OPTIONAL_COLUMNS[t as SyncTable]));
+    const mirrored = new Set(SYNC_TABLES.flatMap((t) => TABLE_COLUMNS[t as SyncTable]));
+    for (const column of PUSH_OMITS_WHEN_NULL) {
+      expect(optional.has(column)).toBe(true);
+      expect(mirrored.has(column)).toBe(true);
+    }
+  });
+
+  test('un invite_slug nulo se omite del push (lo genera el servidor)', () => {
+    const payload = localToRemote('guests', {
+      id: 'g1',
+      event_id: 'e1',
+      full_name: 'Sin slug',
+      invite_slug: null,
+      rsvp_status: 'pending',
+    });
+    expect('invite_slug' in payload).toBe(false);
+    // Un slug real sí viaja.
+    const withSlug = localToRemote('guests', {
+      id: 'g2',
+      event_id: 'e1',
+      full_name: 'Con slug',
+      invite_slug: 'abc123',
+      rsvp_status: 'pending',
+    });
+    expect(withSlug.invite_slug).toBe('abc123');
   });
 });
