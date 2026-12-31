@@ -25,7 +25,7 @@ const { pushPull } = require('../../.test-build/src/db/sync.js');
 const {
   splitRemoteRows, TABLE_COLUMNS, SYNC_TABLES,
   DATE_COLUMNS, NUMBER_COLUMNS, BOOLEAN_COLUMNS, JSON_COLUMNS,
-  LOCAL_OPTIONAL_COLUMNS, PUSH_OMITS_WHEN_NULL,
+  LOCAL_OPTIONAL_COLUMNS, PUSH_OMITS_WHEN_NULL, PULL_TOLERATES_NULL,
 } = require('../../.test-build/src/sync/mapping.js');
 const { classifySyncError } = require('../../.test-build/src/sync/syncErrors.js');
 const {
@@ -161,6 +161,9 @@ await db.exec(readSql('supabase/migrations/0031_timeline_created_at.sql'));
 // HITO 102: las fechas obligatorias (created_at / updated_at del cursor) dejan
 // de admitir NULL.
 await db.exec(readSql('supabase/migrations/0032_required_timestamps_not_null.sql'));
+// HITO 105: el ancla de tenencia (event_id), duration_min, sort_order y
+// guests.last_write_at dejan de admitir NULL: el pull los exige localmente.
+await db.exec(readSql('supabase/migrations/0033_child_tenant_anchor_not_null.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
@@ -1345,6 +1348,52 @@ for (const table of SYNC_TABLES) {
     pushHazards.length === 0,
     `${table}: locally-optional columns are nullable or server-generated (hazards: ${pushHazards.join(', ') || 'none'})`,
   );
+  // HITO 105: nulabilidad en la dirección PULL. Una columna que el modelo local
+  // exige (no está en LOCAL_OPTIONAL_COLUMNS) y que el servidor admite nula
+  // llega al pull como `null`; WatermelonDB rechaza asignar `null` a una columna
+  // requerida y la fila nunca aparece en el dispositivo, sin error visible. Sólo
+  // se tolera si está declarada en PULL_TOLERATES_NULL, donde `remoteToLocal` la
+  // compensa. `payments` es una vista: information_schema reporta todas sus
+  // columnas como anulables y no refleja el libro mayor, así que no se afirma
+  // (igual que en REQUIRED_NOT_NULL).
+  if (table !== 'payments') {
+    const locallyOptional = new Set(LOCAL_OPTIONAL_COLUMNS[table] ?? []);
+    const tolerated = new Set(PULL_TOLERATES_NULL[table] ?? []);
+    const pullHazards = mirror
+      .filter((c) => remoteMeta.has(c) && remoteMeta.get(c).is_nullable === 'YES')
+      .filter((c) => !locallyOptional.has(c) && !tolerated.has(c));
+    ok(
+      pullHazards.length === 0,
+      `${table}: locally-required columns are NOT NULL or pull-compensated (hazards: ${pullHazards.join(',') || 'none'})`,
+    );
+    // La excepción tiene que seguir siendo real: si la columna ya es NOT NULL o
+    // es opcional localmente, la entrada es basura que taparía un caso nuevo.
+    const staleTolerated = [...tolerated].filter((c) => {
+      const meta = remoteMeta.get(c);
+      return !meta || meta.is_nullable !== 'YES' || locallyOptional.has(c);
+    });
+    ok(
+      staleTolerated.length === 0,
+      `${table}: declared pull-null exceptions are still real (stale: ${staleTolerated.join(',') || 'none'})`,
+    );
+  }
+}
+
+// ---- HITO 105: el ancla de tenencia es NOT NULL de verdad ----------------
+// La guarda de arriba lee el catálogo; esto prueba que el motor lo hace cumplir
+// sobre una fila real. Una fila hija sin `event_id` no pertenece a ningún
+// propietario, así que ninguna política RLS puede leerla: se rechaza al nacer.
+for (const [table, columns, values] of [
+  ['guests', `full_name, rsvp_status`, `'Huérfano', 'pending'`],
+  ['providers', `category, name, qr_token`, `'catering', 'Sin evento', 'qr-huerfano'`],
+  ['budget_items', `concept, amount`, `'Sin evento', 10`],
+  ['timeline_nodes', `title, starts_at, ends_at`, `'Sin evento', now(), now()`],
+]) {
+  const code = await db
+    .query(`insert into public.${table} (${columns}) values (${values}) returning id`)
+    .then(() => 'inserted')
+    .catch((e) => e.code);
+  ok(code === '23502', `${table}: a child row without event_id is rejected (code=${code})`);
 }
 
 // ---- HITO 100: el cronograma viaja ----------------------------------------

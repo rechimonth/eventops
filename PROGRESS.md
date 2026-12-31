@@ -5,6 +5,19 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 105 — la dirección pull de la nulabilidad queda cerrada)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 respetado.** El clón arrancó en `main` (congelado en `9687a8e`) y **sin** `PROGRESS.md`
+  ni migración `0003`; se recuperó la rama real con `git fetch` + `git checkout -B` sobre
+  `FETCH_HEAD` = `6c56cac` (HITO 104). No se creó una rama nueva; `git status` sólo mostraba
+  `.openhands/`. Los cuatro hitos del mandato siguen implementados (HITOS 1–105).
+- **Un hito, un defecto.** Esta sesión cierra el pendiente que los HITOS 102/103/104 dejaron
+  anotado: la guarda de paridad afirmaba la nulabilidad en las dos direcciones del **push**, pero
+  no la dirección **pull** (columna obligatoria localmente y anulable en el servidor).
+- `npm ci` (una sola vez, `--legacy-peer-deps`) → exit 0, 1428 paquetes. `postgresql 17` instalado
+  sólo para que `rls:pg` corra de verdad (clúster temporal propio como rol no superusuario).
+
 ## Estado del entorno (ejecución HITO 104 — un `invite_slug` nulo ya no se empuja como NULL)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -10307,3 +10320,142 @@ entra en la de nombres/tipos/precisión).
 - Aplicar `0003…0032` a un proyecto Supabase real y repetir allí `test:rls:pg` y `test:sync:pg`
   (prohibido en este encargo).
 - Cierre exacto de la carrera de commit (cursor lógico), opcional.
+
+## HITO 105 — La dirección pull de la nulabilidad: ninguna columna obligatoria localmente puede ser anulable en el servidor: COMPLETADO
+
+### El agujero
+
+Los HITOS 102 y 104 cerraron la nulabilidad del **push** por los dos lados (columna obligatoria
+remota debe ser `NOT NULL`; columna opcional local que el servidor exige `NOT NULL` debe omitirse o
+tener `DEFAULT`). Faltaba la dirección **pull**, y es la que pierde datos en silencio:
+
+> una columna que WatermelonDB declara **obligatoria** y que el servidor admite **nula** llega al
+> pull como `null`; WatermelonDB rechaza asignar `null` a una columna requerida y la fila **nunca
+> aparece en el dispositivo**. No hay error visible: el registro simplemente no está.
+
+El HITO 104 dejó el pendiente anotado con la medición hecha. Esta sesión la volvió a medir contra el
+esquema real (PGlite aplicando `schema.sql` + `0002…0032`, cruzando
+`information_schema.columns.is_nullable` con `isOptional` de `watermelonSchema`), y el resultado fue
+el previsto **más un caso que el HITO 104 no había listado**:
+
+| Tabla | Columna | Remoto | Nota |
+|---|---|---|---|
+| `guests` | `event_id` | anulable, sin `DEFAULT` | ancla de tenencia |
+| `guests` | `last_write_at` | anulable, `default now()` | **nuevo**: 0004 endureció las otras cuatro tablas LWW y `guests` se quedó atrás |
+| `providers` | `event_id` | anulable, sin `DEFAULT` | |
+| `providers` | `duration_min` | anulable, `default 60` | |
+| `budget_items` | `event_id` | anulable, sin `DEFAULT` | |
+| `timeline_nodes` | `event_id` | anulable, sin `DEFAULT` | |
+| `timeline_nodes` | `sort_order` | anulable, `default 0` | |
+| `audit_logs` | `created_at` | anulable, `default now()` | **excepción deliberada**: pull-only y `remoteToLocal` la compensa |
+
+`payments` es una vista: `information_schema` reporta todas sus columnas como anulables y no refleja
+el libro mayor, así que la guarda no la afirma (igual que `REQUIRED_NOT_NULL` desde el HITO 102).
+
+### Qué se cambió
+
+- `supabase/migrations/0033_child_tenant_anchor_not_null.sql` (**nuevo**, 66 líneas):
+  - `event_id` `NOT NULL` en `guests`/`providers`/`budget_items`/`timeline_nodes`. Antes, se
+    eliminan las filas con `event_id` nulo: son inalcanzables (toda política RLS de las tablas hijas
+    filtra por un evento del propietario, el pull se pagina por evento y ningún camino de la app
+    crea una fila sin evento) y además impedirían el `set not null`. Es mantenimiento del DDL por el
+    dueño del esquema; 0017 prohíbe el `DELETE` de **clientes**, no esto.
+  - `providers.duration_min` y `timeline_nodes.sort_order`: backfill con su `DEFAULT`, luego
+    `set default` + `set not null`.
+  - `guests.last_write_at`: backfill `coalesce(last_write_at, updated_at, created_at, now())` +
+    `set default now()` + `set not null`, alineándola con las otras cuatro tablas LWW de 0004.
+  - **No** se toca `audit_logs.created_at` ni se relaja ningún `NOT NULL` existente: la migración
+    sólo endurece. Aditiva e idempotente.
+- `src/sync/mapping.ts` (**+20 líneas**): `PULL_TOLERATES_NULL` — contrato declarado de la
+  excepción de pull (`audit_logs: ['created_at']`), espejo de `LOCAL_OPTIONAL_COLUMNS`. El guard
+  remoto lo consume; `mapping.test.ts` lo coteja contra el esquema local.
+- `supabase/tests/sync_two_users.mjs` (**+51/-1**): importa `PULL_TOLERATES_NULL`;
+  - **guarda de pull**: toda columna espejada que el servidor admite nula y que el modelo local
+    exige (no está en `LOCAL_OPTIONAL_COLUMNS`) falla la aserción, salvo que esté declarada en
+    `PULL_TOLERATES_NULL`;
+  - **guarda de excepción muerta**: una entrada de `PULL_TOLERATES_NULL` que ya sea `NOT NULL` o
+    que sea opcional localmente también falla (impide que una excepción vieja tape un caso nuevo);
+  - **4 tests reales** (HITO 105): `insert` de una fila hija sin `event_id` en cada una de las
+    cuatro tablas → el motor responde `23502`. La guarda de arriba lee el catálogo; esto prueba que
+    el motor lo hace cumplir sobre una fila real.
+- `__tests__/mapping.test.ts` (**+39 líneas**): las excepciones de pull nombran columnas requeridas
+  localmente y espejadas; `remoteToLocal('audit_logs', { created_at: null })` no deja `null` ni con
+  `updated_at` presente ni ausente (cae a epoch).
+- Registro de la migración en los tres arneses, como exige `migrationReplay.test.ts`:
+  `scripts/test-rls.sh`, `supabase/tests/rls_isolation.mjs` (**dos veces**: aplicar + replay, y el
+  rótulo pasó a `0003..0033`) y `supabase/tests/sync_two_users.mjs`.
+
+### Pruebas (todas ejecutadas en esta sesión)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` | exit 0, 1428 paquetes |
+| `npm run test:sync:pg` (**antes**) | 143 pasados, 0 fallos (línea base) |
+| `npm run test:sync:pg` (**después**) | **159 pasados**, 0 fallos (+16) |
+| `npx jest __tests__/mapping.test.ts` | **39 pasados** (+2) |
+| `npm run test:rls` (PGlite) | **290 pasados**, 0 fallos (se tocó `rls_isolation.mjs`) |
+| `npm run verify:all` (**estado final**) | **8/8 pasos ok**, exit 0 |
+
+`verify:all` final: `preflight` ok, `typecheck` ok, `logic` **1408** (+2), `lww` 30, `prune` 22+20,
+`sync:pg` **159** (+16), `sync:wm` 120, `rls:pg` **PASS** (PostgreSQL 17 real, clúster temporal
+propio, rol `rls_tester` no superusuario).
+
+**Mutation check** (romper, ver fallar, restaurar, `cmp`):
+
+- **M1 — quitar el `set not null` de `event_id` en 0033** → **8 fallos**: 4 de la guarda de pull
+  (`guests/providers/budget_items/timeline_nodes: ... hazards: event_id`) y los 4 tests reales
+  (`a child row without event_id is rejected (code=inserted)`). Restaurado, `cmp` idéntico.
+- **M2 — vaciar la excepción de pull** (`audit_logs: ['created_at']` → `[]`) → **1 fallo**:
+  `audit_logs: locally-required columns are NOT NULL or pull-compensated (hazards: created_at)`.
+  Restaurado, `cmp` idéntico.
+- **M3 — declarar una excepción muerta** (`guests: ['event_id']`, que ya es `NOT NULL`) → **1 fallo**:
+  `guests: declared pull-null exceptions are still real (stale: event_id)`. Restaurado, `cmp` idéntico.
+- **M4 — desactivar la compensación** de `remoteToLocal` para `audit_logs` (`if (false && …)`) →
+  **1 fallo**: `audit_logs.created_at nulo se compensa en el pull`. Restaurado, `cmp` idéntico.
+- **M5 — quitar los tres `set not null` restantes** (`duration_min`, `sort_order`,
+  `guests.last_write_at`) → **3 fallos**, uno por columna
+  (`hazards: duration_min` / `sort_order` / `last_write_at`). Restaurado, `cmp` idéntico.
+
+Ninguna mutación sobrevivió: las cinco cláusulas de la migración y las dos guardas quedan cubiertas.
+
+### Decisiones
+
+- **Endurecer el servidor, no relajar el modelo local.** La alternativa era marcar esas columnas
+  `isOptional` en WatermelonDB, pero `event_id` es el ancla de tenencia: hacerlo opcional permitiría
+  filas locales sin evento, que no se pueden paginar ni atribuir a un propietario. Las otras
+  (`duration_min`, `sort_order`, `last_write_at`) son obligatorias de verdad en el dominio.
+- **`guests.last_write_at` entra en el alcance.** 0032 lo había dejado explícitamente fuera citando
+  la semántica de 0011 («NULL = epoch»). Ese razonamiento protege al *reloj enviado* por un cliente
+  en un `UPDATE`, y el trigger de 0011 lo sigue aplicando; lo que 0033 impide es que un `NULL` quede
+  *almacenado* y llegue al pull. Además 0004 ya lo había puesto `NOT NULL` en las otras cuatro
+  tablas LWW: `guests` era la excepción, no la regla. No es alcanzable desde la app (localmente es
+  obligatoria y `localToRemote` la rellena con el reloj del push si faltara).
+- **Una sola excepción, declarada y probada.** `audit_logs.created_at` queda anulable a propósito
+  (append-only, la escribe un trigger) y `remoteToLocal` la compensa; la guarda no la tolera por
+  «saber» que hay compensación, sino porque está declarada **y** un test prueba que el `null` no
+  llega a la fila local.
+- **Eliminar los huérfanos en la migración, no dejarlos.** Sin `event_id` no hay propietario, así
+  que la fila es invisible para toda política y para todo pull; conservarla sólo bloquearía el
+  `NOT NULL` para siempre.
+
+### Límites honestos
+
+- **No verificado contra Supabase real** (prohibido en el encargo) ni en dispositivo. La medición y
+  los tests usan PGlite (WASM) con roles y claims reales y el mismo SQL; el `NOT NULL`, el `23502` y
+  el `information_schema` son del motor PostgreSQL, no de un mock.
+- La migración **borra** filas hijas con `event_id` nulo. En un despliegue sano no existe ninguna
+  (el modelo local lo exige y ningún camino lo omite), pero si existieran, desaparecen: es
+  irreversible y por eso queda escrito acá y en el encabezado de 0033.
+- El dispositivo con una base local ya corrupta (fila con `null` en una columna requerida) no se
+  repara solo: `0033` evita que el `null` *llegue*, no sanea lo ya guardado. WatermelonDB rechazaría
+  esa fila en un pull previo, así que lo esperable es que nunca haya entrado.
+
+### Pendientes (actualizados)
+
+- Aplicar `0003…0033` a un proyecto Supabase real y repetir allí `test:rls:pg` y `test:sync:pg`
+  (prohibido en este encargo).
+- Cierre exacto de la carrera de commit (cursor lógico), opcional.
+- `event_members`/`event_invitations` no están en el espejo de sincronización ni en estas guardas:
+  se gestionan por su propio cliente (`membersClient.ts`, `invitationsClient.ts`). Si alguna vez se
+  sincronizan offline, necesitan el mismo trío de guardas (nombres, tipos, nulabilidad).
+

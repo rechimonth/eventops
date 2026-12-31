@@ -116,6 +116,26 @@ export const LOCAL_OPTIONAL_COLUMNS: Record<SyncTable, readonly string[]> = {
 // tenga un DEFAULT remoto, así que la omisión no deja la columna sin valor.
 export const PUSH_OMITS_WHEN_NULL: ReadonlySet<string> = new Set(['invite_slug']);
 
+// Contrato de nulabilidad en la dirección PULL (HITO 105). Una columna que el
+// modelo local exige (no está en LOCAL_OPTIONAL_COLUMNS) y que el servidor
+// admite nula llega al pull como `null`, y WatermelonDB rechaza asignar `null`
+// a una columna requerida: la fila nunca aparece en el dispositivo, sin error
+// visible. La única excepción admitida es una columna que `remoteToLocal`
+// compensa para que el null no llegue a la fila local; se declara acá y el guard
+// de paridad remoto exige que toda columna requerida localmente y anulable en el
+// servidor esté listada. `mapping.test.ts` prueba que la compensación ocurre.
+export const PULL_TOLERATES_NULL: Record<SyncTable, readonly string[]> = {
+  events: [],
+  guests: [],
+  providers: [],
+  budget_items: [],
+  timeline_nodes: [],
+  // `created_at` es anulable a propósito (append-only, escrito por trigger) y
+  // `remoteToLocal` lo rellena con `updated_at`.
+  audit_logs: ['created_at'],
+  payments: [],
+};
+
 export type RawRow = Record<string, unknown>;
 
 export interface TableChanges {

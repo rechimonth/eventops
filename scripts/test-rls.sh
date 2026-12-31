@@ -99,6 +99,7 @@ admin_psql "$DB_NAME" -f supabase/migrations/0029_event_restore_cascade.sql >/de
 admin_psql "$DB_NAME" -f supabase/migrations/0030_child_restore.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0031_timeline_created_at.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0032_required_timestamps_not_null.sql >/dev/null
+admin_psql "$DB_NAME" -f supabase/migrations/0033_child_tenant_anchor_not_null.sql >/dev/null
 
 echo "[rls] cargando fixtures (2 inquilinos)"
 admin_psql "$DB_NAME" -f supabase/tests/seed.sql >/dev/null

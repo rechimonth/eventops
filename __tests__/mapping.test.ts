@@ -5,6 +5,7 @@ import {
   TABLE_COLUMNS,
   LOCAL_OPTIONAL_COLUMNS,
   PUSH_OMITS_WHEN_NULL,
+  PULL_TOLERATES_NULL,
   isoToMs,
   localToRemote,
   maxUpdatedAtMs,
@@ -290,5 +291,43 @@ describe('paridad mapping <-> watermelonSchema', () => {
       rsvp_status: 'pending',
     });
     expect(withSlug.invite_slug).toBe('abc123');
+  });
+
+  // HITO 105: la excepción de pull sólo puede nombrar columnas que el modelo
+  // local exige y que están espejadas. Si no, sería una entrada muerta que
+  // taparía un hazard nuevo.
+  test('las excepciones de pull nombran columnas requeridas y espejadas', () => {
+    const mirrored = new Set(SYNC_TABLES.flatMap((t) => TABLE_COLUMNS[t as SyncTable]));
+    for (const table of SYNC_TABLES) {
+      const optional = new Set(LOCAL_OPTIONAL_COLUMNS[table as SyncTable]);
+      for (const column of PULL_TOLERATES_NULL[table as SyncTable]) {
+        expect(optional.has(column)).toBe(false);
+        expect(mirrored.has(column)).toBe(true);
+      }
+    }
+  });
+
+  // ...y la compensación tiene que existir de verdad: el null remoto no puede
+  // llegar a la fila local de una columna que WatermelonDB declara obligatoria.
+  test('audit_logs.created_at nulo se compensa en el pull', () => {
+    const local = remoteToLocal('audit_logs', {
+      id: 'a1',
+      event_id: 'e1',
+      actor: 'u1',
+      action: 'UPDATE',
+      entity: 'guests',
+      entity_id: 'g1',
+      created_at: null,
+      updated_at: ISO,
+    });
+    expect(local.created_at).toBe(MS);
+    // Sin `updated_at` tampoco queda nulo (cae a epoch).
+    const noClock = remoteToLocal('audit_logs', {
+      id: 'a2',
+      created_at: null,
+      updated_at: null,
+    });
+    expect(noClock.created_at).toBe(0);
+    expect(noClock.updated_at).toBe(0);
   });
 });

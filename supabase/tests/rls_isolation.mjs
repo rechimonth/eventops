@@ -278,6 +278,9 @@ await db.exec(readSql('supabase/migrations/0030_child_restore.sql'));
 await db.exec(readSql('supabase/migrations/0031_timeline_created_at.sql'));
 // HITO 102: `created_at` / `updated_at` obligatorios (el pull los exige).
 await db.exec(readSql('supabase/migrations/0032_required_timestamps_not_null.sql'));
+// HITO 105: el ancla de tenencia y los valores con DEFAULT dejan de admitir
+// NULL (el pull exige un valor en esas columnas locales).
+await db.exec(readSql('supabase/migrations/0033_child_tenant_anchor_not_null.sql'));
 
 const legacyRates = Object.fromEntries(
   (
@@ -1241,10 +1244,11 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0030_child_restore.sql'));
   await db.exec(readSql('supabase/migrations/0031_timeline_created_at.sql'));
   await db.exec(readSql('supabase/migrations/0032_required_timestamps_not_null.sql'));
+  await db.exec(readSql('supabase/migrations/0033_child_tenant_anchor_not_null.sql'));
 } catch {
   idempotent = false;
 }
-ok(idempotent, '0003..0032 can be applied twice (idempotent)');
+ok(idempotent, '0003..0033 can be applied twice (idempotent)');
 
 // HITO 58: re-aplicar 0017 no puede reabrir el borrado (idempotente y cerrado).
 const privsAfterReplay = (
