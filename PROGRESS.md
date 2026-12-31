@@ -5,6 +5,19 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 103 — una fila veneno no bloquea la tabla)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 respetado.** El clón arrancó en `main` (congelado en `9687a8e`) y **sin** `PROGRESS.md`
+  ni migración `0003`; se recuperó la rama real con `git fetch` + `git checkout -B` sobre
+  `FETCH_HEAD` = `aeffc6b` (HITO 102). No se creó una rama nueva; `git status` sólo mostraba
+  `.openhands/`. Los cuatro hitos del mandato siguen implementados (HITOS 1–103).
+- **Un hito, un defecto.** Esta sesión cierra el pendiente que arrastraban los HITOS 101/102 desde el
+  otro lado: la guarda miraba el esquema declarado, pero el **error** con que el servidor lo hace
+  cumplir (`23502`, `22xxx`) se trataba como transitorio.
+- `npm ci` (una sola vez, `--legacy-peer-deps`) → exit 0. `postgresql 17` instalado sólo para que
+  `rls:pg` corra de verdad (clúster temporal propio como rol no superusuario).
+
 ## Estado del entorno (ejecución HITO 102 — la guarda vigila precisión/escala y nulabilidad)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -10017,4 +10030,126 @@ superusuario).
   (prohibido en este encargo).
 - Cubrir la dirección inversa de nulabilidad (remoto NOT NULL vs. local opcional) si se expone una
   fuente de "opcional" local.
+- Cierre exacto de la carrera de commit (cursor lógico), opcional.
+
+## HITO 103 — Una fila veneno no bloquea la tabla: `23502`/`22xxx` son permanentes: COMPLETADO
+
+### El agujero
+
+`classifySyncError` clasificaba `23505` (unique), `23514` (check), `23503` (FK) y `42703`
+(columna ausente), pero **no** los dos grupos de errores en los que el servidor rechaza el **valor**
+enviado:
+
+- `23502` — `not_null_violation`: el esquema remoto exige una columna que el push no mandó.
+- clase `22` — `data exception`: `22003` overflow numérico, `22001` texto demasiado largo, `22P02`
+  representación inválida de uuid/fecha, etc.
+
+Todos caían en el `return` final (`kind: 'unknown'`, `retriable: true`). Y ahí no queda en un badge
+feo: `isolateFailures` **relanza** todo error reintentable
+(`src/sync/pushBatch.ts:116`), así que la única salida era abortar el push de esa tabla y dejar que
+WatermelonDB reintentara el cambio completo. Como reintentar reenvía exactamente el mismo payload,
+el resultado no podía cambiar nunca:
+
+1. **La tabla entera quedaba bloqueada**, no sólo la fila culpable: un upsert de PostgREST es
+   atómico por request, así que ninguna otra edición de esa tabla llegaba al servidor. El usuario
+   seguía editando offline y todo se acumulaba detrás de la fila veneno.
+2. **Nunca entraba en cuarentena**: sin `onRejected` no hay entrada en `rejectedRows`, así que la
+   pantalla mostraba el genérico "🔴 Error de Sync" sin decir qué fila ni por qué. Es justo la clase
+   de fallo que el mandato pide no esconder detrás de un estado genérico.
+3. Era **el síntoma exacto del pendiente del HITO 102**: un remoto `NOT NULL` que el push no llena
+   se manifiesta como `23502`; la guarda de esquema lo previene, y esto hace que, si igual ocurre,
+   se vea y no bloquee.
+
+### Reproducción (antes del arreglo)
+
+Un lote de tres `guests` con una fila de `full_name = null` en el medio, por el camino real
+(`pushRowsBatched` → `localToRemote` → upsert en PGlite con RLS real):
+
+```
+ok 59 - no row from the rejected batch was stored
+{
+  code: '23502',
+  message: 'null value in column "full_name" of relation "guests" violates not-null constraint',
+  ...
+}
+```
+
+La excepción **mató el proceso de la suite**: las ~70 aserciones siguientes nunca corrieron. Eso es
+el bloqueo de cabeza de línea, medido, no argumentado.
+
+### Qué se cambió
+
+- `src/sync/syncErrors.ts` (**+17 líneas**): helper `isPermanentDataCode(code)` →
+  `code.startsWith('22') || code === '23502' || code === '23P01'`, y una rama que los devuelve como
+  `kind: 'conflict', retriable: false` (el mismo cajón que `23505`/`23514`: violación de constraint,
+  requiere intervención humana). `statusForFailure('conflict')` = `'error'`, que es la etiqueta
+  honesta — no `'schema'` ("Esquema desactualizado"), porque un monto fuera de rango no es un
+  esquema viejo.
+  Se elige la **clase** `22` completa en lugar de enumerar códigos: toda `data exception` es un
+  problema del valor enviado, y una lista cerrada se rompería con el primer código nuevo.
+  De la clase `23` sólo entran `23502` y `23P01`; `23505`/`23514`/`23503` tienen su rama previa.
+- `__tests__/syncErrors.test.ts` (**+1 test**): `23502` y seis códigos de clase `22` son
+  `conflict`/no reintentables; `23503` sigue reintentable; `42703` sigue siendo `schema`.
+  `statusForFailure` de `22003` es `'error'`.
+- `supabase/tests/sync_two_users.mjs` (**+4 aserciones**), por el camino real:
+  - lote mixto de `guests` (2 buenas + 1 con `full_name = null`): `pushed=2, rejected=1`, la fila
+    culpable se reporta con `code: '23502'` y **las dos sanas llegan al servidor**;
+  - el mismo defecto por otro camino: `budget_items` con `amount = 1e12` (no entra en
+    `numeric(12,2)`) se aísla como `22003` y deja pasar el monto sano.
+
+### Pruebas (todas ejecutadas en esta sesión)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` | exit 0 |
+| `npx jest __tests__/syncErrors.test.ts` (**antes**) | **1 failed** (`23502` → `unknown`, `retriable: true`) |
+| `npm run test:sync:pg` (**antes**) | **crash** por `23502` tras la aserción 59 (defecto reproducido) |
+| `npm run test:sync:pg` (**después**) | **133 pasados**, 0 fallos (antes 129; +4) |
+| `npm run verify:all` (**estado final**) | **8/8 pasos ok**, exit 0 |
+| `npm run test:rls` (PGlite) | no ejecutado: no se tocó `rls_isolation.mjs` (la cobertura es `rls:pg`, que sí corrió) |
+
+`verify:all` final: `preflight` ok, `typecheck` ok, `logic` **1397** (+1), `lww` 30, `prune` 22+20,
+`sync:pg` **133** (+4), `sync:wm` 120, `rls:pg` **PASS** (PostgreSQL 17 real, clúster temporal
+propio, rol `rls_tester` no superusuario).
+
+**Mutation check** (romper, ver fallar, restaurar, `cmp`):
+- **M1 — quitar la rama nueva** → falla
+  `HITO 103: un valor que el servidor rechaza no se reintenta` (1 failed / 10 passed). Restaurado,
+  `cmp` idéntico.
+- **M2 — ampliar la regla a toda la clase `23`** (`code.startsWith('23')`) → la suite **sigue
+  verde**. No es un hueco del test: `23505`/`23514`/`23503` se resuelven en ramas **anteriores**, así
+  que el ensanchamiento no es observable desde el clasificador. Se registra tal cual (mutación que no
+  rompe = código de defensa redundante). El comentario del helper se corrigió para decir que esos
+  códigos "no llegan acá" en vez de "quedan fuera a propósito", que sugería una guarda viva.
+- **M3 — quitar `23P01`** → la suite **sigue verde**: no hay ninguna constraint de exclusión en el
+  esquema, así que `23P01` es defensa en profundidad, no algo que las pruebas dependan.
+
+### Decisiones
+
+- **`conflict`, no `schema`.** El estado `schema` se muestra como "🧩 Esquema desactualizado", que
+  sería mentira para un monto fuera de rango. `conflict` ("requiere intervención") es lo que
+  corresponde y no cambió la etiqueta de ningún caso previo.
+- **Clase `22` completa, clase `23` selectiva.** Lo que define la permanencia es si el mismo payload
+  puede dejar de fallar: para toda `data exception` la respuesta es no; para `23503` (FK) sí, si se
+  empuja el padre primero.
+- **No se tocó `isolateFailures`.** Su contrato (relanzar lo reintentable, bisecar lo permanente) ya
+  era el correcto desde el HITO 86; el defecto estaba en la entrada, no en la política.
+
+### Límites honestos
+
+- **No verificado contra Supabase real** (prohibido en el encargo) ni en dispositivo.
+- Las pruebas usan PGlite (WASM) con roles y claims reales; los mensajes/códigos de error de PostgREST
+  pueden diferir en el borde HTTP real, aunque el `code` de SQLSTATE es el mismo que devuelve
+  PostgREST en el cuerpo.
+- **La fila veneno sigue sin sincronizarse**: ahora entra en cuarentena con su causa visible, no se
+  arregla sola. El usuario tiene que corregir el dato o esperar la migración que lo permita.
+- La clasificación no distingue *qué* columna falló (el mensaje de Postgres sí lo trae y se guarda en
+  la entrada de la cuarentena), así que la UI muestra el mensaje, no un campo estructurado.
+
+### Pendientes (actualizados)
+
+- Aplicar `0003…0032` a un proyecto Supabase real y repetir allí `test:rls:pg` y `test:sync:pg`
+  (prohibido en este encargo).
+- Exponer una fuente legible de "opcional" local para afirmar la nulabilidad en la dirección inversa
+  (remoto `NOT NULL` vs. local opcional) — sigue abierto; `23502` ya no es invisible.
 - Cierre exacto de la carrera de commit (cursor lógico), opcional.

@@ -11,7 +11,7 @@ export type SyncErrorKind =
   | 'auth' // 401 / JWT vencido: el refresh de sesión puede resolverlo
   | 'forbidden' // 403 / RLS: falta permiso, reintentar no lo arregla
   | 'schema' // tabla/columna ausente: falta aplicar una migración
-  | 'conflict' // violación de constraint: requiere intervención
+  | 'conflict' // violación de constraint o valor no representable: requiere intervención
   | 'server' // 5xx del backend: transitorio
   | 'crypto' // cifrado en reposo sin llave / dato ilegible: requiere decisión humana
   | 'unknown';
@@ -53,6 +53,21 @@ const SCHEMA_PATTERNS = [
   /column .* does not exist/i,
   /relation .* does not exist/i,
 ];
+
+/**
+ * HITO 103: errores en los que el servidor rechaza el VALOR enviado.
+ *
+ * Reintentar reenvía el mismo payload, así que son permanentes por definición.
+ * Clase 22 (`data exception`): overflow numérico, texto demasiado largo,
+ * representación inválida de uuid/fecha. De la clase 23 (`integrity
+ * constraint`) solo los que no dependen del orden del push: NOT NULL y
+ * exclusión. `23505`/`23514`/`23503` no llegan acá: tienen su rama previa
+ * (y la FK sí se resuelve empujando el padre primero).
+ */
+function isPermanentDataCode(code: string | undefined): boolean {
+  if (!code) return false;
+  return code.startsWith('22') || code === '23502' || code === '23P01';
+}
 
 function field(error: unknown, key: string): unknown {
   return error && typeof error === 'object' ? (error as Record<string, unknown>)[key] : undefined;
@@ -128,6 +143,16 @@ export function classifySyncError(error: unknown): SyncFailure {
   if (code === '23503') {
     // FK: puede ser orden de push (hijo antes que padre); reintentar sirve.
     return { ...base, kind: 'conflict', retriable: true };
+  }
+
+  // HITO 103: el servidor rechaza el VALOR, no la conectividad. Reintentar
+  // reenvía el mismo payload, así que nunca se arregla: sin esto el error caía
+  // en `unknown` reintentable, `isolateFailures` relanzaba el lote y una sola
+  // fila veneno bloqueaba el push de esa tabla para siempre (sin cuarentena ni
+  // visibilidad). La clase 22 (data exception) es siempre un problema del
+  // valor; de la clase 23 solo los que no dependen del orden del push.
+  if (isPermanentDataCode(code)) {
+    return { ...base, kind: 'conflict', retriable: false };
   }
 
   if ((status !== undefined && status >= 500) || code === 'PGRST500') {

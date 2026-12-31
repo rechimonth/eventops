@@ -60,6 +60,25 @@ describe('clasificación de errores de sync (HITO 5)', () => {
     });
   });
 
+  test('HITO 103: un valor que el servidor rechaza no se reintenta', () => {
+    // NOT NULL: el esquema remoto exige una columna que el push no mandó.
+    expect(
+      classifySyncError({ code: '23502', message: 'null value in column "full_name" violates not-null' }),
+    ).toMatchObject({ kind: 'conflict', retriable: false, code: '23502' });
+    // Clase 22 = data exception: el valor en sí no entra en el servidor.
+    for (const code of ['22001', '22003', '22P02', '22007', '22008', '22023']) {
+      expect(classifySyncError({ code, message: 'bad value' })).toMatchObject({
+        kind: 'conflict',
+        retriable: false,
+      });
+    }
+    // La FK sigue reintentándose: depende del orden del push, no del valor.
+    expect(classifySyncError({ code: '23503' }).retriable).toBe(true);
+    // Y la columna ausente sigue siendo `schema`, no `conflict`.
+    expect(classifySyncError({ code: '42703' }).kind).toBe('schema');
+    expect(statusForFailure(classifySyncError({ code: '22003' }))).toBe('error');
+  });
+
   test('5xx => server reintentable; desconocido => unknown reintentable', () => {
     expect(classifySyncError({ status: 503, message: 'unavailable' })).toMatchObject({
       kind: 'server',

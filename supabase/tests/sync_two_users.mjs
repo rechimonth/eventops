@@ -814,6 +814,80 @@ const evilStored = await rows(
 );
 ok(evilStored.length === 0, 'no row from the rejected batch was stored');
 
+// ---- HITO 103: un valor inválido no puede bloquear la tabla entera ---------
+// Un lote es atómico: si el error es reintentable, `isolateFailures` lo relanza,
+// nada avanza y WatermelonDB reintenta para siempre. Un valor que el servidor
+// rechaza (NOT NULL, overflow) nunca se arregla reintentando: hay que aislar la
+// fila veneno y dejar pasar el resto del lote.
+const goodIds = [randomUUID(), randomUUID()];
+const poisonId = randomUUID();
+const mixedBatch = [
+  localGuest(goodIds[0], evA, 'Mixed good 1', T2),
+  // `full_name` es NOT NULL en Postgres (23502) y el push lo manda en null.
+  localGuest(poisonId, evA, 'Mixed poison', T2, { full_name: null }),
+  localGuest(goodIds[1], evA, 'Mixed good 2', T2),
+];
+const mixedRejected = [];
+const mixedResult = await pushRowsBatched(pushBatchClient(A).client, 'guests', mixedBatch, {
+  now: T2,
+  writer: A,
+  onRejected: (table, row, error) => {
+    mixedRejected.push({ table, id: row.id, code: error?.code });
+  },
+});
+ok(
+  mixedResult.pushed === goodIds.length && mixedResult.rejected === 1,
+  `a NOT NULL value is quarantined without blocking its batch (pushed=${mixedResult.pushed}, rejected=${mixedResult.rejected})`,
+);
+ok(
+  mixedRejected.length === 1 &&
+    mixedRejected[0].id === poisonId &&
+    mixedRejected[0].code === '23502' &&
+    classifySyncError({ code: mixedRejected[0].code }).retriable === false,
+  'the offending row is reported with code 23502 as permanent',
+);
+const mixedStored = await rows(
+  'select id::text as id from public.guests where id in ($1, $2) order by id::text',
+  goodIds,
+);
+ok(
+  mixedStored.length === goodIds.length,
+  'the healthy rows of the same batch still reach the server',
+);
+
+// Mismo defecto por el otro camino: un monto que no entra en numeric(12,2)
+// (22003) tampoco se arregla reintentando.
+const goodBudgetId = randomUUID();
+const poisonBudgetId = randomUUID();
+const budgetRow = (id, amount) => ({
+  id,
+  event_id: evA,
+  concept: `Poison budget ${id.slice(0, 8)}`,
+  amount,
+  tax_rate: 0.21,
+  is_deleted: false,
+  last_write_at: ms(T2),
+  created_at: ms(T2),
+  updated_at: ms(T2),
+});
+const budgetRejected = [];
+const budgetResult = await pushRowsBatched(
+  pushBatchClient(A).client,
+  'budget_items',
+  [budgetRow(goodBudgetId, 1500.5), budgetRow(poisonBudgetId, 1e12)],
+  {
+    now: T2,
+    writer: A,
+    onRejected: (table, row, error) => {
+      budgetRejected.push({ table, id: row.id, code: error?.code });
+    },
+  },
+);
+ok(
+  budgetResult.pushed === 1 && budgetResult.rejected === 1 && budgetRejected[0]?.code === '22003',
+  `an out-of-range amount is quarantined as 22003 (pushed=${budgetResult.pushed}, rejected=${budgetResult.rejected}, code=${budgetRejected[0]?.code})`,
+);
+
 // Eventos sin owner_id dentro de un lote toman auth.uid().
 const autoIds = [randomUUID(), randomUUID()];
 const autoEvents = autoIds.map((id, i) => ({
