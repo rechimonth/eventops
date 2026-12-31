@@ -5,6 +5,23 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 107 — un error inesperado ya no aborta el suite RLS)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 respetado.** `node scripts/preflight-branch.mjs` → OK. El clón arrancó en `main`
+  (congelado en `9687a8e`) y **sin** `PROGRESS.md` ni migración `0003`; se recuperó la rama real con
+  `git fetch origin openhands/eventops-sync-hardening` + `git checkout -B … FETCH_HEAD` = `41f6ffa`
+  (HITO 106). No se creó una rama nueva; `git status` sólo mostraba `.openhands/`. Los cuatro hitos
+  del mandato siguen implementados (HITOS 1–107).
+- **Un hito, un defecto.** Esta sesión cierra el pendiente nº 1 que dejó anotado el HITO 106: su
+  mutación M1 abortaba el suite con una excepción no capturada, sin resumen y sin llegar nunca a las
+  guardas estructurales.
+- `npm ci` (una sola vez, `--legacy-peer-deps`) → exit 0. `postgresql 17` instalado sólo para que
+  `rls:pg` corra de verdad (clúster temporal propio como rol no superusuario).
+- **Baseline re-verificado:** `npm run verify:all` → **8/8 pasos ok**, exit 0 (preflight, typecheck,
+  logic **1408**, lww 30, prune 22+20, sync:pg **159**, sync:wm **120**, rls:pg PASS). Idéntico al
+  HITO 106: sin regresión. `npm run test:rls` pasó de 292 a **294** aserciones.
+
 ## Estado del entorno (ejecución HITO 106 — el HITO 1 se rehizo por no recuperar la rama)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -10572,3 +10589,102 @@ sync:wm 120, rls:pg PASS.
 - `event_members`/`event_invitations` no están en el espejo de sincronización ni en estas guardas:
   se gestionan por su propio cliente. Si alguna vez se sincronizan offline, necesitan el mismo trío
   de guardas (nombres, tipos, nulabilidad).
+
+## HITO 107 — Un error inesperado ya no aborta el suite RLS: COMPLETADO
+
+### El defecto (lo destapó M1 del HITO 106)
+
+`supabase/tests/rls_isolation.mjs` es un cuerpo lineal con `await` de nivel superior: el esquema, las
+migraciones, las fixtures y las aserciones comparten estado y se ejecutan en orden. Ninguna aserción
+está envuelta y las sentencias de preparación van sueltas. Resultado, reproducido en esta sesión con
+`with check (true)` en `events_owner_update`:
+
+```
+43:not ok - A cannot hand its own event to B (expected rejection, got success)
+...
+Error: 42501 new row violates row-level security policy for table "guests"
+    query: "insert into public.guests (event_id, full_name) values ($1, 'new guest') returning id"
+Node.js v24.22.3            <-- crash: sin resumen y sin resumen final
+```
+
+Es decir: la política permisiva **sí** se detectaba por comportamiento, pero el suite moría antes de
+llegar a las dos guardas estructurales del HITO 106 (lo único que nombra la política culpable) y sin
+imprimir `RLS isolation: N passed, M failed`. Un fallo de seguridad se reportaba como un crash.
+
+### Qué se cambió
+
+Sólo `supabase/tests/rls_isolation.mjs` (**+90 / −17**). No se reindentó el cuerpo: el `try` se abre
+justo antes del cuerpo y se cierra justo antes de las guardas, para que el diff siga siendo revisable.
+
+1. **El cuerpo va dentro de un `try`.** Un error inesperado se guarda en `aborted` y se reporta en una
+   línea (`[rls] unexpected error: 42501 new row violates …`), sin la pila de WASM de PGlite (sólo se
+   imprimen hasta 3 marcos del propio archivo).
+2. **Aserción nueva `HITO 107`**: `aborted === null`, «the behaviour stage reached its end without an
+   unexpected error». Es lo que convierte el crash en un `not ok` contabilizado.
+3. **Guardas estructurales con su propio `try`/`catch`**: si el esquema no llegó a aplicarse, la
+   consulta a `pg_policies` fallaría y volvería a tumbar la corrida justo antes del resumen. El
+   `catch` lo reporta como `HITO 107: the structural guards could not run`.
+4. **Prechequeo positivo `HITO 107`**: las dos guardas del HITO 106 buscan «que no haya nada malo», y
+   un esquema sin migrar las haría pasar **en vacío** (cero políticas `true` porque cero políticas).
+   La nueva aserción exige que las 6 tablas existan, tengan `relrowsecurity = true` y al menos una
+   política.
+5. `dataTables`, `as()` y `rows()` se declararon **antes** del `try`. Estaban en medio del cuerpo y un
+   `const`/`function` dentro de un bloque no es visible después del `catch`; sin este movimiento el
+   resumen y las guardas hubieran fallado por `ReferenceError`.
+
+### Pruebas (ejecutadas en esta sesión)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm run test:rls` (PGlite) **antes** | 292 pasados, 0 fallos |
+| `npm run test:rls` (PGlite) **después** | **294 pasados**, 0 fallos (+2: `aborted` y prechequeo) |
+| `npm run verify:all` (**estado final**) | **8/8 pasos ok**, exit 0 |
+
+`verify:all` final: preflight ok, typecheck ok, logic 1408, lww 30, prune 22+20, sync:pg 159,
+sync:wm 120, rls:pg PASS — idéntico al HITO 106.
+
+**Mutation checks** (romper, ver fallar, restaurar, `cmp` idéntico):
+
+- **M1 — `events_owner_update` con `with check (true)`** (la mutación del HITO 106).
+  - *Antes*: crash en la línea del `insert into public.guests`, sin resumen (≈1000 líneas de pila).
+  - *Después*: `41 passed, 3 failed`, exit 1, **49 líneas** de salida, y las tres fallas son
+    legibles: la de comportamiento, `HITO 107: the behaviour stage reached its end … (got 42501 …)` y
+    `HITO 106: no permissive policy on event data uses \`true\` … (got events.events_owner_update)`.
+    **La guarda que nombra la política culpable ahora sí se ejecuta.**
+- **M2 — quitar el `WITH CHECK` de `events_owner_update`**: `292 passed, 1 failed`, reportado por
+  `HITO 106: every permissive INSERT/UPDATE policy declares WITH CHECK (got events.events_owner_update)`.
+  La aserción `HITO 107` pasa, como debe: sin `WITH CHECK` no hay error observable.
+- **M3 — RLS desactivado en `audit_logs` por una migración tardía** (`0033` + `disable row level
+  security`): `290 passed, 4 failed`, y una es
+  `HITO 107: the 6 event tables have RLS enabled and at least one policy (got audit_logs:NO-RLS/2, …)`.
+  Las guardas del HITO 106 siguen pasando en ese escenario, que es exactamente por qué hacía falta
+  el prechequeo.
+- **M4 — comentar `alter table public.events enable row level security;` en `0003`** → **294 pasan**:
+  *no rompe*. `schema.sql` (línea 79) ya la activa y `0003` la repite; es defensa redundante, no un
+  hueco. Registrado como mutación que revela código de sólo defensa.
+
+### Límites honestos
+
+- **No se reanuda la ejecución.** Tras la excepción no corren las aserciones posteriores: su estado
+  depende del paso que falló, y seguir con estado envenenado produciría una cascada de fallos
+  engañosos. Lo que se garantiza es *reporte completo*: resumen, exit code 1, guardas estructurales y
+  una aserción que dice «el cuerpo no llegó al final».
+- El `catch` de las guardas es código de sólo defensa: ninguna mutación realista hace fallar la
+  consulta a `pg_policies` (el prechequeo del punto 4 cubre el caso «esquema sin aplicar» de forma
+  positiva y demostrable, M3).
+- El prechequeo cuenta políticas, no las clasifica: `events` con 1 política (la de colaboradores de
+  `0010`) pasaría. La clasificación la hacen las guardas del HITO 106 y las 292 aserciones de
+  comportamiento.
+- Sigue sin verificarse contra un Supabase real (prohibido en el encargo).
+
+### Pendientes (actualizados)
+
+- Aplicar `0003…0033` a un proyecto Supabase real y repetir allí `test:rls:pg` y `test:sync:pg`
+  (prohibido en este encargo).
+- Cierre exacto de la carrera de commit (cursor lógico), opcional.
+- `event_members`/`event_invitations` no están en el espejo de sincronización ni en estas guardas:
+  se gestionan por su propio cliente. Si alguna vez se sincronizan offline, necesitan el mismo trío
+  de guardas (nombres, tipos, nulabilidad).
+- El suite RLS sigue siendo lineal: una excepción corta la cola de aserciones (reportada, no
+  silenciosa, ver límites). Trocearlo por secciones exigiría hojear el estado compartido; queda como
+  mejora opcional, no como defecto.

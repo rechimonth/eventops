@@ -84,6 +84,42 @@ const sameSet = (actual, expected) => {
 const db = new PGlite();
 await db.waitReady;
 
+// HITO 107: declarados antes del `try` del cuerpo para que el resumen y las
+// guardas estructurales (que corren después del `catch`) los sigan viendo.
+const dataTables = "'events','guests','providers','budget_items','timeline_nodes','audit_logs'";
+
+async function as(role, userId, fn, email) {
+  await db.exec('reset role');
+  const claims = userId
+    ? JSON.stringify(email ? { sub: userId, role, email } : { sub: userId, role })
+    : '';
+  await db.query("select set_config('request.jwt.claims', $1, false)", [claims]);
+  await db.exec(`set role ${role}`);
+  try {
+    return await fn();
+  } finally {
+    await db.exec('reset role');
+    await db.query("select set_config('request.jwt.claims', '', false)");
+  }
+}
+
+const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
+
+// HITO 107: el cuerpo del suite es lineal y su estado está encadenado, así que
+// una excepción inesperada en un paso de preparación abortaba la corrida
+// entera: sin resumen, sin código de salida legible y —lo más grave— sin llegar
+// nunca a las guardas estructurales del HITO 106 que van al final. Una política
+// permisiva quedaba así reportada como un crash en vez de como un fallo.
+//
+// El cuerpo se ejecuta dentro de este `try`. Un error inesperado no se silencia:
+// se anota y la aserción `HITO 107` de más abajo lo cuenta como fallo. Lo que
+// sigue después del `catch` (guardas estructurales + resumen) siempre corre.
+//
+// Límite honesto: no se reanuda la ejecución. Las aserciones posteriores a la
+// excepción no se ejecutan, porque su estado depende del paso que falló.
+let aborted = null;
+try {
+
 // Supabase-compatible auth emulation: auth.uid() reads the JWT claims GUC.
 await db.exec(`
   do $$
@@ -352,7 +388,6 @@ await db.query(
 );
 ok(true, 'HITO 59: 0.105 is accepted as a canonical rate');
 
-const dataTables = "'events','guests','providers','budget_items','timeline_nodes','audit_logs'";
 const leftoverDeletePolicies = (
   await db.query(
     `select tablename, policyname from pg_policies
@@ -393,22 +428,6 @@ ok(
   'HITO 58: membership/invitation DELETE policies are untouched (access revocation)',
 );
 
-async function as(role, userId, fn, email) {
-  await db.exec('reset role');
-  const claims = userId
-    ? JSON.stringify(email ? { sub: userId, role, email } : { sub: userId, role })
-    : '';
-  await db.query("select set_config('request.jwt.claims', $1, false)", [claims]);
-  await db.exec(`set role ${role}`);
-  try {
-    return await fn();
-  } finally {
-    await db.exec('reset role');
-    await db.query("select set_config('request.jwt.claims', '', false)");
-  }
-}
-
-const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
 // ---- Fixtures: two independent owners -------------------------------------
 const A = randomUUID();
@@ -2732,6 +2751,24 @@ ok(
   'HITO 91: the remaining 4 tombstones are still reachable after a mid-sweep restore',
 );
 
+} catch (e) {
+  aborted = e;
+  // Sólo los marcos del propio suite: la pila de PGlite son cientos de líneas
+  // de WASM que no dicen nada.
+  const frames = String(e?.stack ?? '')
+    .split('\n')
+    .filter((line) => line.includes('rls_isolation.mjs'))
+    .slice(0, 3);
+  console.error(`[rls] unexpected error: ${e?.code ?? ''} ${e?.message ?? e}`.replace(/\s+/g, ' ').trim());
+  if (frames.length > 0) console.error(frames.join('\n'));
+}
+
+ok(
+  aborted === null,
+  `HITO 107: the behaviour stage reached its end without an unexpected error (got ${
+    aborted ? `${aborted.code ?? ''} ${aborted.message ?? aborted}`.replace(/\s+/g, ' ').trim() : 'none'
+  })`,
+);
 
 // ==========================================================================
 // HITO 106: ninguna política de datos del evento puede quedar permisiva.
@@ -2747,6 +2784,33 @@ ok(
 // deliberada y correcta (no puede conceder nada, sólo restar), como
 // `providers_dependency_tenant_update` de 0014.
 // ==========================================================================
+// HITO 107: las guardas también se envuelven. Si el esquema no llegó a aplicarse
+// (una migración abortó antes), la consulta a `pg_policies` fallaría y volvería a
+// tumbar la corrida justo antes del resumen.
+try {
+
+// HITO 107: las dos guardas del HITO 106 son consultas de "no debe haber nada
+// malo", así que un esquema sin aplicar (una migración que abortó antes) las
+// haría pasar en vacío: cero políticas `true` porque cero políticas. Este
+// prechequeo positivo es el que distingue "todo limpio" de "no hay nada".
+const guarded = await rows(
+  `select c.relname as table_name,
+          c.relrowsecurity as rls_enabled,
+          (select count(*)::int from pg_policies p
+            where p.schemaname = 'public' and p.tablename = c.relname) as policy_count
+     from pg_class c
+     join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = 'public'
+      and c.relname in (${dataTables})
+    order by 1`,
+);
+ok(
+  guarded.length === 6 && guarded.every((r) => r.rls_enabled && r.policy_count > 0),
+  `HITO 107: the 6 event tables have RLS enabled and at least one policy (got ${
+    guarded.map((r) => `${r.table_name}:${r.rls_enabled ? 'rls' : 'NO-RLS'}/${r.policy_count}`).join(', ') || 'no tables'
+  })`,
+);
+
 const loosePolicies = await rows(
   `select tablename || '.' || policyname as name
      from pg_policies
@@ -2775,6 +2839,14 @@ ok(
   missingCheck.length === 0,
   `HITO 106: every permissive INSERT/UPDATE policy declares WITH CHECK (got ${missingCheck.map((r) => r.name).join(', ') || 'none'})`,
 );
+
+} catch (e) {
+  ok(
+    false,
+    `HITO 107: the structural guards could not run (got ${`${e?.code ?? ''} ${e?.message ?? e}`.replace(/\s+/g, ' ').trim()})`,
+  );
+  console.error(e?.stack ?? '');
+}
 
 await db.close();
 
