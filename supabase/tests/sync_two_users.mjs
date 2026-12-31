@@ -22,7 +22,10 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { pushPull } = require('../../.test-build/src/db/sync.js');
-const { splitRemoteRows, TABLE_COLUMNS, SYNC_TABLES } = require('../../.test-build/src/sync/mapping.js');
+const {
+  splitRemoteRows, TABLE_COLUMNS, SYNC_TABLES,
+  DATE_COLUMNS, NUMBER_COLUMNS, BOOLEAN_COLUMNS, JSON_COLUMNS,
+} = require('../../.test-build/src/sync/mapping.js');
 const { classifySyncError } = require('../../.test-build/src/sync/syncErrors.js');
 const {
   pushRowsBatched,
@@ -1088,7 +1091,7 @@ const bSeesChild = await as('authenticated', B, () =>
 );
 ok(bSeesChild.length === 0, "HITO 90: B never sees A's restored child");
 
-// ---- HITO 100: el espejo local y el esquema remoto coinciden ---------------
+// ---- HITO 100/101: el espejo local y el esquema remoto coinciden -----------
 //
 // `localToRemote` arma el upsert recorriendo `TABLE_COLUMNS`. Una columna del
 // espejo que no exista en Postgres hace que TODO upsert de esa tabla sea
@@ -1096,14 +1099,39 @@ ok(bSeesChild.length === 0, "HITO 90: B never sees A's restored child");
 // nunca del dispositivo. Y una columna remota que falte en el espejo se pierde
 // en silencio al traerla. Esto se vigila columna por columna, en las dos
 // direcciones, contra el esquema real y no contra una foto del `schema.sql`.
+//
+// HITO 101: además del NOMBRE se vigila el TIPO. Un `timestamptz` que se
+// degrade a `timestamp` (sin zona) o a `text` no rompe el upsert, así que el
+// 42703 de HITO 100 no lo detecta: rompe el orden del cursor de pull
+// (`updated_at > lastPulledAt`) y el LWW de `0011`, que comparan los valores
+// como instantes. La categoría esperada de cada columna sale de las mismas
+// constantes con las que `localToRemote` decide cómo serializarla, no de una
+// lista paralela que pueda desincronizarse.
+const REMOTE_TYPES_BY_KIND = {
+  // epoch ms local <-> instante remoto. `timestamp with time zone` es lo único
+  // que preserva el instante sin ambigüedad de zona horaria.
+  date: new Set(['timestamp with time zone']),
+  number: new Set(['numeric', 'integer', 'bigint', 'smallint', 'double precision', 'real', 'decimal']),
+  boolean: new Set(['boolean']),
+  json: new Set(['jsonb', 'json']),
+  // Texto y uuid se guardan como string local; `coerce` no los toca.
+  string: new Set(['text', 'character varying', 'uuid']),
+};
+const remoteKindOf = (column) => {
+  if (DATE_COLUMNS.has(column)) return 'date';
+  if (NUMBER_COLUMNS.has(column)) return 'number';
+  if (BOOLEAN_COLUMNS.has(column)) return 'boolean';
+  if (JSON_COLUMNS.has(column)) return 'json';
+  return 'string';
+};
 for (const table of SYNC_TABLES) {
-  const remoteCols = (
-    await rows(
-      `select column_name from information_schema.columns
-        where table_schema = 'public' and table_name = $1`,
-      [table],
-    )
-  ).map((r) => r.column_name);
+  const remote = await rows(
+    `select column_name, data_type from information_schema.columns
+      where table_schema = 'public' and table_name = $1`,
+    [table],
+  );
+  const remoteCols = remote.map((r) => r.column_name);
+  const remoteType = new Map(remote.map((r) => [r.column_name, r.data_type]));
   const mirror = TABLE_COLUMNS[table];
   const missingInDb = mirror.filter((c) => !remoteCols.includes(c));
   const missingInMirror = remoteCols.filter((c) => !mirror.includes(c));
@@ -1114,6 +1142,20 @@ for (const table of SYNC_TABLES) {
   ok(
     missingInMirror.length === 0,
     `${table}: every remote column is mirrored locally (missing: ${missingInMirror.join(',') || 'none'})`,
+  );
+  // Sólo se comparan tipos de columnas que existen a ambos lados; una columna
+  // ausente ya la reporta la guarda de nombres de arriba.
+  const typeMismatches = mirror
+    .filter((c) => remoteType.has(c))
+    .map((c) => {
+      const kind = remoteKindOf(c);
+      const actual = remoteType.get(c);
+      return REMOTE_TYPES_BY_KIND[kind].has(actual) ? null : `${c}=${actual} (want ${kind})`;
+    })
+    .filter(Boolean);
+  ok(
+    typeMismatches.length === 0,
+    `${table}: every mirrored column has the expected remote type (${typeMismatches.join(', ') || 'ok'})`,
   );
 }
 

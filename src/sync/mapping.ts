@@ -87,7 +87,7 @@ export const NUMBER_COLUMNS: ReadonlySet<string> = new Set([
   'sort_order',
 ]);
 
-const BOOLEAN_COLUMNS: ReadonlySet<string> = new Set(['is_deleted']);
+export const BOOLEAN_COLUMNS: ReadonlySet<string> = new Set(['is_deleted']);
 
 // Columnas jsonb en Supabase. WatermelonDB solo guarda string/number/boolean,
 // así que la bitácora guarda su `diff` como texto JSON.

@@ -1,9 +1,21 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-30
+Actualizado: 2026-12-31
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
+
+## Estado del entorno (ejecución HITO 101 — la guarda de esquema vigila el TIPO, no sólo el NOMBRE)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 respetado.** El clón arrancó en `main` (congelado en `9687a8e`) y **sin** `PROGRESS.md`
+  ni migración `0003`; se recuperó la rama real con `git fetch` + `git checkout -B` sobre
+  `FETCH_HEAD` = `d296374` (HITO 100). No se creó una rama nueva; `git status` sólo mostraba
+  `.openhands/`. Los cuatro hitos del mandato siguen implementados (HITOS 1–100).
+- **Un hito, un defecto.** Esta sesión cierra el pendiente que el HITO 100 dejó abierto:
+  la guarda de paridad de esquema comparaba **nombres** de columna pero no **tipos**.
+- `npm ci` (una sola vez, `--legacy-peer-deps`) → exit 0. `postgresql 17` instalado sólo para
+  `rls:pg` (clúster temporal propio como rol no superusuario).
 
 ## Estado del entorno (ejecución HITO 100 — el cronograma vuelve a viajar)
 
@@ -9768,3 +9780,108 @@ no superusuario — RLS se ejerce, no se elude).
 - Cierre exacto de la carrera de commit (cursor lógico), opcional.
 - Extender la guarda de paridad a **tipos** de columna (`timestamp` local vs `timestamptz` remoto),
   no sólo nombres: hoy un cambio de tipo pasaría inadvertido igual que pasó `created_at`.
+
+## HITO 101 — La guarda de esquema vigila el TIPO, no sólo el NOMBRE: COMPLETADO
+
+### El agujero
+
+El HITO 100 agregó una guarda de paridad de columnas entre `src/sync/mapping.ts`
+(`TABLE_COLUMNS`) y el esquema real (`information_schema`), pero sólo comparaba **nombres**. Un
+`timestamptz` que se degrade a `timestamp` (sin zona) o a `text` **no** rompe el upsert, así que el
+`42703` de HITO 100 no lo detecta: el push sigue "funcionando" y el defecto aparece en otro lado.
+Dos comparaciones del servidor dependen de que esas columnas sean instantes reales:
+
+- el cursor de pull incremental (`updated_at > lastPulledAt`), y
+- el LWW de `0011` (`last_write_at` comparado como instante).
+
+Con `updated_at`/`last_write_at` en `text`, el orden pasa a ser lexicográfico: funciona de casualidad
+con ISO-8601 en UTC y se rompe en cuanto entra un desfase de zona o un formato distinto — filas que
+no se traen (cursor congelado) o conflictos resueltos al revés. Es la misma clase de fallo silencioso
+que el `created_at` ausente del HITO 100, pero por tipo en vez de por nombre.
+
+### Estado real verificado (no asumido)
+
+Se volcó `information_schema.columns` (`column_name`, `data_type`, `udt_name`) del esquema completo
+(`schema.sql` + `0002…0031`) para las siete tablas. **Hoy no hay ningún desajuste**: todas las
+columnas de fecha son `timestamp with time zone`, `amount`/`tax_rate` son `numeric`, los enteros son
+`integer`, `venue_lat`/`venue_lng` son `double precision`, `is_deleted` es `boolean`, `diff` es
+`jsonb`. Es decir: esto **no** corrige un bug vivo, cierra la mitad que faltaba de la guarda para que
+una regresión de tipo no vuelva a pasar inadvertida. Se registra así, sin maquillaje.
+
+### Qué se cambió
+
+- `src/sync/mapping.ts`: se exporta `BOOLEAN_COLUMNS` (antes era `const` privada). Es la única de las
+  cuatro categorías que no estaba exportada; la guarda necesita las cuatro para derivar el tipo
+  esperado de cada columna. Cambio puramente aditivo (un `export`).
+- `supabase/tests/sync_two_users.mjs` (**+7 aserciones**, una por tabla): la misma consulta que ya
+  traía los nombres ahora trae también `data_type`. Para cada columna espejada se deriva su
+  **categoría esperada** de las mismas constantes con las que `localToRemote` decide cómo
+  serializarla —`DATE_COLUMNS`→`date`, `NUMBER_COLUMNS`→`number`, `BOOLEAN_COLUMNS`→`boolean`,
+  `JSON_COLUMNS`→`json`, resto→`string`— y se afirma que el `data_type` remoto cae en el conjunto
+  permitido de esa categoría. El mensaje nombra la columna, el tipo real y la categoría esperada
+  (`event_date=timestamp without time zone (want date)`), así que el fallo se explica solo.
+  Sólo se comparan tipos de columnas presentes a ambos lados; una columna ausente ya la reporta la
+  guarda de nombres del HITO 100.
+
+### Por qué la categoría sale de las constantes de `mapping.ts`
+
+Una lista de tipos paralela escrita a mano en el test podría desincronizarse igual que se
+desincronizó el espejo. Atando la categoría esperada a `DATE_COLUMNS`/`NUMBER_COLUMNS`/etc., si
+mañana alguien agrega una columna a `NUMBER_COLUMNS` la guarda ya exige el tipo numérico sin tocar el
+test; y si cambia la constante de serialización, cambia también lo que la guarda espera.
+
+### Pruebas (todas ejecutadas en esta sesión)
+
+| Comando | Resultado |
+|---------|-----------|
+| `npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps` | exit 0 |
+| `npm run test:sync:pg` (**después**) | **111 pasados**, 0 fallos (antes 104; +7 de tipos) |
+| `npm run test:rls:pg` (PostgreSQL 17, rol `rls_tester` no superusuario) | **PASS** |
+| `npm run verify:all` (**estado final**) | **8/8 pasos ok**, exit 0 |
+| `npm run test:logic` | 1396 pasados |
+| `npm run test:lww` | 30 pasados |
+| `npm run test:prune` | 22 + 20 pasados |
+| `npm run test:sync:wm` | 120 pasados |
+
+`verify:all` final: `preflight` ok, `typecheck` ok, `logic` **1396**, `lww` 30, `prune` 22+20,
+`sync:pg` **111**, `sync:wm` 120, `rls:pg` **PASS** (clúster temporal propio, RLS ejercida, no
+eludida).
+
+**Mutation check** (romper, ver fallar, restaurar, `cmp`):
+- **M1 — tipo temporal.** `schema.sql`: `events.event_date timestamptz` → `timestamp` (sin zona).
+  La suite muere con
+  `not ok - events: every mirrored column has the expected remote type (event_date=timestamp without time zone (want date))`.
+  Restaurado con `cmp` idéntico.
+- **M2 — tipo numérico.** `schema.sql`: `budget_items.amount numeric(12,2)` → `text`. La suite muere
+  con `not ok - budget_items: ... (amount=text (want number))`. Restaurado con `cmp` idéntico.
+- Las dos mutaciones prueban las dos categorías donde un cambio de tipo es más plausible y más
+  peligroso (instante y número). El resto de las tablas sigue en `ok` en ambos casos, o sea la guarda
+  señala la tabla y la columna exactas, no un fallo genérico.
+
+### Decisiones
+
+- **Sin migración.** No hay defecto de esquema que corregir hoy (el volcado lo confirma); agregar una
+  migración "por las dudas" sería ruido. La guarda vive donde tiene que vivir: en el test que ya
+  corre contra el esquema real.
+- **`timestamp with time zone` es el único tipo aceptado para fechas.** Aceptar `timestamp` sin zona
+  dejaría pasar justo el desfase que rompe cursor y LWW; `date` tampoco alcanza (pierde la hora).
+- **La guarda es de esquema, no de payload.** Compara contra `information_schema` del esquema
+  construido con `schema.sql` + todas las migraciones, no contra una foto.
+
+### Límites honestos
+
+- **No verificado contra Supabase real** (prohibido en el encargo) ni en dispositivo/dev build.
+- La guarda cubre **tipos** (`data_type`), no constraints, nulabilidad ni precisión/scale
+  (`numeric(12,2)` vs `numeric(12,4)` pasarían igual, porque `data_type` es sólo `numeric`). Un
+  cambio de precisión que redondee dinero seguiría invisible; sería el próximo escalón.
+- Es defensa contra regresión, no el arreglo de un bug vivo: hoy los siete espejos coinciden en
+  nombre y tipo.
+
+### Pendientes (actualizados)
+
+- Aplicar `0003…0031` a un proyecto Supabase real y repetir allí `test:rls:pg` y `test:sync:pg`
+  (prohibido en este encargo).
+- Extender la guarda a **precisión/scale** y nulabilidad de columnas monetarias (`numeric(12,2)`),
+  no sólo a `data_type`.
+- Cierre exacto de la carrera de commit (cursor lógico), opcional.
+
