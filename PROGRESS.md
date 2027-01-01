@@ -10849,3 +10849,127 @@ truncado a milisegundos devuelve `bcde` (repite la fila del borde) y el exacto `
 - El suite RLS sigue siendo lineal: una excepción corta la cola de aserciones (reportada, no
   silenciosa, ver límites del HITO 107). Trocearlo por secciones exigiría hojear el estado
   compartido; queda como mejora opcional, no como defecto.
+
+## HITO 109 — Un fallo de almacenamiento no puede convertirse en «adoptar»: el aislamiento local deja de tener una rama inalcanzable
+
+### El defecto
+
+`AuthProvider` ya fallaba cerrado: si `applyTenantTransition` lanza, no expone la sesión
+(`console.warn('[auth] aislamiento local falló; no se expone la sesión')` y `return` antes de
+`setSession`). Pero las dependencias de producción (`defaultTenantDeps`) **tragaban justo los dos
+fallos que deciden la transición**:
+
+```ts
+readLastUser: async () => {
+  try { return await AsyncStorage.getItem(LAST_USER_KEY); }
+  catch { return null; }            // <-- "no pude leer" se vuelve "no hay usuario previo"
+},
+writeLastUser: async (id) => {
+  try { await AsyncStorage.setItem(LAST_USER_KEY, id); }
+  catch { /* best-effort */ }       // <-- el próximo login de otro usuario adopta
+},
+allKeys: async () => {
+  try { return (await AsyncStorage.getAllKeys()) ?? []; }
+  catch { return []; }              // <-- la caché por evento sobrevive a la purga
+},
+```
+
+Consecuencia, por la tabla de decisión del propio módulo (`decideTenantTransition(null, B) = 'adopt'`):
+si `getItem` falla, el inquilino nuevo **adopta** la base local y las colas del anterior. Eso es
+exactamente el riesgo que documenta la cabecera del archivo («podía leerlos sin conexión y hasta
+empujar operaciones de A bajo su sesión»): datos de un usuario (invitados con PII incluidos) legibles
+por otro, y su cola offline empujada con el token de B. La rama fail-closed de `AuthProvider` era
+**código muerto para los dos fallos que deciden el aislamiento**.
+
+Se reproduce en el suite con el control negativo `control negativo: si la lectura fallida se
+convierte en null, B adopta el almacén de A` → `resolves.toBe('adopt')`, `log.resets === 0`.
+
+Tercer agujero, mismo archivo: si `getAllKeys()` falla durante una purga **correctamente decidida**
+(`wipe`), la enumeración devuelve `[]` y las claves por evento (`members-cache/<eventId>`) sobreviven
+a la purga sin que nadie se entere. Y un `removeItem` que falla tampoco se reportaba: la purga se
+declaraba completa igual.
+
+### Qué se cambió
+
+1. **`applyTenantTransition` falla cerrado en los dos extremos del marcador.**
+   Un `readLastUser` que lanza se convierte en `TenantIsolationError` («no se expone la sesión») en
+   vez de `null`; un `writeLastUser` que lanza, también. Se eligió **negar la sesión** y no borrar:
+   con el marcador ilegible no se puede distinguir «primer login» de «otro usuario», y purgar a
+   ciegas destruiría el trabajo sin subir del dueño legítimo — un fallo de disponibilidad
+   recuperable (reintentar) en vez de una pérdida de datos o una fuga.
+2. **`wipeLocalTenantData` intenta todo y después reclama.** Cada `removeItem` y el
+   `resetDatabase` se ejecutan aunque uno falle (la base es el volumen más grande: no puede quedar
+   sin resetear porque una clave esté trabada), se acumulan los pasos fallidos y se lanza un
+   `TenantIsolationError` con la lista. Un fallo de `allKeys` cuenta como fallo: sin enumeración no
+   se puede afirmar que la caché por evento quedó limpia. Como el marcador se escribe **al final**,
+   un fallo deja la decisión intacta y el próximo login vuelve a purgar (idempotente).
+3. **`defaultTenantDeps` deja de tragar errores** en `readLastUser`, `writeLastUser`, `removeItem` y
+   `allKeys`: son las operaciones que deciden el aislamiento, así que el error tiene que llegar a la
+   transición. `resetDatabase` ya propagaba.
+4. **`TenantIsolationError` exportado** (`name` + `cause`) para que la UI/auth distinga «no pude
+   aislar el almacenamiento» de un fallo de red o de Supabase.
+
+La tabla de decisión (`decideTenantTransition`) no se tocó: `adopt`/`keep`/`wipe` siguen igual, y los
+caminos felices (primer login adopta, mismo usuario conserva, otro usuario purga) están cubiertos por
+las pruebas que ya existían y siguen verdes.
+
+### Pruebas (ejecutadas en esta sesión)
+
+| Comando | Antes | Después |
+|---------|-------|---------|
+| `npm run test:logic` | 1417 | **1425** (+8 en `__tests__/localTenant.test.ts`) |
+| `npm run test:rls` (PGlite) | 294 | **294** (sin cambios) |
+| `npm run test:sync:wm` | 120 | **120** (sin cambios; incluye `localTenant.wm.test.ts`) |
+| `npm run verify:all` (**estado final**) | 7 ok + 1 skip | **7 ok + 1 skip, exit 0** |
+
+`verify:all` final: preflight ok, typecheck ok, logic 1425, lww ok, prune ok, sync:pg ok, sync:wm 120,
+`rls:pg` omitido (sin `initdb` en este sandbox, ver límites). `npm run test:rls` se corrió aparte
+(PGlite, 294/294) porque no forma parte de la matriz de `verify:all`.
+
+**Mutation checks** (romper, ver fallar, restaurar, `cmp` idéntico — `filecmp` → `True`):
+
+- **M1 — `readLastUser` de producción vuelve a `catch → null`**: falla `las dependencias de producción
+  no tragan la lectura del marcador` (1 de 23).
+- **M2 — el fallo de lectura se mapea a `prev = null`**: falla `un marcador ilegible niega la sesión y
+  no destruye ni adopta nada` (1 de 23).
+- **M3 — el fallo de escritura se traga**: falla `un marcador que no se puede escribir niega la
+  sesión` (1 de 23).
+- **M4 — el fallo de `removeItem` se traga** (2 ocurrencias): falla `una clave que no se puede borrar
+  no se reporta como purga completa` (1 de 23).
+- **M5 — el fallo de `allKeys` devuelve `[]`**: falla `sin enumeración no se da por purgada la caché
+  por evento` (1 de 23).
+- **M6 — corte temprano antes del reset de la base**: fallan 2 (`…no se reporta como purga completa`
+  y `…no se da por purgada la caché por evento`), porque `log.resets` queda en 0.
+
+### Límites honestos
+
+- **No hay dispositivo en este sandbox.** Las pruebas usan el mock oficial de AsyncStorage y el
+  adaptador LokiJS de WatermelonDB; el comportamiento real de `AsyncStorage.getItem` en un build
+  nativo (fallo transitorio, disco lleno, módulo ausente) no se reprodujo acá. Lo que sí está probado
+  es la **política**: dado que la operación falla, la transición no adopta y no expone sesión.
+- **Negar la sesión es un coste real de disponibilidad**: un fallo transitorio de lectura al arrancar
+  deja al usuario sin app hasta reintentar. Es deliberado (fail closed sobre confidencialidad) y es
+  la política que `AuthProvider` ya declaraba; no se agregó reintento con espera.
+- El mensaje de error llega al `console.warn` de `AuthProvider`; **no hay todavía UI** que explique al
+  usuario «no se pudo aislar el almacenamiento, reintentá». Queda como pendiente de producto.
+- `TENANT_STORAGE_KEYS`/`TENANT_STORAGE_PREFIXES` siguen siendo una lista escrita a mano: una clave
+  nueva de inquilino que nadie agregue a esa lista no se purga, y esta guarda no lo detecta.
+- `rls:pg` sigue sin poder correr acá (falta `initdb`); el resto de la matriz sí.
+
+### Pendientes (actualizados)
+
+- Aplicar `0003…0033` a un proyecto Supabase real y repetir allí `test:rls:pg`, `test:sync:pg` y
+  `pull_keyset_pg.mjs` (prohibido en este encargo).
+- Cierre exacto de la carrera de commit que empieza antes del pull y commitea después (cursor de
+  commit/`xmin`), opcional.
+- `event_members`/`event_invitations` no están en el espejo de sincronización ni en estas guardas:
+  se gestionan por su propio cliente. Si alguna vez se sincronizan offline, necesitan el mismo trío
+  de guardas (nombres, tipos, nulabilidad).
+- **Nuevo**: `npm run test:rls` (PGlite, 294 aserciones) no está en `scripts/verify-all.mjs` ni —a
+  confirmar— en CI. Es la suite RLS principal y hoy sólo corre si alguien la invoca a mano.
+- **Nuevo**: una guarda que verifique que toda clave de inquilino nueva esté en
+  `TENANT_STORAGE_KEYS`/`TENANT_STORAGE_PREFIXES` (hoy la lista es manual).
+- **Nuevo**: aviso visible al usuario cuando el aislamiento local falla cerrado.
+- El suite RLS sigue siendo lineal: una excepción corta la cola de aserciones (reportada, no
+  silenciosa, ver límites del HITO 107). Trocearlo por secciones exigiría hojear el estado
+  compartido; queda como mejora opcional, no como defecto.

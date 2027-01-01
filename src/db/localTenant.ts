@@ -15,6 +15,16 @@
 // El borrado es idempotente y se hace antes de `setSession`, así la UI nunca
 // renderiza datos del inquilino anterior. No se borra al cerrar sesión: quien
 // vuelve con el mismo usuario conserva su caché y sus cambios sin subir.
+//
+// HITO 109: la decisión sólo es segura si el marcador se puede LEER y ESCRIBIR.
+// Antes, las dependencias de producción tragaban ambos errores y los convertían
+// en `null`/silencio: un `getItem` fallido se leía como "primer login" y el
+// inquilino nuevo ADOPTABA la base y las colas del anterior — la fuga exacta
+// que este módulo existe para impedir. Peor: `AuthProvider` ya falla cerrado
+// cuando `applyTenantTransition` lanza, así que esa rama era inalcanzable para
+// los dos fallos que deciden el aislamiento. Ahora cualquier paso que no se
+// pueda completar se propaga como `TenantIsolationError` y la sesión no se
+// expone: es preferible negar el login a mostrar (o destruir) datos de otro.
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { RETRY_QUEUE_KEY, RETRY_DEAD_KEY } from '../sync/RetryQueue';
@@ -43,6 +53,20 @@ export const TENANT_STORAGE_KEYS: readonly string[] = [
 export const TENANT_STORAGE_PREFIXES: readonly string[] = [MEMBERS_CACHE_PREFIX];
 
 export type TenantAction = 'adopt' | 'keep' | 'wipe';
+
+/**
+ * El aislamiento local no se pudo garantizar. `AuthProvider` la trata como
+ * fail-closed: no expone la sesión nueva.
+ */
+export class TenantIsolationError extends Error {
+  readonly cause?: unknown;
+
+  constructor(message: string, cause?: unknown) {
+    super(message);
+    this.name = 'TenantIsolationError';
+    this.cause = cause;
+  }
+}
 
 function normalizeId(value: string | null | undefined): string | null {
   if (typeof value !== 'string') return null;
@@ -82,41 +106,104 @@ export interface WipeResult {
   dbReset: boolean;
 }
 
-/** Purga el rastro del inquilino anterior: base local + claves de AsyncStorage. */
+/**
+ * Purga el rastro del inquilino anterior: base local + claves de AsyncStorage.
+ *
+ * Intenta TODOS los pasos aunque uno falle (la base es el volumen más grande y
+ * no debe quedarse sin resetear porque una clave esté trabada) y después lanza
+ * si algo no se pudo completar. El marcador de usuario se escribe al final, así
+ * que un fallo acá deja la decisión intacta y el próximo login vuelve a purgar.
+ */
 export async function wipeLocalTenantData(deps: TenantWipeDeps): Promise<WipeResult> {
-  const existing = await deps.allKeys();
-  const targets = new Set<string>(TENANT_STORAGE_KEYS);
-  for (const key of existing) {
-    if (TENANT_STORAGE_PREFIXES.some((prefix) => key.startsWith(prefix))) targets.add(key);
-  }
-
   const removedKeys: string[] = [];
-  for (const key of targets) {
-    await deps.removeItem(key);
-    removedKeys.push(key);
+  const failures: Array<{ step: string; error: unknown }> = [];
+
+  // Las claves conocidas no necesitan enumeración: si `allKeys` falla, lo que
+  // se puede purgar igual se purga.
+  for (const key of TENANT_STORAGE_KEYS) {
+    try {
+      await deps.removeItem(key);
+      removedKeys.push(key);
+    } catch (error) {
+      failures.push({ step: `removeItem:${key}`, error });
+    }
   }
 
-  // Primero las colas y la caché: si el reset de la base fallara, el siguiente
-  // login reintenta el borrado igual (la decisión depende del usuario guardado,
-  // que recién se escribe al final).
-  await deps.resetDatabase();
-  return { removedKeys, dbReset: true };
+  let prefixKeys: string[] = [];
+  try {
+    const existing = await deps.allKeys();
+    prefixKeys = existing.filter((key) =>
+      TENANT_STORAGE_PREFIXES.some((prefix) => key.startsWith(prefix)),
+    );
+  } catch (error) {
+    // Sin enumeración no se puede afirmar que la caché por evento quedó limpia.
+    failures.push({ step: 'allKeys', error });
+  }
+
+  for (const key of prefixKeys) {
+    try {
+      await deps.removeItem(key);
+      removedKeys.push(key);
+    } catch (error) {
+      failures.push({ step: `removeItem:${key}`, error });
+    }
+  }
+
+  let dbReset = false;
+  try {
+    await deps.resetDatabase();
+    dbReset = true;
+  } catch (error) {
+    failures.push({ step: 'resetDatabase', error });
+  }
+
+  if (failures.length > 0) {
+    const steps = failures.map((failure) => failure.step).join(', ');
+    throw new TenantIsolationError(
+      `La purga del inquilino anterior quedó incompleta (${steps}); no se expone la sesión.`,
+      failures,
+    );
+  }
+  return { removedKeys, dbReset };
 }
 
 /**
  * Aplica la transición y persiste el usuario actual. Devuelve la acción tomada.
  * Un `keep` sin usuario previo conocido (primer arranque sin sesión) no escribe.
+ *
+ * Falla cerrado: si no se puede leer el marcador, no se puede distinguir "primer
+ * login en este dispositivo" de "otro usuario", y elegir `adopt` entregaría la
+ * base y las colas del anterior. Si no se puede escribir, el próximo login de
+ * otro usuario adoptaría este almacenamiento. En ambos casos se lanza.
  */
 export async function applyTenantTransition(
   nextUserId: string | null | undefined,
   deps: TenantTransitionDeps,
 ): Promise<TenantAction> {
-  const prev = await deps.readLastUser();
+  let prev: string | null;
+  try {
+    prev = await deps.readLastUser();
+  } catch (error) {
+    throw new TenantIsolationError(
+      'No se pudo leer el último usuario del dispositivo; no se expone la sesión.',
+      error,
+    );
+  }
+
   const action = decideTenantTransition(prev, nextUserId);
   if (action === 'wipe') await wipeLocalTenantData(deps);
 
   const next = normalizeId(nextUserId);
-  if (next && action !== 'keep') await deps.writeLastUser(next);
+  if (next && action !== 'keep') {
+    try {
+      await deps.writeLastUser(next);
+    } catch (error) {
+      throw new TenantIsolationError(
+        'No se pudo registrar el usuario del dispositivo; no se expone la sesión.',
+        error,
+      );
+    }
+  }
   return action;
 }
 
@@ -124,37 +211,21 @@ export async function applyTenantTransition(
  * Dependencias de producción: AsyncStorage + base WatermelonDB real.
  * La base se importa de forma diferida: el arranque (login) no debe forzar la
  * inicialización del motor nativo; solo se toca si hay que purgar a otro usuario.
+ *
+ * Ninguna de estas operaciones traga su error (HITO 109): son las que deciden el
+ * aislamiento, así que un fallo tiene que llegar a `applyTenantTransition` y
+ * negar la sesión en vez de degradarse a `adopt`.
  */
 export function defaultTenantDeps(): TenantTransitionDeps {
   return {
-    readLastUser: async () => {
-      try {
-        return await AsyncStorage.getItem(LAST_USER_KEY);
-      } catch {
-        return null;
-      }
-    },
+    readLastUser: () => AsyncStorage.getItem(LAST_USER_KEY),
     writeLastUser: async (userId) => {
-      try {
-        await AsyncStorage.setItem(LAST_USER_KEY, userId);
-      } catch {
-        // best-effort: si no se persiste, el próximo login vuelve a "adoptar".
-      }
+      await AsyncStorage.setItem(LAST_USER_KEY, userId);
     },
     removeItem: async (key) => {
-      try {
-        await AsyncStorage.removeItem(key);
-      } catch {
-        // best-effort: una clave que no se puede borrar no debe romper el login.
-      }
+      await AsyncStorage.removeItem(key);
     },
-    allKeys: async () => {
-      try {
-        return (await AsyncStorage.getAllKeys()) ?? [];
-      } catch {
-        return [];
-      }
-    },
+    allKeys: async () => (await AsyncStorage.getAllKeys()) ?? [],
     resetDatabase: async () => {
       const { database } = await import('./database');
       await database.write(async () => {

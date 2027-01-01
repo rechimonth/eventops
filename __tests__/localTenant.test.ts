@@ -3,8 +3,10 @@ import {
   LAST_USER_KEY,
   TENANT_STORAGE_KEYS,
   TENANT_STORAGE_PREFIXES,
+  TenantIsolationError,
   applyTenantTransition,
   decideTenantTransition,
+  defaultTenantDeps,
   wipeLocalTenantData,
   type TenantTransitionDeps,
 } from '../src/db/localTenant';
@@ -153,5 +155,120 @@ describe('wipeLocalTenantData', () => {
     expect(left).not.toContain(`${MEMBERS_CACHE_PREFIX}evt-9`);
     expect(left).toContain('@eventops/unrelated');
     expect(await AsyncStorage.getItem(LAST_USER_KEY)).toBe(B);
+  });
+});
+
+// HITO 109: los fallos que DECIDEN el aislamiento no pueden tragarse.
+describe('un fallo de almacenamiento no se degrada a "adoptar"', () => {
+  test('control negativo: si la lectura fallida se convierte en null, B adopta el almacén de A', async () => {
+    // Este es el defecto: la forma que tenían las dependencias de producción
+    // (catch -> null) hacía que un `getItem` fallido se leyera como "primer
+    // login", y el inquilino nuevo se quedaba con las colas del anterior.
+    const { deps, log } = memoryDeps({ [RETRY_QUEUE_KEY]: '[]' });
+    const swallows = { ...deps, readLastUser: async () => null };
+
+    await expect(applyTenantTransition(B, swallows)).resolves.toBe('adopt');
+    expect(log.resets).toBe(0); // no se purgó nada
+  });
+
+  test('un marcador ilegible niega la sesión y no destruye ni adopta nada', async () => {
+    const { store, deps, log } = memoryDeps({
+      [RETRY_QUEUE_KEY]: '[]',
+      [`${MEMBERS_CACHE_PREFIX}evt-1`]: '{}',
+    });
+    const unreadable = {
+      ...deps,
+      readLastUser: async () => {
+        throw new Error('AsyncStorage unavailable');
+      },
+    };
+
+    await expect(applyTenantTransition(B, unreadable)).rejects.toThrow(TenantIsolationError);
+    expect(log.resets).toBe(0);
+    expect(store.get(RETRY_QUEUE_KEY)).toBe('[]');
+    expect(store.has(LAST_USER_KEY)).toBe(false);
+  });
+
+  test('un marcador que no se puede escribir niega la sesión', async () => {
+    const { store, deps } = memoryDeps();
+    const unwritable = {
+      ...deps,
+      writeLastUser: async () => {
+        throw new Error('disk full');
+      },
+    };
+
+    await expect(applyTenantTransition(A, unwritable)).rejects.toThrow(TenantIsolationError);
+    expect(store.has(LAST_USER_KEY)).toBe(false);
+  });
+
+  test('las dependencias de producción no tragan la lectura del marcador', async () => {
+    const spy = jest
+      .spyOn(AsyncStorage, 'getItem')
+      .mockRejectedValueOnce(new Error('native module missing'));
+
+    await expect(defaultTenantDeps().readLastUser()).rejects.toThrow('native module missing');
+    spy.mockRestore();
+  });
+
+  test('las dependencias de producción no tragan la escritura del marcador', async () => {
+    const spy = jest
+      .spyOn(AsyncStorage, 'setItem')
+      .mockRejectedValueOnce(new Error('disk full'));
+
+    await expect(defaultTenantDeps().writeLastUser(A)).rejects.toThrow('disk full');
+    spy.mockRestore();
+  });
+
+  test('una clave que no se puede borrar no se reporta como purga completa', async () => {
+    const { store, deps, log } = memoryDeps({ [LAST_USER_KEY]: A, [RETRY_QUEUE_KEY]: '[]' });
+    const stuck = {
+      ...deps,
+      removeItem: async (key: string) => {
+        if (key === RETRY_QUEUE_KEY) throw new Error('key stuck');
+        await deps.removeItem(key);
+      },
+    };
+
+    await expect(wipeLocalTenantData(stuck)).rejects.toThrow(TenantIsolationError);
+    // La base es el volumen más grande: se resetea aunque una clave falle.
+    expect(log.resets).toBe(1);
+    expect(store.get(RETRY_QUEUE_KEY)).toBe('[]');
+  });
+
+  test('sin enumeración no se da por purgada la caché por evento', async () => {
+    const { store, deps, log } = memoryDeps({
+      [LAST_USER_KEY]: A,
+      [MEMBERS_OUTBOX_KEY]: '[]',
+      [`${MEMBERS_CACHE_PREFIX}evt-1`]: '{}',
+    });
+    const noList = {
+      ...deps,
+      allKeys: async () => {
+        throw new Error('getAllKeys failed');
+      },
+    };
+
+    await expect(wipeLocalTenantData(noList)).rejects.toThrow(TenantIsolationError);
+    expect(log.resets).toBe(1);
+    // Las claves conocidas no dependen de la enumeración: se borran igual.
+    expect(store.has(MEMBERS_OUTBOX_KEY)).toBe(false);
+    expect(store.has(`${MEMBERS_CACHE_PREFIX}evt-1`)).toBe(true);
+  });
+
+  test('una purga completa sigue devolviendo las claves y el reset', async () => {
+    const { store, deps } = memoryDeps({
+      [LAST_USER_KEY]: A,
+      [RETRY_QUEUE_KEY]: '[]',
+      [`${MEMBERS_CACHE_PREFIX}evt-1`]: '{}',
+    });
+
+    const result = await wipeLocalTenantData(deps);
+    expect(result.dbReset).toBe(true);
+    expect(result.removedKeys).toEqual(
+      expect.arrayContaining([RETRY_QUEUE_KEY, `${MEMBERS_CACHE_PREFIX}evt-1`]),
+    );
+    expect(store.has(RETRY_QUEUE_KEY)).toBe(false);
+    expect(store.has(`${MEMBERS_CACHE_PREFIX}evt-1`)).toBe(false);
   });
 });
