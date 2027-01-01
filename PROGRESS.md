@@ -10965,11 +10965,92 @@ las pruebas que ya existían y siguen verdes.
 - `event_members`/`event_invitations` no están en el espejo de sincronización ni en estas guardas:
   se gestionan por su propio cliente. Si alguna vez se sincronizan offline, necesitan el mismo trío
   de guardas (nombres, tipos, nulabilidad).
-- **Nuevo**: `npm run test:rls` (PGlite, 294 aserciones) no está en `scripts/verify-all.mjs` ni —a
-  confirmar— en CI. Es la suite RLS principal y hoy sólo corre si alguien la invoca a mano.
+- ~~`npm run test:rls` (PGlite, 294 aserciones) fuera de `scripts/verify-all.mjs`~~ → **resuelto en el
+  HITO 110** (y confirmado que CI ya lo corría).
 - **Nuevo**: una guarda que verifique que toda clave de inquilino nueva esté en
   `TENANT_STORAGE_KEYS`/`TENANT_STORAGE_PREFIXES` (hoy la lista es manual).
 - **Nuevo**: aviso visible al usuario cuando el aislamiento local falla cerrado.
 - El suite RLS sigue siendo lineal: una excepción corta la cola de aserciones (reportada, no
   silenciosa, ver límites del HITO 107). Trocearlo por secciones exigiría hojear el estado
   compartido; queda como mejora opcional, no como defecto.
+
+---
+
+## HITO 110 — La suite RLS principal entra en la matriz de verificación (y `rls:pg` corre por primera vez acá)
+
+### El defecto
+
+`scripts/verify-all.mjs` es el runner que cada sesión usa para no re-verificar a mano. Tenía
+`rls:pg` (PostgreSQL real) pero **no** `test:rls`: la suite RLS principal —294 aserciones, PGlite
+embebido— quedaba fuera. Se corría sólo si alguien la recordaba. Es decir: la guarda de aislamiento
+entre inquilinos, la más importante del proyecto, era la única no gateada por el comando que existe
+justamente para gatear. El propio `PROGRESS.md` (HITO 109) ya lo había anotado como pendiente.
+
+### Cambios
+
+- `scripts/verify-all.mjs`: paso `{ name: 'rls', script: 'test:rls' }` entre `prune` y `sync:pg`.
+  PGlite va embebido en Node, así que **no** lleva `needsPostgres` y no se saltea con `--no-pg`:
+  no hay excusa de servidor para omitir el aislamiento.
+- `__tests__/verifyAll.test.ts`: nueva aserción que exige que el paso `rls` exista, apunte a
+  `test:rls` y esté `run: true` **tanto con PostgreSQL como con `--no-pg`**. Sin esto, el paso se
+  puede borrar de la lista y el guard test sigue verde.
+- CI (`.github/workflows/build.yml`): ya corría `npm run test:rls`; la afirmación del HITO 109
+  («ni —a confirmar— en CI») queda **descartada**, no era cierta.
+
+### Evidencia
+
+```
+$ node scripts/verify-all.mjs --plan     # 9 pasos, 'rls' incluido y run:true
+$ npm run verify:all                     # exit 0
+[rls] OK
+  ok    preflight
+  ok    typecheck
+  ok    logic
+  ok    lww
+  ok    prune
+  ok    rls          <- nuevo
+  ok    sync:pg
+  ok    sync:wm
+  ok    rls:pg
+```
+
+Cifras: `test:rls` → **294 passed, 0 failed**. `sync:pg` → 159 + 8. `rls:pg` → **PASS**.
+
+**`rls:pg` nunca había corrido en este sandbox.** El log del HITO 109 lo dice explícito («falta
+`initdb`»). Se instaló PostgreSQL 17 y ahora el paso corre: `scripts/test-rls.sh` levanta su propio
+clúster desechable, aplica `bootstrap` → `schema.sql` → las 32 migraciones y ejecuta
+`supabase/tests/rls_isolation.sql` (1157 líneas) como `authenticated`/`anon` con claims. Resultado:
+**PASS**. Se cierra el pendiente «`rls:pg` sigue sin poder correr acá».
+
+### Mutation check
+| Mutación | Resultado |
+|----------|-----------|
+| Quitar `{ name: 'rls', ... }` de `STEPS` | ❌ detectada — `✕ la suite RLS principal está en la matriz y no se puede saltear`, 1 failed / 6 passed |
+
+### Repetición del PASO 0 (quinta vez) — y el arreglo que sí sirve
+
+Esta sesión volvió a clonar `main` (`9687a8e`, sin `AGENTS.md` ni `PROGRESS.md`), **rehízo el HITO 1
+completo** (migración `0003` + arnés de 56 aserciones y 6 mutaciones, commit `f82d265`) y recién lo
+descubrió en el `git push` rechazado. Es la quinta repetición del mismo error, ya documentada en el
+HITO 95 y en la ejecución de recuperación.
+
+Diagnóstico honesto: el aviso «recuperá la rama primero» vivía **en la memoria del agente, abajo del
+todo**, y el bloque de memoria se inyecta truncado por el principio. En la ejecución anterior se
+«corrigió la memoria» y aun así volvió a pasar, porque la corrección quedó en la parte que se corta.
+
+Arreglo aplicado, y es el único que sobrevive a un clon nuevo: la instrucción de recuperación quedó
+**en la primera línea** de `MEMORY.md`, antes de cualquier detalle. `main` no puede llevar el aviso
+(prohibido empujar ahí), `AGENTS.md` vive sólo en la rama, así que la memoria es el único canal que
+llega antes de escribir nada.
+
+El commit duplicado no se mezcló ni se publicó: quedó en la rama local descartable
+`openhands/hito1-duplicate-softer`, y la rama real se restauró con
+`git checkout -B openhands/eventops-sync-hardening FETCH_HEAD` (nada borrado, nada forzado).
+
+### Pendientes (sin cambios salvo el cerrado)
+- Aplicar `0003…0033` a un proyecto Supabase real (prohibido en este encargo).
+- Carrera de commit que empieza antes del pull y commitea después (cursor de commit/`xmin`), opcional.
+- `event_members`/`event_invitations` fuera del espejo de sync: si algún día se sincronizan offline,
+  necesitan las mismas tres guardas (nombres, tipos, nulabilidad).
+- Guarda que verifique que toda clave de inquilino nueva esté en `TENANT_STORAGE_KEYS`.
+- Aviso visible al usuario cuando el aislamiento local falla cerrado.

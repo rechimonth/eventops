@@ -63,6 +63,20 @@ describe('verify:all — matriz de verificación', () => {
     );
   });
 
+  test('la suite RLS principal está en la matriz y no se puede saltear', () => {
+    // HITO 110: `test:rls` (PGlite, ~294 aserciones) es la guarda de
+    // aislamiento entre inquilinos y corría sólo si alguien la invocaba a mano.
+    // PGlite va embebido en Node: no hay excusa de servidor para omitirla, así
+    // que debe estar planeada tanto con PostgreSQL como con --no-pg.
+    for (const planned of [withPg, plan(['--no-pg'])]) {
+      const rls = planned.find((s) => s.name === 'rls');
+      expect(rls).toBeDefined();
+      expect(rls!.script).toBe('test:rls');
+      expect(rls!.run).toBe(true);
+      expect(rls!.skipReason ?? null).toBeNull();
+    }
+  });
+
   test('un paso salteado nunca se reporta como aprobado', () => {
     for (const step of plan(['--no-pg'])) {
       if (!step.run) expect(step.skipReason).toBeTruthy();

@@ -29,6 +29,10 @@ export const STEPS = [
   { name: 'logic', script: 'test:logic' },
   { name: 'lww', script: 'test:lww' },
   { name: 'prune', script: 'test:prune' },
+  // La suite RLS principal (PGlite, ~294 aserciones) no necesita servidor, así
+  // que va acá y no puede saltearse: es la guarda de aislamiento entre
+  // inquilinos y era la única que quedaba fuera de la matriz.
+  { name: 'rls', script: 'test:rls' },
   { name: 'sync:pg', script: 'test:sync:pg' },
   { name: 'sync:wm', script: 'test:sync:wm' },
   { name: 'rls:pg', script: 'test:rls:pg', needsPostgres: true },
