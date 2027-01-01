@@ -11,7 +11,7 @@ import {
   type SyncTable,
 } from '../sync/mapping';
 import { pullSinceMs } from '../sync/cursor';
-import { pullTablePaged, type PullPageSource } from '../sync/pullPager';
+import { pullTablePaged, type PullPageRequest, type PullPageSource } from '../sync/pullPager';
 
 export interface SyncRecord {
   id: string;
@@ -32,11 +32,9 @@ export function resolveConflict(local: SyncRecord, remote: SyncRecord): 'local' 
 }
 
 // Cliente mínimo inyectable (Supabase real o fake en tests).
-export interface SelectPageOptions {
-  from: number; // offset inicial (inclusive)
-  to: number; // offset final (inclusive)
-  sinceMs: number; // ventana del cursor; 0 = sin filtro
-}
+// HITO 108: la página se identifica por cursor keyset (`after` + `limit`), no
+// por offset; ver `pullPager.ts`.
+export type SelectPageOptions = PullPageRequest;
 
 export interface SyncClient {
   from(table: string): {

@@ -23,10 +23,19 @@ function fakeDeps(rowsByTable: Record<string, RawRow[]>) {
     pageSource: async (table, request) => {
       queried.push(table);
       requests.push({ table, request });
-      const rows = (rowsByTable[table] ?? []).filter(
-        (row) => Number(row.updated_at ?? 0) >= request.sinceMs,
+      const ordered = [...(rowsByTable[table] ?? [])].sort(
+        (a, b) => Number(a.updated_at ?? 0) - Number(b.updated_at ?? 0),
       );
-      return rows.slice(request.from, request.to + 1);
+      const after = request.after;
+      return ordered
+        .filter((row) => Number(row.updated_at ?? 0) >= request.sinceMs)
+        .filter((row) => {
+          if (!after) return true;
+          const ms = Number(row.updated_at ?? 0);
+          const at = Date.parse(after.updatedAt);
+          return ms !== at ? ms > at : String(row.id) > after.id;
+        })
+        .slice(0, request.limit);
     },
     localStateFor: () => ({
       fetchLocalIds: async () => [],
@@ -100,8 +109,9 @@ describe('buildPullCycle', () => {
       scope: PAYMENTS_SCOPE,
     });
     expect(cycle.changes.payments.created).toHaveLength(3);
-    // Avanza por las filas REALMENTE recibidas y cierra en la página vacía.
-    expect(requests.map((r) => r.request.from)).toEqual([0, 3]);
+    // La segunda página se pide desde la última fila leída (cursor keyset) y
+    // cierra en la página vacía.
+    expect(requests.map((r) => r.request.after?.id ?? null)).toEqual([null, 'p2']);
   });
 });
 

@@ -11,15 +11,23 @@ test('distinto timestamp: gana el mayor', () => {
 });
 
 // Cliente falso: devuelve filas remotas fijas y registra los upserts.
-// Respeta la ventana `from`/`to` como un servidor real: el pull está paginado.
+// Respeta la ventana `sinceMs`, el cursor keyset `after` y el tope `limit` como
+// un servidor real: el pull está paginado (HITO 23) por cursor (HITO 108).
 function fakeClient(remoteRows: Record<string, unknown>[]) {
   const upserts: Record<string, unknown>[] = [];
   const client: SyncClient = {
     from: () => ({
       select: async (_columns, page) => {
-        const from = page?.from ?? 0;
-        const to = page?.to ?? remoteRows.length - 1;
-        return { data: remoteRows.slice(from, to + 1), error: null };
+        const sinceMs = page?.sinceMs ?? 0;
+        const after = page?.after ?? null;
+        const window = remoteRows.filter((row) => {
+          const ms = Date.parse(String(row.updated_at));
+          if (sinceMs > 0 && !(ms >= sinceMs)) return false;
+          if (!after) return true;
+          const at = Date.parse(after.updatedAt);
+          return ms !== at ? ms > at : String(row.id) > after.id;
+        });
+        return { data: window.slice(0, page?.limit ?? window.length), error: null };
       },
       upsert: async (rows) => {
         upserts.push(...(Array.isArray(rows) ? rows : [rows]));

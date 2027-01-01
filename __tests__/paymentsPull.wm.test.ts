@@ -64,9 +64,16 @@ function deps(db: Database, remote: FakeRemote): PullCycleDeps {
   return {
     pageSource: async (table, request) => {
       remote.queried.push(table);
+      const after = request.after;
       return (remote.rows[table] ?? [])
         .filter((row) => Number(row.updated_at ?? 0) >= request.sinceMs)
-        .slice(request.from, request.to + 1);
+        .filter((row) => {
+          if (!after) return true;
+          const ms = Number(row.updated_at ?? 0);
+          const at = Date.parse(after.updatedAt);
+          return ms !== at ? ms > at : String(row.id) > after.id;
+        })
+        .slice(0, request.limit);
     },
     localStateFor: (table) => ({
       fetchLocalIds: () => db.get(table).query().fetchIds(),

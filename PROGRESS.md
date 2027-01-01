@@ -1,9 +1,27 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2026-12-31
+Actualizado: 2027-01-01
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
+
+## Estado del entorno (ejecución HITO 108 — el pull no puede saltarse una fila que cambia entre páginas)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 respetado.** El clón arrancó en `main` (congelado en `9687a8e`) y **sin**
+  `PROGRESS.md`; se recuperó la rama real con `git fetch origin openhands/eventops-sync-hardening`
+  + `git checkout -B … FETCH_HEAD` = `db57006` (HITO 107). `node scripts/preflight-branch.mjs` → OK.
+  No se creó una rama nueva; `git status` sólo mostraba `.openhands/`. Los cuatro hitos del mandato
+  siguen implementados (HITOS 1–108).
+- **Un hito, un defecto.** Esta sesión cierra el pendiente «cierre exacto de la carrera de commit
+  (cursor lógico)» que los HITOS 104–107 venían anotando como opcional, pero por la mitad que **no**
+  requiere un cursor de commit: la paginación por offset del pull perdía filas en silencio cuando una
+  fila cambiaba entre dos páginas (reproducido abajo).
+- `npm ci` (una sola vez, `--legacy-peer-deps`) → exit 0, 1428 paquetes. `postgresql 17` instalado
+  sólo para que `rls:pg` corra de verdad (clúster temporal propio como rol no superusuario).
+- **Baseline re-verificado antes de tocar nada:** `npm run verify:all` → **8/8 pasos ok**, exit 0
+  (preflight, typecheck, logic **1408**, lww 30, prune 22+20, sync:pg **159**, sync:wm **120**,
+  rls:pg PASS). Idéntico al HITO 107: sin deriva de entorno.
 
 ## Estado del entorno (ejecución HITO 107 — un error inesperado ya no aborta el suite RLS)
 
@@ -10688,3 +10706,112 @@ sync:wm 120, rls:pg PASS — idéntico al HITO 106.
 - El suite RLS sigue siendo lineal: una excepción corta la cola de aserciones (reportada, no
   silenciosa, ver límites). Trocearlo por secciones exigiría hojear el estado compartido; queda como
   mejora opcional, no como defecto.
+
+## HITO 108 — La paginación del pull no puede saltarse una fila que cambia entre páginas: COMPLETADO
+
+### El defecto
+
+`src/sync/pullPager.ts` pedía cada página con `range(from, to)` sobre el orden
+`(updated_at, id)`, avanzando el offset por la cantidad de filas recibidas. La página se definía
+por **posición**, no por contenido. Consecuencia, reproducida en esta sesión con la fuente falsa de
+`__tests__/pullPager.test.ts` (4 filas, `pageSize` 2, una fila ya leída actualizada entre las dos
+páginas):
+
+```
+Expected: Set {"a", "b", "c", "d"}
+Received: Set {"a", "b", "d"}          <-- `c` desaparece
+```
+
+Si `a` (ya leída) se actualiza, el orden `(updated_at, id)` la manda al final y todas las filas que
+estaban detrás corren un lugar hacia atrás: la que quedó en el borde (`c`) no se pide nunca. Su
+`updated_at` es anterior al cursor nuevo, así que la ventana de solape de 5 min (`cursor.ts`) tampoco
+la recupera. **Pérdida silenciosa y permanente en el espejo local**, sin error ni fila en cuarentena.
+
+No hacía falta una transacción de 5 minutos (lo que el pendiente llamaba «carrera de commit»):
+alcanza con que una fila de la ventana se escriba mientras el pull pagina, y el pull pagina siempre
+que la tabla tenga más filas que `PULL_PAGE_SIZE` (500) o que el servidor aplique un tope menor.
+
+### Qué se cambió
+
+1. **`src/sync/pullPager.ts` — la página se identifica por cursor (keyset).**
+   `PullPageRequest` pasa de `{from, to, sinceMs}` a `{limit, sinceMs, after}`; `after` es la última
+   fila leída y la consulta pide estrictamente lo que sigue:
+   `updated_at > t or (updated_at = t and id > i)`, con `order by updated_at asc, id asc limit N`.
+   Una fila que se mueve se vuelve a leer al final de la misma pasada (la aplicación local es
+   idempotente) en vez de saltarse. El tope de filas del servidor deja de importar: la página
+   siguiente no depende de cuántas filas llegaron.
+2. **`toSeekTimestamp` / `keysetOf` — el cursor viaja con la precisión del servidor.**
+   Postgres guarda microsegundos (`…500001`); truncar a milisegundos haría que `updated_at > cursor`
+   volviera a incluir la última fila leída (y con esa fila sola en la última página, el pull no
+   avanzaría). Se normaliza `+00:00`/`+00`/espacio a `…Z` sin tocar los microsegundos, y un `Date` de
+   JavaScript **se rechaza**: ya perdió los microsegundos.
+3. **Guardas nuevas del paginador.** Una última fila sin `(updated_at, id)` usables, o una fuente que
+   repite la misma fila, **fallan con mensaje** en vez de cortar el pull en silencio o colgarse.
+4. **Consumidores y arneses actualizados al contrato nuevo:** `src/db/sync.ts`
+   (`SelectPageOptions = PullPageRequest`), `__tests__/sync.test.ts`, `__tests__/pullCycle.test.ts`,
+   `__tests__/paymentsPull.wm.test.ts` y el adaptador `pgClient` de `supabase/tests/sync_two_users.mjs`
+   (que emula PostgREST sobre PostgreSQL real).
+5. **`supabase/tests/pull_keyset_pg.mjs` (nuevo, 8 aserciones)** — el predicado keyset contra
+   PostgreSQL real (PGlite): cobertura sin repetir, empate en `updated_at` resuelto por `id`,
+   microsegundos vs. milisegundos, y el defecto del offset como control negativo. Se agregó a
+   `test:sync:pg` (y por lo tanto a `verify:all` y a CI) sin tocar la matriz de `verify-all.mjs`.
+
+### Pruebas (ejecutadas en esta sesión)
+
+| Comando | Antes | Después |
+|---------|-------|---------|
+| `npm run test:logic` | 1408 | **1417** (+9: 8 de paginación/cursor, 1 del `Date` rechazado) |
+| `npm run test:sync:pg` | 159 | **159 + 8** (nuevo `pull_keyset_pg.mjs`) |
+| `npm run test:sync:wm` | 120 | **120** (sin cambios) |
+| `npm run test:rls` (PGlite) | 294 | **294** (sin cambios) |
+| `npm run verify:all` (**estado final**) | 8/8 ok | **8/8 pasos ok**, exit 0 |
+
+`verify:all` final: preflight ok, typecheck ok, logic 1417, lww 30, prune 22+20, sync:pg 159 + 8,
+sync:wm 120, rls:pg PASS.
+
+**Mutation checks** (romper, ver fallar, restaurar, `cmp` idéntico):
+
+- **M1 — volver al offset** (la implementación anterior del propio archivo): la prueba nueva
+  `una fila que cambia entre dos páginas no se salta` falla con `Received: Set {"a","b","d"}`.
+  Es el defecto, reproducido antes de implementar.
+- **M2 — truncar el cursor a milisegundos** (`toSeekTimestamp` devolviendo `new Date(…).toISOString()`):
+  falla `conserva los microsegundos que devuelve Postgres` (1 de 23).
+- **M3 — quitar el desempate por `id` del filtro** (`updated_at.gt.t` a secas): fallan
+  `el filtro keyset compara el par (updated_at, id)` y `con cursor keyset pide estrictamente lo que
+  sigue, sin offset` (2 de 23).
+- **M4 — armar el cursor con `last_write_at`** (`row.last_write_at ?? row.updated_at`): falla
+  `el cursor no usa last_write_at` (1 de 23).
+- Restaurado en cada caso con `cmp` idéntico contra la copia previa.
+
+**Control negativo del predicado (PostgreSQL real, `pull_keyset_pg.mjs`):** con las mismas 5 filas,
+la paginación por offset devuelve `abdea` (falta `c`) y la keyset devuelve `abcde`; un cursor
+truncado a milisegundos devuelve `bcde` (repite la fila del borde) y el exacto `cde`.
+
+### Límites honestos
+
+- **La otra mitad de la carrera sigue abierta** (y sigue siendo opcional): una transacción que
+  empieza y commitea *después* de que el pull avanzó el cursor sigue dependiendo de la ventana de
+  solape de 5 min (`cursor.ts`). Cerrarla del todo exige un cursor de commit (`xmin`/LSN), que un
+  Supabase gestionado no expone de forma simple.
+- La ventana de offset-drift se cierra **sólo para el pull paginado**: el resto del ciclo (cursor,
+  `cappedMaxUpdatedAtMs`, LWW) no se tocó.
+- `toSeekTimestamp` acepta una zona no-UTC convirtiendo a milisegundos: puede repetir la fila del
+  borde, nunca perderla. PostgREST serializa en UTC, que es la rama exacta.
+- El filtro `or(…)` de PostgREST se verificó **como predicado SQL** contra PostgreSQL real (PGlite) y
+  como cadena exacta en un builder falso, no contra un PostgREST desplegado (prohibido en el encargo).
+- El arnés `sync_two_users.mjs` proyecta `updated_at::text` porque el driver de PGlite entrega
+  `Date` (milisegundos) mientras PostgREST entrega string: es emulación del contrato real, no un
+  atajo del cliente.
+
+### Pendientes (actualizados)
+
+- Aplicar `0003…0033` a un proyecto Supabase real y repetir allí `test:rls:pg`, `test:sync:pg` y
+  `pull_keyset_pg.mjs` (prohibido en este encargo).
+- Cierre exacto de la carrera de commit que empieza antes del pull y commitea después (cursor de
+  commit/`xmin`), opcional.
+- `event_members`/`event_invitations` no están en el espejo de sincronización ni en estas guardas:
+  se gestionan por su propio cliente. Si alguna vez se sincronizan offline, necesitan el mismo trío
+  de guardas (nombres, tipos, nulabilidad).
+- El suite RLS sigue siendo lineal: una excepción corta la cola de aserciones (reportada, no
+  silenciosa, ver límites del HITO 107). Trocearlo por secciones exigiría hojear el estado
+  compartido; queda como mejora opcional, no como defecto.

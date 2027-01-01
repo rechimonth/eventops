@@ -221,22 +221,47 @@ function pgClient(userId, role = 'authenticated', options = {}) {
       if (!/^[a-z_]+$/.test(table)) throw new Error(`unsafe table ${table}`);
       return {
         async select(_columns, page) {
-          const from = page?.from ?? 0;
-          const requested = page ? page.to - page.from + 1 : maxRows;
-          const limit = Math.max(0, Math.min(requested, maxRows));
+          // HITO 108: la página se identifica por cursor keyset (`after`), no
+          // por offset. `maxRows` sigue emulando el tope por request de
+          // PostgREST, así que una página pedida puede volver corta.
+          const limit = Math.max(0, Math.min(page?.limit ?? maxRows, maxRows));
           const sinceMs = page?.sinceMs ?? 0;
-          const where = sinceMs > 0 ? 'where updated_at >= $1' : '';
-          const params = sinceMs > 0 ? [new Date(sinceMs).toISOString()] : [];
+          const after = page?.after ?? null;
+          const conditions = [];
+          const params = [];
+          if (sinceMs > 0) {
+            params.push(new Date(sinceMs).toISOString());
+            conditions.push(`updated_at >= $${params.length}`);
+          }
+          if (after) {
+            params.push(after.updatedAt);
+            const at = `$${params.length}`;
+            params.push(after.id);
+            const id = `$${params.length}`;
+            conditions.push(`(updated_at > ${at} or (updated_at = ${at} and id > ${id}))`);
+          }
+          const where = conditions.length > 0 ? `where ${conditions.join(' and ')}` : '';
           try {
             const data = await as(role, userId, () =>
               rows(
-                `select * from public.${table} ${where}
-                 order by updated_at asc, id asc
-                 limit ${limit} offset ${from}`,
+                // PostgREST entrega `timestamptz` como string ISO; el driver de
+                // PGlite lo entrega como `Date` (milisegundos) y el cursor keyset
+                // necesita los microsegundos, así que el arnés lo proyecta a
+                // texto para emular el contrato real (HITO 108).
+                `select t.*, t.updated_at::text as __updated_at_text
+                   from public.${table} t ${where}
+                  order by t.updated_at asc, t.id asc
+                  limit ${limit}`,
                 params,
               ),
             );
-            return { data, error: null };
+            return {
+              data: data.map(({ __updated_at_text, ...rest }) => ({
+                ...rest,
+                updated_at: __updated_at_text,
+              })),
+              error: null,
+            };
           } catch (error) {
             return { data: null, error: pgError(error) };
           }
