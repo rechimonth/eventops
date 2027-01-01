@@ -5,6 +5,40 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución de recuperación — sin hito nuevo, 2027-01-01)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 no respetado al arrancar — cuarta vez.** El clón arrancó en `main` (`9687a8e`), que no
+  contiene `AGENTS.md` ni `PROGRESS.md`, así que la trampa no era visible. Se rehizo el HITO 1
+  completo (migración `0003` + arnés propio de 101 aserciones y 7 mutaciones) y se commiteó como
+  `62bf2b3`. El `git push` fue rechazado, y ahí apareció la rama real: **114 commits, HITOs 1–108**,
+  incluida la misma `0003_rls_owner_isolation.sql`.
+- El commit duplicado **no se mezcló ni se publicó**: quedó preservado en la rama descartable
+  `openhands/hito1-duplicate-local` (local, sin push). La rama real se restauró con
+  `git branch -f … origin/openhands/eventops-sync-hardening`; `preflight` → OK.
+- **Ningún hito nuevo y ningún cambio de código.** El HITO 1 del mandato ya estaba entregado y
+  endurecido por los HITOS 95–108; reabrirlo habría sido trabajo perdido.
+- **Verificación independiente del estado recuperado** (no se confió en el log previo):
+  `npm ci --legacy-peer-deps` exit 0; `npm run verify:all` → **8/8 pasos ok**, exit 0
+  (preflight, typecheck, logic **1417**, lww 30, prune 22+20, sync:pg 159+8, sync:wm **120**,
+  rls:pg PASS). Sin deriva respecto del HITO 108.
+- **Evidencia nueva:** se ejercitó por primera vez el contrato que `AGENTS.md` documenta,
+  `EVENTOPS_USE_EXTERNAL_PG=true` (+ `PGHOST/PGPORT/ADMIN_PGUSER/ADMIN_PGPASSWORD`), contra un
+  clúster con `--auth-host=scram-sha-256`: **PASS, exit 0**. El camino externo no estaba roto. La
+  duda era razonable, porque el camino por defecto usa `--auth=trust` y `rls_tester` con contraseña
+  literal, lo que podía esconder un fallo de autenticación en CI. Ahora está verificado, no supuesto.
+- **Dos «arreglos» descartados a propósito, después de comprobarlos:**
+  - Convertir la lista literal de 32 migraciones de `scripts/test-rls.sh` en un glob **no** es
+    arreglar un footgun: `__tests__/migrationReplay.test.ts:38` exige que cada nombre de migración
+    aparezca literalmente en ese script. Un glob debilitaría una guarda deliberada.
+  - El punto 10 del mandato («los errores de sync se esconden tras un `offline` genérico») ya está
+    resuelto: `src/sync/useSyncUI.ts` distingue `auth` / `forbidden` / `schema` / `error` y expone
+    `message`.
+- **Lección (lo único caro de esta sesión):** la memoria del agente describía los HITOs 100–108 y se
+  descartó como «obsoleta» porque `main` no los tenía. No era obsoleta: describía la rama. La
+  memoria quedó corregida para que la próxima ejecución recupere la rama antes de escribir nada.
+
+
 ## Estado del entorno (ejecución HITO 108 — el pull no puede saltarse una fila que cambia entre páginas)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
