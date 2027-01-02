@@ -5,6 +5,23 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 112 — el reporte del último cierre es dato de inquilino)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 respetado.** El clón arrancó en `main` (`9687a8e`, sin `PROGRESS.md` ni migraciones
+  `0003+`). `MEMORY.md` decía recuperar la rama, y se hizo: `git fetch origin
+  openhands/eventops-sync-hardening` + `git checkout -B … FETCH_HEAD` = `cb2bd45` (HITO 111).
+  `node scripts/preflight-branch.mjs` → OK. `git status` sólo mostraba `.openhands/`.
+- `npm ci --legacy-peer-deps` → exit 0. `postgresql 17` instalado, así que `rls:pg` corrió de verdad.
+- **Baseline re-verificado antes de tocar nada:** `npm run verify:all` → **9/9 pasos ok**, exit 0
+  (logic **1446**, lww 30, prune 22+20, rls 294, sync:pg 159+8, sync:wm 120, rls:pg PASS).
+- **Un hito, un defecto.** Se cierra el pendiente del HITO 111 que era un fallo real y alcanzable:
+  el reporte del cierre de sesión —un recuento de los cambios sin enviar de una persona— se le
+  mostraba a **quien abriera el teléfono después**, en la pantalla de login, que se ve sin sesión.
+- `npm run verify:all` después del cambio → **9/9 pasos ok**, `logic` 1446 → **1461** (+15).
+  Mutaciones: **16 ejecutadas, 12 rompen**; las 4 que no rompen son el mismo hecho (un término
+  redundante) y sirvieron para **eliminar** ese término en vez de dejarlo como decoración.
+
 ## Estado del entorno (ejecución HITO 111 — el fallo cerrado del aislamiento local deja de ser mudo)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -11155,7 +11172,106 @@ ningún test de comportamiento, y ese es exactamente el fallo que este hito corr
 - `event_members`/`event_invitations` fuera del espejo de sync: si algún día se sincronizan offline,
   necesitan las mismas tres guardas (nombres, tipos, nulabilidad).
 - Guarda que verifique que toda clave de inquilino nueva esté en `TENANT_STORAGE_KEYS`.
-- ~~Aviso visible al usuario cuando el aislamiento local falla cerrado.~~ **Cerrado acá.**
-- `LOGOUT_REPORT_KEY` no es de inquilino, pero describe los pendientes del usuario anterior: tras un
-  cambio de usuario, B puede ver un recuento de los cambios de A. Es un recuento, no datos; anotado
-  como posible limpieza en la purga.
+- ~~Aviso visible al usuario cuando el aislamiento local falla cerrado.~~ **Cerrado en el HITO 111.**
+- ~~`LOGOUT_REPORT_KEY` describe los pendientes del usuario anterior.~~ **Cerrado acá.**
+
+## HITO 112 — El reporte del último cierre es dato de inquilino: se purga y no se le muestra a otro
+
+### El defecto
+
+El HITO 48 dejó el resultado del drenaje final en `LOGOUT_REPORT_KEY` para que lo mostrara la
+pantalla siguiente, el login. El reporte no es un texto genérico: cuenta **los cambios sin enviar de
+una persona** (`pendingBefore`, `pendingAfter`, `quarantined`, y las líneas que se arman con ellos).
+Esa clave no estaba en `TENANT_STORAGE_KEYS`, así que la purga del HITO 44 —que vacía DB, colas,
+conflictos, cache de miembros— **no la tocaba**.
+
+El camino alcanzable no es un cambio de usuario abstracto: el login se ve **sin sesión**. Cualquiera
+que abra la app después ve el recuento del anterior. Dos formas concretas:
+
+1. A cierra sesión y mata la app antes de que el login monte (o el `onDrainReport` resuelve después
+   del montaje: `publish()` corre después de `signOut()`). El reporte queda guardado.
+2. En un evento el teléfono pasa de mano en mano. Quien lo abre ve «No se pudieron enviar 12 cambios
+   al cerrar sesión» y el botón «Soy invitado → Kiosk» al lado.
+
+Es un recuento, no filas: por eso el HITO 111 lo dejó anotado como «pendiente de producto» en vez de
+arreglarlo a ciegas. Pero la regla que este repositorio ya aplica en todos lados —un inquilino no ve
+nada de otro, ni siquiera agregados— se rompía con un dato que sí se renderiza.
+
+### Cambios
+
+- **`src/auth/deviceIdentity.ts` (nuevo, hoja).** El marcador «quién adoptó este dispositivo»
+  (`@eventops/last-user-id`) vivía sólo en `localTenant`, que arrastra WatermelonDB. El login no
+  puede importar eso (el HITO 111 ya había hecho el mismo recorte para el aviso de aislamiento), así
+  que el marcador pasa a un módulo hoja con `readDeviceUserId()` y la normalización compartida.
+  `localTenant` lo reexporta como `LAST_USER_KEY`: una sola fuente de verdad, sin literales
+  duplicados.
+- **`LogoutDrainReport.owner`.** El reporte se sella con el dueño al guardarse
+  (`saveLogoutReport` lee el marcador si el reporte no lo trae), de modo que el JSON en disco siempre
+  dice de quién es.
+- **Lectura con propiedad obligatoria.** `loadLogoutReport`/`consumeLogoutReport` reciben
+  `{ deviceUserId, now? }`: el tipo **obliga** a decir quién está leyendo, así que un lector nuevo no
+  puede olvidarse (mejor que un parámetro opcional que se ignora en silencio). Un reporte de otro
+  dueño, o con dueño desconocido, se descarta **y se borra**.
+- **`LOGOUT_REPORT_KEY` entra en `TENANT_STORAGE_KEYS`.** La purga por cambio de usuario ahora lo
+  borra, que es la garantía de aislamiento; la propiedad en la lectura es la segunda capa, y actúa
+  incluso antes de que haya un usuario nuevo (el login se ve sin sesión).
+- **`app/(auth)/login.tsx`** lee el marcador y lo pasa: `consumeLogoutReport({ deviceUserId })`.
+- **Guarda de inventario (la parte durable).** `__tests__/storageKeyInventory.test.ts` escanea
+  `src/**` y `app/**`, recoge toda clave `'@eventops/…'` y exige que esté clasificada en
+  `TENANT_STORAGE_KEYS`, en `TENANT_STORAGE_PREFIXES` o en `DEVICE_SCOPED_STORAGE_KEYS` —cada
+  excepción con su razón—, y rechaza clasificaciones **obsoletas** (una declarada que ya no existe en
+  el código). Este defecto era detectable sin ejecutar la app: la clave existía y no estaba en
+  ninguna lista. `DEVICE_SCOPED_STORAGE_KEYS` deja explícito por qué `auth`, `db-sealed-v1`,
+  `db-field-key-v1`, `background-pull/last-run` y el propio marcador no se purgan.
+- **Guarda de matriz.** `test:logic` enumera las suites a mano; una suite nueva que nadie registra no
+  corre nunca. `__tests__/verifyAll.test.ts` ahora exige que toda suite que no sea `.wm` esté
+  nombrada en `test:logic`. (Al escribirla, la única que faltaba era la de este hito: se registró.)
+
+### Pruebas
+
+`logic` 1446 → **1461** (+15): 7 de propiedad (otro usuario, dueño legítimo, sin dueño, sin marcador,
+sin dueño **y** sin marcador, sellado al guardar, comparación normalizada), 1 de cableado estático
+(el login usa `readDeviceUserId` y pasa `deviceUserId`), 6 de inventario y 1 de matriz. Además la
+prueba de integración de la purga ahora siembra `LOGOUT_REPORT_KEY` y verifica que desaparece.
+
+### Mutaciones
+
+| mutación | resultado |
+|---|---|
+| M1 quitar la guarda de propiedad en `loadLogoutReport` | ❌ detectada (`otro usuario no se lee ni se consume`) |
+| M2 quitar SÓLO `!report.owner` (con `!viewer` presente) | ✅ **no** rompe — redundante |
+| M3 quitar SÓLO `!viewer` (con `!report.owner` presente) | ✅ **no** rompe — redundante |
+| M11 quitar los dos términos (sólo la comparación estricta) | ❌ detectada (`sin dueño y sin marcador`) |
+| M2c quitar `!report.owner` ya simplificado | ❌ detectada (misma prueba) |
+| M1b quitar la comparación y dejar sólo `!report.owner` | ❌ detectada (`otro usuario…`) |
+| M4 sacar `LOGOUT_REPORT_KEY` de `TENANT_STORAGE_KEYS` | ❌ detectada (integración de purga) |
+| M5 guardar sin sellar el dueño | ❌ detectada (`el dueño se sella al guardar`) |
+| M6 el login pasa un dueño fijo (`null`) | ❌ detectada (guarda de cableado) |
+| M7 el parser deja de leer `owner` | ❌ detectada (`guarda y lee el mismo reporte`) |
+| M8 no normalizar el id del dueño | ❌ detectada (`comparación normalizada`) |
+| M9 clave `@eventops/…` nueva sin clasificar | ❌ detectada (inventario) |
+| M12 sacar la suite nueva de `test:logic` | ❌ detectada (matriz) |
+
+M2 y M3 no rompen porque `!report.owner` y `!viewer` se cubren mutuamente (un par `null/null` lo
+ataja cualquiera de los dos). M11 demuestra que **el par** hace falta; M2c demuestra que, ya sin
+`!viewer`, el término que queda sí está cubierto por una prueba. Conclusión aplicada: se **eliminó**
+`!viewer` en vez de dejarlo como cinturón decorativo, y el comentario del código dice por qué no
+hace falta.
+
+### Por qué esto y no otra cosa
+
+Los otros pendientes del HITO 111 son guardas para riesgos que hoy no existen
+(`event_members`/`event_invitations` fuera del espejo), trabajo prohibido por el encargo (aplicar
+`0003…0033` a Supabase real) o la carrera de commit, ya cubierta por la ventana de solapamiento.
+Este era el único con un camino alcanzable y con un dato de inquilino renderizándose.
+
+### Pendientes (actualizado)
+- Aplicar `0003…0033` a un proyecto Supabase real (prohibido en este encargo).
+- Carrera de commit que empieza antes del pull y commitea después (cursor de commit/`xmin`), opcional.
+- `event_members`/`event_invitations` fuera del espejo de sync: si algún día se sincronizan offline,
+  necesitan las mismas tres guardas (nombres, tipos, nulabilidad).
+- ~~Guarda que verifique que toda clave de inquilino nueva esté en `TENANT_STORAGE_KEYS`.~~
+  **Cerrado acá** (inventario bidireccional con excepciones razonadas).
+- ~~`LOGOUT_REPORT_KEY` describe los pendientes del usuario anterior.~~ **Cerrado acá.**
+- Un kiosco de invitado sin sesión sigue leyendo `rsvp/<slug>` por backend (capability = slug): no
+  toca almacenamiento local, así que no entra en este inventario.

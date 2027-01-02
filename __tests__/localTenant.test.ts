@@ -14,6 +14,7 @@ import { RETRY_QUEUE_KEY, RETRY_DEAD_KEY } from '../src/sync/RetryQueue';
 import { MEMBERS_OUTBOX_KEY, MEMBERS_OUTBOX_DEAD_KEY } from '../src/lib/membersOutbox';
 import { PENDING_INVITE_KEY } from '../src/lib/pendingInvite';
 import { MEMBERS_CACHE_PREFIX } from '../src/lib/membersCache';
+import { LOGOUT_REPORT_KEY } from '../src/auth/logoutReport';
 
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
@@ -132,6 +133,8 @@ describe('wipeLocalTenantData', () => {
     await AsyncStorage.multiSet([
       [LAST_USER_KEY, A],
       [RETRY_QUEUE_KEY, '[]'],
+      // HITO 112: el reporte del último cierre cuenta los cambios de A.
+      [LOGOUT_REPORT_KEY, JSON.stringify({ owner: A, pendingBefore: 4 })],
       [`${MEMBERS_CACHE_PREFIX}evt-9`, '{}'],
       ['@eventops/unrelated', 'x'],
     ]);
@@ -152,6 +155,7 @@ describe('wipeLocalTenantData', () => {
 
     const left = (await AsyncStorage.getAllKeys()) ?? [];
     expect(left).not.toContain(RETRY_QUEUE_KEY);
+    expect(left).not.toContain(LOGOUT_REPORT_KEY);
     expect(left).not.toContain(`${MEMBERS_CACHE_PREFIX}evt-9`);
     expect(left).toContain('@eventops/unrelated');
     expect(await AsyncStorage.getItem(LAST_USER_KEY)).toBe(B);

@@ -34,8 +34,13 @@ import { MEMBERS_CACHE_PREFIX } from '../lib/membersCache';
 import { LAST_SYNC_KEY } from '../sync/lastSync';
 import { CONFLICTS_KEY } from '../sync/conflicts';
 import { REJECTED_KEY } from '../sync/rejectedRows';
+import { LOGOUT_REPORT_KEY } from '../auth/logoutReport';
+import { DEVICE_USER_KEY } from '../auth/deviceIdentity';
 
-export const LAST_USER_KEY = '@eventops/last-user-id';
+/** Marcador de «quién adoptó este dispositivo». Vive en `deviceIdentity` para
+ * que módulos sin base local (el login) puedan leerlo; se reexporta acá porque
+ * es este módulo el que lo escribe durante la transición de inquilino. */
+export const LAST_USER_KEY = DEVICE_USER_KEY;
 
 /** Claves exactas que pertenecen a un inquilino y no deben sobrevivir a otro. */
 export const TENANT_STORAGE_KEYS: readonly string[] = [
@@ -47,6 +52,39 @@ export const TENANT_STORAGE_KEYS: readonly string[] = [
   LAST_SYNC_KEY,
   CONFLICTS_KEY,
   REJECTED_KEY,
+  // HITO 112: cuenta los cambios sin enviar de UNA persona; se lo mostraba el
+  // login a quien abriera el dispositivo después.
+  LOGOUT_REPORT_KEY,
+];
+
+/**
+ * Claves `@eventops/…` que NO son de inquilino y sobreviven a la purga a
+ * propósito. Cada una necesita una razón, y
+ * `__tests__/storageKeyInventory.test.ts` exige que toda clave `@eventops/…`
+ * que exista en el código esté declarada acá o en las listas de inquilino: una
+ * clave nueva sin clasificar rompe la suite en vez de filtrarse en silencio.
+ */
+export const DEVICE_SCOPED_STORAGE_KEYS: ReadonlyArray<{ key: string; reason: string }> = [
+  {
+    key: LAST_USER_KEY,
+    reason: 'define el inquilino; purgarlo borraría la decisión que dispara la purga',
+  },
+  {
+    key: '@eventops/auth',
+    reason: 'sesión de Supabase: pertenece al dispositivo y la reescribe signIn/signOut',
+  },
+  {
+    key: '@eventops/db-sealed-v1',
+    reason: 'bandera de instalación: el sellado de PII ya corrió sobre esta base',
+  },
+  {
+    key: '@eventops/db-field-key-v1',
+    reason: 'puntero a la llave de cifrado de campos, guardada en SecureStore',
+  },
+  {
+    key: '@eventops/background-pull/last-run',
+    reason: 'throttle de una tarea programada; no describe datos ni se muestra al usuario',
+  },
 ];
 
 /** Claves por evento (`.../members-cache/<eventId>`): se borran por prefijo. */

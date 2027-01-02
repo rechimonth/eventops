@@ -4,6 +4,7 @@ import { useRouter } from 'expo-router';
 import { supabase } from '../../src/lib/supabase';
 import { isMockMode } from '../../src/lib/env';
 import { consumeLogoutReport, type LogoutDrainReport } from '../../src/auth/logoutReport';
+import { readDeviceUserId } from '../../src/auth/deviceIdentity';
 import { useAuth } from '../../src/auth/AuthProvider';
 
 const monospace = { fontFamily: 'monospace' as const };
@@ -20,9 +21,13 @@ export default function Login() {
 
   useEffect(() => {
     let alive = true;
-    void consumeLogoutReport().then((report) => {
-      if (alive && report) setDrain(report);
-    });
+    // HITO 112: el reporte cuenta cambios de una persona; sólo se muestra si el
+    // dispositivo sigue siendo suyo. Si no, `consumeLogoutReport` lo descarta.
+    void readDeviceUserId()
+      .then((deviceUserId) => consumeLogoutReport({ deviceUserId }))
+      .then((report) => {
+        if (alive && report) setDrain(report);
+      });
     return () => {
       alive = false;
     };

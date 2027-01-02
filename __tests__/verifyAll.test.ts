@@ -10,6 +10,7 @@
 // nada) en vez de importar el `.mjs`: mismo camino que usa quien lo corre.
 
 import { execFileSync } from 'child_process';
+import { readdirSync } from 'fs';
 import { join } from 'path';
 
 const ROOT = join(__dirname, '..');
@@ -81,5 +82,15 @@ describe('verify:all — matriz de verificación', () => {
     for (const step of plan(['--no-pg'])) {
       if (!step.run) expect(step.skipReason).toBeTruthy();
     }
+  });
+
+  test('ninguna suite de lógica queda fuera de la matriz', () => {
+    // HITO 112: una guarda que no se ejecuta no protege nada. Las suites `.wm`
+    // van por `test:sync:wm`; el resto tiene que estar nombrada en `test:logic`.
+    const logica: string = pkg.scripts['test:logic'];
+    const fuera = (readdirSync(join(ROOT, '__tests__')) as string[])
+      .filter((f) => /\.test\.tsx?$/.test(f) && !/\.wm\.test\.tsx?$/.test(f))
+      .filter((f) => !logica.includes(`__tests__/${f}`));
+    expect(fuera).toEqual([]);
   });
 });

@@ -8,6 +8,7 @@
 // muestre una sola vez.
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { normalizeDeviceUserId, readDeviceUserId } from './deviceIdentity';
 
 export const LOGOUT_REPORT_KEY = '@eventops/last-logout-report';
 
@@ -27,6 +28,12 @@ export interface DrainSnapshot {
 export interface LogoutDrainReport {
   /** Momento del intento (epoch ms). */
   at: number;
+  /**
+   * HITO 112: dueño del trabajo descrito. El reporte cuenta cambios de la cola
+   * de UNA persona; mostrárselo a otra sería filtrar datos de inquilino en una
+   * pantalla sin sesión. `null` = no se pudo determinar al guardar.
+   */
+  owner: string | null;
   /** Cierto si hubo algo que drenar (o no se pudo verificar la cola). */
   attempted: boolean;
   /** Cierto si después del intento no quedó trabajo activo ni lectura fallida. */
@@ -66,6 +73,7 @@ export function buildLogoutReport(
   before: Partial<DrainSnapshot> = {},
   after: Partial<DrainSnapshot> = {},
   now: number = Date.now(),
+  owner: string | null = null,
 ): LogoutDrainReport {
   const b = snapshot(before);
   const a = snapshot(after);
@@ -100,6 +108,7 @@ export function buildLogoutReport(
 
   return {
     at: typeof now === 'number' && Number.isFinite(now) ? Math.trunc(now) : Date.now(),
+    owner: normalizeDeviceUserId(owner),
     attempted,
     emptied,
     pendingBefore: b.pending,
@@ -140,6 +149,7 @@ export function parseLogoutReport(raw: string | null | undefined): LogoutDrainRe
 
   return {
     at,
+    owner: normalizeDeviceUserId(v.owner),
     attempted,
     emptied,
     pendingBefore: toCount(v.pendingBefore),
@@ -151,17 +161,39 @@ export function parseLogoutReport(raw: string | null | undefined): LogoutDrainRe
   };
 }
 
-/** Guarda el reporte del último cierre. Best-effort: no debe romper el logout. */
+/**
+ * HITO 112: quién está leyendo. Se exige explícitamente para que ningún lector
+ * nuevo pueda olvidarse de comprobar la propiedad: el compilador lo impide.
+ */
+export interface ReportReadOptions {
+  /** Dueño actual del dispositivo (`readDeviceUserId()`), o `null` si no se sabe. */
+  deviceUserId: string | null;
+  now?: number;
+}
+
+/**
+ * Guarda el reporte del último cierre. Best-effort: no debe romper el logout.
+ * El dueño se sella acá, leyendo el marcador del dispositivo, para que el
+ * archivo persistido siempre diga de quién es aunque el llamador lo omita.
+ */
 export async function saveLogoutReport(report: LogoutDrainReport): Promise<void> {
   try {
-    await AsyncStorage.setItem(LOGOUT_REPORT_KEY, JSON.stringify(report));
+    const owner = normalizeDeviceUserId(report.owner) ?? (await readDeviceUserId());
+    await AsyncStorage.setItem(LOGOUT_REPORT_KEY, JSON.stringify({ ...report, owner }));
   } catch {
     // Sin almacenamiento no se puede avisar después; no se interrumpe la salida.
   }
 }
 
-/** Lee el reporte persistido; descarta y borra uno vencido o corrupto. */
-export async function loadLogoutReport(now: number = Date.now()): Promise<LogoutDrainReport | null> {
+/**
+ * Lee el reporte persistido; descarta y borra uno vencido, corrupto o de OTRO
+ * dueño. Un reporte con dueño desconocido tampoco se muestra: no se puede
+ * probar que sea de quien está mirando la pantalla de login.
+ */
+export async function loadLogoutReport(
+  options: ReportReadOptions,
+): Promise<LogoutDrainReport | null> {
+  const now = options.now ?? Date.now();
   let raw: string | null = null;
   try {
     raw = await AsyncStorage.getItem(LOGOUT_REPORT_KEY);
@@ -172,7 +204,12 @@ export async function loadLogoutReport(now: number = Date.now()): Promise<Logout
 
   const report = parseLogoutReport(raw);
   const stale = !report || !Number.isFinite(now) || now - report.at > REPORT_MAX_AGE_MS;
-  if (stale) {
+  const viewer = normalizeDeviceUserId(options.deviceUserId);
+  // Sin dueño sellado no se puede probar nada; con dueño, tiene que ser quien
+  // está mirando. (Un `viewer` desconocido ya cae en `!==` y no hace falta
+  // comprobarlo aparte: sería un término redundante, no una guarda.)
+  const foreign = !report || !report.owner || report.owner !== viewer;
+  if (stale || foreign) {
     await clearLogoutReport();
     return null;
   }
@@ -180,8 +217,10 @@ export async function loadLogoutReport(now: number = Date.now()): Promise<Logout
 }
 
 /** Consume el reporte: se muestra una sola vez y se borra. */
-export async function consumeLogoutReport(now: number = Date.now()): Promise<LogoutDrainReport | null> {
-  const report = await loadLogoutReport(now);
+export async function consumeLogoutReport(
+  options: ReportReadOptions,
+): Promise<LogoutDrainReport | null> {
+  const report = await loadLogoutReport(options);
   if (report) await clearLogoutReport();
   return report;
 }
