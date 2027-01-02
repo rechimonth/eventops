@@ -4,6 +4,7 @@ import { useRouter } from 'expo-router';
 import { supabase } from '../../src/lib/supabase';
 import { isMockMode } from '../../src/lib/env';
 import { consumeLogoutReport, type LogoutDrainReport } from '../../src/auth/logoutReport';
+import { useAuth } from '../../src/auth/AuthProvider';
 
 const monospace = { fontFamily: 'monospace' as const };
 
@@ -12,6 +13,7 @@ const monospace = { fontFamily: 'monospace' as const };
 // acá una sola vez qué pasó con esos cambios.
 export default function Login() {
   const router = useRouter();
+  const { isolationNotice, dismissIsolationNotice } = useAuth();
   const [email, setEmail] = useState('');
   const [err, setErr] = useState('');
   const [drain, setDrain] = useState<LogoutDrainReport | null>(null);
@@ -35,6 +37,26 @@ export default function Login() {
 
   return (
     <View style={{ flex: 1, justifyContent: 'center', padding: 24 }}>
+      {isolationNotice ? (
+        <View
+          style={{
+            borderWidth: 1,
+            borderColor: '#C62828',
+            padding: 12,
+            marginBottom: 16,
+          }}
+        >
+          <Text style={[monospace, { fontWeight: '700', color: '#C62828' }]}>
+            {isolationNotice.title}
+          </Text>
+          {isolationNotice.lines.map((line, index) => (
+            <Text key={index} style={monospace}>
+              · {line}
+            </Text>
+          ))}
+          <Button title="Entendido" onPress={dismissIsolationNotice} />
+        </View>
+      ) : null}
       {drain ? (
         <View
           style={{

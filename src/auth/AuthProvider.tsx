@@ -3,14 +3,32 @@ import { useRouter, useSegments } from 'expo-router';
 import { supabase } from '../lib/supabase';
 import { readPendingInviteState, resolvePostLoginRoute } from '../lib/pendingInvite';
 import { applyTenantTransition, defaultTenantDeps } from '../db/localTenant';
+import {
+  buildTenantIsolationNotice,
+  type TenantIsolationNotice,
+} from './tenantIsolationNotice';
 import { isPublicInvitePath } from '../live/appLinks';
 
 // Auth Flow protegido: Login -> Dashboard (organizador) vs Guest -> Kiosk.
 // Sin dependencias circulares: el guard vive solo aquí.
-const Ctx = createContext<{ session: any; role: string }>({ session: null, role: 'invitado' });
+interface AuthContextValue {
+  session: any;
+  role: string;
+  /** HITO 111: por qué no se abrió la sesión, para que el login lo muestre. */
+  isolationNotice: TenantIsolationNotice | null;
+  dismissIsolationNotice: () => void;
+}
+
+const Ctx = createContext<AuthContextValue>({
+  session: null,
+  role: 'invitado',
+  isolationNotice: null,
+  dismissIsolationNotice: () => {},
+});
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<any>(null);
+  const [isolationNotice, setIsolationNotice] = useState<TenantIsolationNotice | null>(null);
   const router = useRouter();
   const segments = useSegments() as string[];
   const resuming = useRef(false);
@@ -25,8 +43,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         await applyTenantTransition(next?.user?.id ?? null, deps);
       } catch (error) {
         console.warn('[auth] aislamiento local falló; no se expone la sesión', error);
+        // HITO 111: negar la sesión sin decirlo deja al usuario en un login que
+        // nunca avanza. El aviso es la única señal que tiene.
+        setIsolationNotice(buildTenantIsolationNotice(error));
         return;
       }
+      setIsolationNotice(null);
       setSession(next ?? null);
     };
     supabase.auth.getSession().then(({ data }) => void adoptSession(data.session));
@@ -70,7 +92,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [session, segments]);
 
-  return <Ctx.Provider value={{ session, role: session ? 'organizador' : 'invitado' }}>{children}</Ctx.Provider>;
+  return (
+    <Ctx.Provider
+      value={{
+        session,
+        role: session ? 'organizador' : 'invitado',
+        isolationNotice,
+        dismissIsolationNotice: () => setIsolationNotice(null),
+      }}
+    >
+      {children}
+    </Ctx.Provider>
+  );
 }
 
 export const useAuth = () => useContext(Ctx);

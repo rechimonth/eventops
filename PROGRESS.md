@@ -1,9 +1,29 @@
 # EventOps — Progreso de recuperación
 
-Actualizado: 2027-01-01
+Actualizado: 2027-01-02
 Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
+
+## Estado del entorno (ejecución HITO 111 — el fallo cerrado del aislamiento local deja de ser mudo)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 respetado por primera vez sin rodeos.** El clón arrancó en `main` (`9687a8e`, sin
+  `PROGRESS.md` ni migraciones `0003+`), y la primera línea de `MEMORY.md` —que es lo único que se
+  inyecta antes de escribir— indicaba recuperar la rama. Se hizo `git fetch origin
+  openhands/eventops-sync-hardening` + `git checkout -B … FETCH_HEAD` = `68cb8a0` (HITO 110), sin
+  crear rama nueva y sin rehacer ningún hito. `node scripts/preflight-branch.mjs` → OK.
+  `git status` sólo mostraba `.openhands/` (memoria del agente, sin trackear).
+- `npm ci --legacy-peer-deps` → exit 0, 1428 paquetes, 18 s. `postgresql 17` instalado para que
+  `rls:pg` corra de verdad (clúster temporal propio, rol no superusuario).
+- **Baseline re-verificado antes de tocar nada:** `npm run verify:all` → **9/9 pasos ok**, exit 0
+  (preflight, typecheck, logic **1426**, lww 30, prune 22+20, rls 294, sync:pg 159+8, sync:wm 120,
+  rls:pg PASS). Sin deriva respecto del HITO 110.
+- **Un hito, un defecto.** Se cierra el último pendiente de la lista del HITO 110 que era un fallo
+  real y alcanzable hoy, no una guarda para un riesgo futuro: el aislamiento local falla cerrado
+  (HITO 109) pero **no lo dice**. Detalle abajo.
+- `npm run verify:all` después del cambio → **9/9 pasos ok**, `logic` 1426 → **1446** (+20).
+  Mutaciones: **8/8** según lo esperado (7 rompen, 1 revela defensa redundante).
 
 ## Estado del entorno (ejecución de recuperación — sin hito nuevo, 2027-01-01)
 
@@ -11053,4 +11073,89 @@ El commit duplicado no se mezcló ni se publicó: quedó en la rama local descar
 - `event_members`/`event_invitations` fuera del espejo de sync: si algún día se sincronizan offline,
   necesitan las mismas tres guardas (nombres, tipos, nulabilidad).
 - Guarda que verifique que toda clave de inquilino nueva esté en `TENANT_STORAGE_KEYS`.
-- Aviso visible al usuario cuando el aislamiento local falla cerrado.
+- ~~Aviso visible al usuario cuando el aislamiento local falla cerrado.~~ **Cerrado en el HITO 111.**
+
+## HITO 111 — Fallar cerrado no puede ser mudo: el usuario se entera de por qué no hay sesión
+
+### El defecto
+
+El HITO 44 aisló el almacenamiento local entre usuarios del mismo teléfono y el HITO 109 lo hizo
+fallar cerrado: si la purga del inquilino anterior no se puede completar, la sesión nueva **no se
+expone**. La decisión es correcta —es preferible negar el login a mostrar datos de otra persona— pero
+la única señal era un `console.warn`:
+
+```ts
+} catch (error) {
+  console.warn('[auth] aislamiento local falló; no se expone la sesión', error);
+  return;                        // ← el usuario nunca se entera
+}
+```
+
+En un dispositivo eso es un login que no avanza: la pantalla vuelve a `/(auth)/login` sin
+explicación, el usuario reintenta y el resultado es idéntico, indefinidamente. Un fallo de
+almacenamiento (cuota, base corrupta, módulo nativo) es indistinguible de una app rota. El HITO 109
+**amplió** este camino al convertir en errores dos fallos que antes se tragaban, así que la
+probabilidad de caer acá subió justo antes de este hito.
+
+### Cambios
+
+- `src/auth/tenantIsolationNotice.ts` (nuevo): `buildTenantIsolationNotice(error)` traduce el fallo a
+  un aviso de pantalla. Dos decisiones que importan:
+  - **no repite ningún mensaje ajeno.** De `error.cause` sólo se leen los `step`, que son constantes
+    nuestras (`resetDatabase`, `allKeys`, `readLastUser`, `writeLastUser`, `removeItem:<clave>`), y se
+    traducen a frases accionables. Los `cause[].error` y el `error.message` pueden arrastrar rutas,
+    correos o tokens: no se muestran. Un paso desconocido se **omite**, no se echa crudo (su nombre
+    puede llevar el id del evento, p. ej. `members-cache/evt-123`);
+  - **acotado**: máx. 6 líneas, máx. 3 pasos distintos, máx. 180 caracteres por línea. Los
+    `removeItem:*` se deduplican en una sola frase (si no, 8 claves fallidas = 8 líneas iguales).
+  Es un módulo **hoja**: no importa `TenantIsolationError` (arrastraría el motor de almacenamiento al
+  login y a los tests). Reconoce el error por `name`, que es lo que `localTenant.ts` fija en el
+  constructor y además sobrevive a que el bundler cargue dos copias del módulo, donde `instanceof`
+  falla.
+- `src/auth/AuthProvider.tsx`: el `catch` publica el aviso en el contexto (`isolationNotice`) y el
+  camino exitoso lo limpia **antes** de `setSession`, así un aviso viejo no sobrevive a un login que
+  sí funcionó. Se expone también `dismissIsolationNotice`.
+- `app/(auth)/login.tsx`: muestra el aviso con el mismo patrón visual que el reporte de cierre del
+  HITO 48. Se lee del contexto y no de disco a propósito: si el fallo ocurre con la app ya en el
+  panel, la sesión queda nula, el guard redirige al login y el aviso ya está en el contexto cuando la
+  pantalla monta. Una lectura puntual en `useEffect` se perdería en ese orden.
+
+### Evidencia
+
+```
+$ npm run typecheck                       # exit 0
+$ npx jest __tests__/tenantIsolationNotice.test.ts
+Tests:       20 passed, 20 total
+$ npm run verify:all                      # exit 0
+  ok    preflight / typecheck / logic / lww / prune / rls / sync:pg / sync:wm / rls:pg
+```
+
+Cifras: `logic` **1426 → 1446** (+20). Sin cambios en lww 30, prune 22+20, rls 294, sync:pg 159+8,
+sync:wm 120; `rls:pg` PASS. Ningún test existente se tocó.
+
+### Mutation check
+| Mutación | Resultado |
+|----------|-----------|
+| M1 echar el `step` crudo en vez de la etiqueta | ❌ detectada (`no repite el nombre crudo del paso`) |
+| M2 quitar la deduplicación | ❌ detectada (`varios removeItem … una sola línea`) |
+| M3 quitar el tope de 3 pasos | ❌ detectada (`como máximo tres pasos`) |
+| M4 echar `error.message` del error ajeno | ❌ detectada (`un error ajeno tampoco se repite`) |
+| M5 quitar la línea de fallo cerrado | ❌ detectada (`siempre explica el cierre y cómo reintentar`) |
+| M6 `AuthProvider` deja de publicar el aviso | ❌ detectada (guarda de cableado) |
+| M7 el login deja de leer `isolationNotice.lines` | ❌ detectada (guarda de cableado) |
+| M8 quitar `.slice(0, MAX_LINES)` | ✅ **no** rompe — defensa redundante: con el tope de 3 pasos la lista ya nunca pasa de 6. Se deja como cinturón y se registra como tal, no como cobertura |
+
+M6/M7 son guardas **estáticas** (leen el fuente real) y existen porque el módulo puro puede quedar
+perfecto mientras el cableado desaparece: un `setIsolationNotice` borrado del `catch` no lo nota
+ningún test de comportamiento, y ese es exactamente el fallo que este hito corrige.
+
+### Pendientes (actualizado)
+- Aplicar `0003…0033` a un proyecto Supabase real (prohibido en este encargo).
+- Carrera de commit que empieza antes del pull y commitea después (cursor de commit/`xmin`), opcional.
+- `event_members`/`event_invitations` fuera del espejo de sync: si algún día se sincronizan offline,
+  necesitan las mismas tres guardas (nombres, tipos, nulabilidad).
+- Guarda que verifique que toda clave de inquilino nueva esté en `TENANT_STORAGE_KEYS`.
+- ~~Aviso visible al usuario cuando el aislamiento local falla cerrado.~~ **Cerrado acá.**
+- `LOGOUT_REPORT_KEY` no es de inquilino, pero describe los pendientes del usuario anterior: tras un
+  cambio de usuario, B puede ver un recuento de los cambios de A. Es un recuento, no datos; anotado
+  como posible limpieza en la purga.
