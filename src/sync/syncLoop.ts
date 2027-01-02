@@ -1,4 +1,5 @@
 import { createSingleFlight } from './singleFlight';
+import { createSerialQueue } from './serialQueue';
 import type { SyncFailure, SyncFailureStatus } from './syncErrors';
 import type { ConflictSummary } from './conflicts';
 import type { RejectedSummary } from './rejectedRows';
@@ -65,7 +66,9 @@ export interface SyncLoop {
   syncNow(): Promise<void>;
   /**
    * Solo drena la cola de reintentos y refresca los conteos, sin pull completo.
-   * Lo usa la recuperación de cuarentena para reintentar de inmediato.
+   * Lo usa la recuperación de cuarentena para reintentar de inmediato: el
+   * drenaje que devuelve esta promesa arranca **después** de esta llamada, así
+   * que ve los registros reencolados por el llamador (HITO 114).
    */
   drainNow(): Promise<void>;
 }
@@ -99,16 +102,23 @@ export function createSyncLoop(deps: SyncLoopDeps): SyncLoop {
     }
   };
 
-  const drainFlight = createSingleFlight<void>();
-  const drainOnce = () =>
-    drainFlight.run(async () => {
-      try {
-        await deps.drain();
-      } catch (error) {
-        console.warn('[sync] drenaje de reintentos falló', error);
-      }
-      await refreshCounts();
-    });
+  // HITO 114: el drenaje explícito (recuperación de cuarentena) tiene que
+  // arrancar DESPUÉS del encolado que lo motivó. Con `createSingleFlight` se unía
+  // a la corrida en vuelo —que ya había tomado su foto de los registros
+  // vencidos—, así que el botón "Reintentar" no reintentaba nada hasta el tick
+  // siguiente (60 s). Es el mismo motivo por el que HITO 80 usa una cola serial
+  // en `refreshPayments`: una petición que necesita datos escritos después del
+  // inicio de la corrida en vuelo no puede compartirla.
+  const drainChain = createSerialQueue();
+  const drainTask = async () => {
+    try {
+      await deps.drain();
+    } catch (error) {
+      console.warn('[sync] drenaje de reintentos falló', error);
+    }
+    await refreshCounts();
+  };
+  const drainOnce = () => drainChain.run(drainTask);
 
   const cycleFlight = createSingleFlight<void>();
   const syncNow = () =>
@@ -149,7 +159,10 @@ export function createSyncLoop(deps: SyncLoopDeps): SyncLoop {
       void syncNow();
     });
     timer = setInterval(() => {
-      void drainOnce();
+      // HITO 114: la cola serial ejecuta cada pedido. Sin este guardia, un
+      // drenaje lento (red mala) apilaría una corrida por tick y las ejecutaría
+      // todas seguidas mucho después.
+      if (drainChain.size() === 0) void drainOnce();
     }, intervalMs);
     syncTimer = setInterval(() => {
       if (online) void syncNow();

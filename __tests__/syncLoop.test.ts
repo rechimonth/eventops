@@ -255,25 +255,109 @@ describe('bucle de sincronización único (HITO 26)', () => {
     release();
   });
 
-  test('drainNow concurrente se deduplica con el temporizador', async () => {
-    let drainCalls = 0;
+  // HITO 114: `drainNow` tiene que arrancar un drenaje POSTERIOR al encolado que
+  // lo motivó. Con `createSingleFlight` se unía a la corrida en vuelo —que ya
+  // había tomado su foto de los registros vencidos—, así que reencolar desde la
+  // cuarentena no reintentaba nada hasta el tick siguiente (60 s).
+  test('lo encolado durante un drenaje en vuelo se drena en la corrida siguiente', async () => {
+    let concurrent = 0;
+    let maxConcurrent = 0;
+    let queue: string[] = [];
+
     const h = harness({
-      drain: async () => {
-        drainCalls += 1;
-        await new Promise((r) => setTimeout(r, 10));
-      },
       intervalMs: 60_000,
+      drain: async () => {
+        concurrent += 1;
+        maxConcurrent = Math.max(maxConcurrent, concurrent);
+        const seen = [...queue];
+        await new Promise((r) => setTimeout(r, 10));
+        // Lo que se ve al arrancar se procesa; lo que se encoló mientras tanto queda.
+        queue = queue.filter((id) => !seen.includes(id));
+        concurrent -= 1;
+      },
     });
+
     const loop = createSyncLoop(h.deps);
     const release = loop.acquire();
-    // Espera a que termine el drenaje de arranque antes de contar.
+    // El drenaje de arranque no participa del caso.
     await new Promise((r) => setTimeout(r, 30));
-    drainCalls = 0;
 
+    queue.push('a');
+    const inFlight = loop.drainNow();
+    // Deja que el drenaje en vuelo tome su foto de la cola...
+    await new Promise((r) => setTimeout(r, 0));
+    // ...y reencola desde la cuarentena, como hace el botón "Reintentar".
+    queue.push('b');
+    const afterRequeue = loop.drainNow();
+
+    await Promise.all([inFlight, afterRequeue]);
+
+    expect(queue).toEqual([]); // 'b' se intentó de verdad
+    expect(maxConcurrent).toBe(1); // y nunca hubo dos drenajes solapados
+    release();
+  });
+
+  test('dos drenajes simultáneos se encadenan sin duplicar trabajo', async () => {
+    let concurrent = 0;
+    let maxConcurrent = 0;
+    let queue: string[] = [];
+    const snapshots: number[] = [];
+
+    const h = harness({
+      intervalMs: 60_000,
+      drain: async () => {
+        concurrent += 1;
+        maxConcurrent = Math.max(maxConcurrent, concurrent);
+        const seen = [...queue];
+        snapshots.push(seen.length);
+        await new Promise((r) => setTimeout(r, 10));
+        queue = queue.filter((id) => !seen.includes(id));
+        concurrent -= 1;
+      },
+    });
+
+    const loop = createSyncLoop(h.deps);
+    const release = loop.acquire();
+    await new Promise((r) => setTimeout(r, 30));
+
+    queue = ['a'];
+    snapshots.length = 0;
     await Promise.all([loop.drainNow(), loop.drainNow()]);
 
-    expect(drainCalls).toBe(1);
+    // La segunda corrida arranca después y encuentra la cola ya drenada.
+    expect(snapshots).toEqual([1, 0]);
+    expect(maxConcurrent).toBe(1);
     release();
+  });
+
+  test('el temporizador no apila corridas mientras un drenaje está en vuelo', async () => {
+    let concurrent = 0;
+    let maxConcurrent = 0;
+    let runs = 0;
+
+    const h = harness({
+      intervalMs: 5,
+      drain: async () => {
+        runs += 1;
+        concurrent += 1;
+        maxConcurrent = Math.max(maxConcurrent, concurrent);
+        await new Promise((r) => setTimeout(r, 20));
+        concurrent -= 1;
+      },
+    });
+
+    const loop = createSyncLoop(h.deps);
+    const release = loop.acquire();
+    await new Promise((r) => setTimeout(r, 100));
+    release();
+    const atRelease = runs;
+    // Contar los arranques no alcanza: la cola ejecuta el backlog al mismo ritmo.
+    // Lo que delata al guardia es lo que sigue corriendo DESPUÉS de apagar el
+    // bucle: sin él quedaban ~15 corridas encoladas y arrancaban una tras otra.
+    await new Promise((r) => setTimeout(r, 100));
+
+    expect(maxConcurrent).toBe(1);
+    expect(runs - atRelease).toBeLessThanOrEqual(2);
   });
 });
 
