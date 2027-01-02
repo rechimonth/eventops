@@ -318,6 +318,8 @@ await db.exec(readSql('supabase/migrations/0032_required_timestamps_not_null.sql
 // NULL (el pull exige un valor en esas columnas locales).
 await db.exec(readSql('supabase/migrations/0033_child_tenant_anchor_not_null.sql'));
 await db.exec(readSql('supabase/migrations/0034_lww_clock_sanity.sql'));
+// HITO 114: la cota del reloj LWW conserva el paso "+1 ms" de la cascada.
+await db.exec(readSql('supabase/migrations/0035_lww_cap_keeps_cascade_step.sql'));
 
 const legacyRates = Object.fromEntries(
   (
@@ -1266,6 +1268,8 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0032_required_timestamps_not_null.sql'));
   await db.exec(readSql('supabase/migrations/0033_child_tenant_anchor_not_null.sql'));
 await db.exec(readSql('supabase/migrations/0034_lww_clock_sanity.sql'));
+// HITO 114: la cota del reloj LWW conserva el paso "+1 ms" de la cascada.
+await db.exec(readSql('supabase/migrations/0035_lww_cap_keeps_cascade_step.sql'));
 } catch {
   idempotent = false;
 }

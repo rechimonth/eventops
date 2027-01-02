@@ -101,6 +101,8 @@ admin_psql "$DB_NAME" -f supabase/migrations/0031_timeline_created_at.sql >/dev/
 admin_psql "$DB_NAME" -f supabase/migrations/0032_required_timestamps_not_null.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0033_child_tenant_anchor_not_null.sql >/dev/null
 admin_psql "$DB_NAME" -f supabase/migrations/0034_lww_clock_sanity.sql >/dev/null
+# HITO 114: la cota del reloj LWW conserva el paso "+1 ms" de la cascada.
+admin_psql "$DB_NAME" -f supabase/migrations/0035_lww_cap_keeps_cascade_step.sql >/dev/null
 
 echo "[rls] cargando fixtures (2 inquilinos)"
 admin_psql "$DB_NAME" -f supabase/tests/seed.sql >/dev/null

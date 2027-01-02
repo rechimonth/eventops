@@ -111,6 +111,8 @@ await db.exec(readSql('supabase/migrations/0016_redact_audit_capabilities.sql'))
 // HITO 58: sin borrado físico para clientes (el sync solo manda tombstones).
 await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
 await db.exec(readSql('supabase/migrations/0034_lww_clock_sanity.sql'));
+// HITO 114: la cota del reloj LWW conserva el paso "+1 ms" de la cascada.
+await db.exec(readSql('supabase/migrations/0035_lww_cap_keeps_cascade_step.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
@@ -531,27 +533,63 @@ ok(
 // restauración quedaba empatada con el borrado y el trigger la descartaba:
 // `restore_event` no revivía nada (lo detectó `rls:pg`, HITO 88). Por eso el
 // tope es `clock_timestamp()`.
-await db.exec('begin');
-const cadreSoft = await db.query(
-  `update public.guests
-      set is_deleted = true,
-          last_write_at = greatest(clock_timestamp(), last_write_at + interval '1 millisecond')
-    where id = $1
-    returning id`,
-  [gBorn],
-);
-const cadreBack = await db.query(
-  `update public.guests
-      set is_deleted = false,
-          last_write_at = greatest(clock_timestamp(), last_write_at + interval '1 millisecond')
-    where id = $1
-    returning id`,
-  [gBorn],
-);
-await db.exec('rollback');
+// HITO 114: la cota de 0034 (`server_clock`) APLASTABA el adelanto "+1 ms". Si el
+// borrado y la restauración caían en el mismo tick del reloj (1 ms en
+// PGlite/WASM), los dos quedaban con el MISMO `last_write_at`, el empate contra el
+// tombstone lo ganaba el tombstone y `restore_event` no revivía nada: sin error y
+// sin fila rechazada. Con una sola pasada el defecto aparecía ~la mitad de las
+// veces (medido: 10/20 restauraciones descartadas), así que la aserción se repite
+// y exige que TODAS ganen. Desde 0035 la cota es `greatest(server, guardado+1ms)`.
+const CASCADE_TRIES = 12;
+let cascadeApplied = 0;
+for (let i = 0; i < CASCADE_TRIES; i += 1) {
+  await db.exec('begin');
+  await db.query(
+    `update public.guests
+        set is_deleted = true,
+            last_write_at = greatest(clock_timestamp(), last_write_at + interval '1 millisecond')
+      where id = $1`,
+    [gBorn],
+  );
+  const cadreBack = await db.query(
+    `update public.guests
+        set is_deleted = false,
+            last_write_at = greatest(clock_timestamp(), last_write_at + interval '1 millisecond')
+      where id = $1
+      returning id`,
+    [gBorn],
+  );
+  await db.exec('rollback');
+  if (cadreBack.rows.length === 1) cascadeApplied += 1;
+}
 ok(
-  cadreSoft.rows.length === 1 && cadreBack.rows.length === 1,
-  '0034: el acotado no rompe el adelanto +1 ms dentro de una transacción (cascada/restauración)',
+  cascadeApplied === CASCADE_TRIES,
+  `0035: la restauración gana siempre dentro de la transacción (${cascadeApplied}/${CASCADE_TRIES}; con 0034 era ~mitad)`,
+);
+
+// HITO 114: la cota sigue existiendo. Un reloj 2099 no entra: el valor guardado
+// queda a lo sumo el paso mínimo (+1 ms) por delante del reloj del SERVIDOR, no
+// en el futuro lejano. Se mide dentro de una transacción para que el reloj del
+// servidor no avance entre la escritura y la lectura.
+const gCap = randomUUID();
+await db.exec('begin');
+await db.query(
+  `insert into public.guests (id, event_id, full_name, last_write_at)
+   values ($1, $2, 'cota', clock_timestamp())`,
+  [gCap, evA],
+);
+await db.query('update public.guests set last_write_at = $1 where id = $2', [FAR_FUTURE, gCap]);
+const capRow = (
+  await db.query(
+    'select last_write_at, clock_timestamp() as server_now from public.guests where id = $1',
+    [gCap],
+  )
+).rows[0];
+await db.exec('rollback');
+const capAheadMs = new Date(capRow.last_write_at).getTime() - new Date(capRow.server_now).getTime();
+ok(
+  capAheadMs <= 2 && new Date(capRow.last_write_at).getTime() < new Date(FAR_FUTURE).getTime(),
+  `0035: la cota acota 2099 al paso mínimo (${capAheadMs} ms por delante del reloj del servidor), no al futuro lejano`,
 );
 
 // HITO 113: fila envenenada que sobrevive hasta el replay de abajo, para probar
@@ -582,11 +620,13 @@ try {
 // HITO 58: sin borrado físico para clientes (el sync solo manda tombstones).
 await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
 await db.exec(readSql('supabase/migrations/0034_lww_clock_sanity.sql'));
+// HITO 114: la cota del reloj LWW conserva el paso "+1 ms" de la cascada.
+await db.exec(readSql('supabase/migrations/0035_lww_cap_keeps_cascade_step.sql'));
 } catch (error) {
   idempotent = false;
   console.error(error);
 }
-ok(idempotent, '0011..0017 + 0034 can be applied twice (idempotent)');
+ok(idempotent, '0011..0017 + 0034..0035 can be applied twice (idempotent)');
 
 // HITO 113: la reparación de 0034 (que corre al replayar la migración) no
 // puede dejar ninguna fila con reloj futuro en las 5 tablas sincronizadas.
