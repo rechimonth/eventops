@@ -164,6 +164,7 @@ await db.exec(readSql('supabase/migrations/0032_required_timestamps_not_null.sql
 // HITO 105: el ancla de tenencia (event_id), duration_min, sort_order y
 // guests.last_write_at dejan de admitir NULL: el pull los exige localmente.
 await db.exec(readSql('supabase/migrations/0033_child_tenant_anchor_not_null.sql'));
+await db.exec(readSql('supabase/migrations/0034_lww_clock_sanity.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 

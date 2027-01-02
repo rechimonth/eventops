@@ -110,6 +110,7 @@ await db.exec(readSql('supabase/migrations/0015_audit_logs_pull.sql'));
 await db.exec(readSql('supabase/migrations/0016_redact_audit_capabilities.sql'));
 // HITO 58: sin borrado físico para clientes (el sync solo manda tombstones).
 await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
+await db.exec(readSql('supabase/migrations/0034_lww_clock_sanity.sql'));
 
 const rows = async (sql, params = []) => (await db.query(sql, params)).rows;
 
@@ -337,9 +338,15 @@ ok(await deniedTo('authenticated'), 'authenticated cannot execute rsvp_by_slug')
 
 // HITO 99: el endpoint público dejó de llamar a esta función durante el
 // refactor a `createApp` y volvió a hacer un UPDATE directo con el reloj del
-// servidor. Con el reloj del cliente adelantado ese UPDATE lo descarta el
+// servidor. Con el reloj del cliente adelantado ese UPDATE lo descartaba el
 // trigger LWW (0 filas) y el endpoint respondía 404: el RSVP se perdía en
-// silencio. Queda constancia de por qué el endpoint usa la función.
+// silencio.
+//
+// HITO 113: ese descarte ya no puede ocurrir, porque 0034 acota el reloj futuro
+// a `now()` y trata un reloj almacenado en el futuro como epoch. El UPDATE
+// directo aplica. La función se sigue usando por lo que sólo ella garantiza:
+// `last_writer = 'public:rsvp'` y no resucitar invitados/eventos borrados (las
+// aserciones de abajo lo cubren).
 const directUpdate = await as('service_role', null, () =>
   db.query(
     `update public.guests
@@ -350,12 +357,12 @@ const directUpdate = await as('service_role', null, () =>
   ),
 );
 ok(
-  directUpdate.rows.length === 0,
-  'HITO 99: a direct UPDATE with the server clock loses to a future client clock (0 rows)',
+  directUpdate.rows.length === 1,
+  'HITO 113: a direct UPDATE with the server clock is no longer discarded (0034)',
 );
 ok(
-  (await guestRow(gR)).rsvp_status === 'pending',
-  'HITO 99: the discarded UPDATE leaves the RSVP pending (the old endpoint answered 404)',
+  (await guestRow(gR)).rsvp_status === 'declined',
+  'HITO 113: the direct UPDATE lands instead of leaving the RSVP pending',
 );
 
 const applied = await as('service_role', null, async () => Number((await callRsvp(slug, 'confirmed', 'vegano')).rows[0].n));
@@ -366,8 +373,8 @@ ok(
   'rsvp_by_slug writes the status and marks last_writer',
 );
 ok(
-  new Date(afterRsvp.last_write_at).getTime() > Date.parse(FAR_FUTURE),
-  'RSVP clock overtakes a future-dated client clock (no silent 404)',
+  new Date(afterRsvp.last_write_at).getTime() <= Date.now() + 1000,
+  '0034: the RSVP clock is stored bounded by the server, never in the future',
 );
 ok(
   afterRsvp.full_name === 'RSVP guest' && afterRsvp.dietary === 'vegano',
@@ -415,6 +422,154 @@ await as('authenticated', A, () =>
 );
 ok((await guestRow(gR)).full_name === 'fresco', 'client write newer than the RSVP clock is applied');
 
+// ---- HITO 113: el reloj LWW del cliente no puede venir del futuro ----------
+// El defecto (verificado antes del arreglo): un dispositivo con la hora
+// adelantada escribía `last_write_at` en el futuro y desde ahí TODA escritura
+// posterior con la hora correcta se descartaba sin error.
+//
+// La fila envenenada se siembra con el trigger desactivado porque eso es lo que
+// la versión anterior a 0034 dejaba escribir en producción.
+const gPoison = randomUUID();
+await db.query('alter table public.guests disable trigger trg_guests_lww');
+await db.query(
+  `insert into public.guests (id, event_id, full_name, last_write_at)
+   values ($1, $2, 'envenenada', $3)`,
+  [gPoison, evA, FAR_FUTURE],
+);
+await db.query('alter table public.guests enable trigger trg_guests_lww');
+
+const seeded = (await guestRow(gPoison)).last_write_at;
+ok(
+  new Date(seeded).getTime() > Date.now(),
+  'fixture: la fila envenenada conserva last_write_at 2099 (lo que la versión vieja permitía)',
+);
+
+const healed = await as('authenticated', A, () =>
+  db.query(
+    'update public.guests set full_name = $1, last_write_at = clock_timestamp() where id = $2 returning id',
+    ['curada', gPoison],
+  ),
+);
+ok(
+  healed.rows.length === 1,
+  '0034: una fila con reloj futuro vuelve a aceptar escrituras (antes: 0 filas, sin error)',
+);
+const healedRow = await guestRow(gPoison);
+ok(healedRow.full_name === 'curada', '0034: la escritura que gana es la nueva, no la envenenada');
+ok(
+  new Date(healedRow.last_write_at).getTime() <= Date.now() + 1000,
+  '0034: el reloj guardado deja de estar en el futuro',
+);
+
+// Una fila que nace con reloj futuro: la misma trampa, y antes no había trigger
+// de INSERT.
+const gBorn = randomUUID();
+await as('authenticated', A, () =>
+  db.query(
+    `insert into public.guests (id, event_id, full_name, last_write_at)
+     values ($1, $2, 'nace-futura', $3)`,
+    [gBorn, evA, FAR_FUTURE],
+  ),
+);
+const bornClock = (await guestRow(gBorn)).last_write_at;
+ok(
+  new Date(bornClock).getTime() <= Date.now() + 1000,
+  '0034: un INSERT con reloj futuro se guarda acotado al reloj del servidor',
+);
+const bornEdit = await as('authenticated', A, () =>
+  db.query(
+    'update public.guests set full_name = $1, last_write_at = clock_timestamp() where id = $2 returning id',
+    ['editable', gBorn],
+  ),
+);
+ok(bornEdit.rows.length === 1, '0034: una fila creada con reloj futuro se puede editar');
+
+// Un UPDATE con reloj futuro se aplica acotado (antes envenenaba la fila).
+const futureUpdate = await as('authenticated', A, () =>
+  db.query(
+    'update public.guests set full_name = $1, last_write_at = $2 where id = $3 returning id',
+    ['futuro', FAR_FUTURE, gBorn],
+  ),
+);
+const futureStored = await guestRow(gBorn);
+ok(
+  futureUpdate.rows.length === 1 &&
+    futureStored.full_name === 'futuro' &&
+    new Date(futureStored.last_write_at).getTime() <= Date.now() + 1000,
+  '0034: un UPDATE con reloj futuro se aplica acotado, no envenena la fila',
+);
+
+// LWW sigue intacto para relojes del pasado: la edición offline vieja pierde.
+const backdated = await as('authenticated', A, () =>
+  db.query(
+    'update public.guests set full_name = $1, last_write_at = $2 where id = $3 returning id',
+    ['vieja', BEFORE_T0, gBorn],
+  ),
+);
+ok(
+  backdated.rows.length === 0 && (await guestRow(gBorn)).full_name === 'futuro',
+  '0034: una edición offline más vieja sigue perdiendo (LWW intacto)',
+);
+
+// El trigger (0011) sólo cubría UPDATE; 0034 lo recrea para INSERT + UPDATE.
+const coversInsert = await rows(
+  `select c.relname
+     from pg_trigger tg
+     join pg_class c on c.oid = tg.tgrelid
+    where not tg.tgisinternal and tg.tgname like 'trg_%_lww' and (tg.tgtype & 4) = 4
+    order by c.relname`,
+);
+ok(
+  coversInsert.map((r) => r.relname).join(',') ===
+    'budget_items,events,guests,providers,timeline_nodes',
+  '0034: el trigger LWW cubre INSERT en las 5 tablas (antes sólo UPDATE)',
+);
+
+// HITO 113: el acotado no puede romper el adelanto "+1 ms" que 0028/0029/0030
+// usan para que la cascada borre y la restauración reviva dentro de la misma
+// transacción. Con `now()` (congelado por transacción) como tope, la
+// restauración quedaba empatada con el borrado y el trigger la descartaba:
+// `restore_event` no revivía nada (lo detectó `rls:pg`, HITO 88). Por eso el
+// tope es `clock_timestamp()`.
+await db.exec('begin');
+const cadreSoft = await db.query(
+  `update public.guests
+      set is_deleted = true,
+          last_write_at = greatest(clock_timestamp(), last_write_at + interval '1 millisecond')
+    where id = $1
+    returning id`,
+  [gBorn],
+);
+const cadreBack = await db.query(
+  `update public.guests
+      set is_deleted = false,
+          last_write_at = greatest(clock_timestamp(), last_write_at + interval '1 millisecond')
+    where id = $1
+    returning id`,
+  [gBorn],
+);
+await db.exec('rollback');
+ok(
+  cadreSoft.rows.length === 1 && cadreBack.rows.length === 1,
+  '0034: el acotado no rompe el adelanto +1 ms dentro de una transacción (cascada/restauración)',
+);
+
+// HITO 113: fila envenenada que sobrevive hasta el replay de abajo, para probar
+// que la reparación de la migración (y no otra escritura del test) la cura.
+const gRepair = randomUUID();
+await db.query('alter table public.providers disable trigger trg_providers_lww');
+await db.query(
+  `insert into public.providers (id, event_id, category, name, status, qr_token, last_write_at)
+   values ($1, $2, 'catering', 'envenenado', 'pending', 'qr-repair', $3)`,
+  [gRepair, evA, FAR_FUTURE],
+);
+await db.query('alter table public.providers enable trigger trg_providers_lww');
+ok(
+  (await rows('select last_write_at from public.providers where id = $1', [gRepair]))[0].last_write_at
+    .getTime() > Date.now(),
+  'fixture: proveedor envenenado esperando la reparación de la migración',
+);
+
 // ---- Idempotent ------------------------------------------------------------
 let idempotent = true;
 try {
@@ -426,11 +581,24 @@ try {
   await db.exec(readSql('supabase/migrations/0016_redact_audit_capabilities.sql'));
 // HITO 58: sin borrado físico para clientes (el sync solo manda tombstones).
 await db.exec(readSql('supabase/migrations/0017_no_client_hard_deletes.sql'));
+await db.exec(readSql('supabase/migrations/0034_lww_clock_sanity.sql'));
 } catch (error) {
   idempotent = false;
   console.error(error);
 }
-ok(idempotent, '0011..0017 can be applied twice (idempotent)');
+ok(idempotent, '0011..0017 + 0034 can be applied twice (idempotent)');
+
+// HITO 113: la reparación de 0034 (que corre al replayar la migración) no
+// puede dejar ninguna fila con reloj futuro en las 5 tablas sincronizadas.
+const future = await rows(`
+  select
+    (select count(*) from public.events where last_write_at > now())
+  + (select count(*) from public.guests where last_write_at > now())
+  + (select count(*) from public.providers where last_write_at > now())
+  + (select count(*) from public.budget_items where last_write_at > now())
+  + (select count(*) from public.timeline_nodes where last_write_at > now()) as n
+`);
+ok(Number(future[0].n) === 0, '0034: la reparación del replay cura la fila envenenada (no queda reloj futuro)');
 
 await db.close();
 

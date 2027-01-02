@@ -5,7 +5,27 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
-## Estado del entorno (ejecución HITO 112 — el reporte del último cierre es dato de inquilino)
+## Estado del entorno (ejecución HITO 113 — el reloj LWW no puede venir del futuro)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 respetado.** El clón arrancó en `main` (`9687a8e`, sin `PROGRESS.md` ni migraciones
+  `0003+`). Se recuperó la rama real: `git fetch --depth=50 origin openhands/eventops-sync-hardening`
+  + `git checkout -B … FETCH_HEAD` = `036273f` (HITO 112). `node scripts/preflight-branch.mjs` → OK.
+  `git status` sólo mostraba `.openhands/`.
+- `npm ci --legacy-peer-deps` → exit 0. `postgresql 17.12` instalado, así que `rls:pg` corrió de verdad.
+- **Baseline re-verificado antes de tocar nada:** `npm run verify:all` → **9/9 pasos ok**, exit 0
+  (logic **1461**, lww 30, prune 22+20, rls 294, sync:pg 159+8, sync:wm 120, rls:pg PASS).
+- **Un hito, un defecto real y alcanzable.** El reloj LWW del cliente no tenía cota superior: un
+  dispositivo con la hora adelantada escribía `last_write_at` en el futuro y, desde ahí, toda
+  escritura posterior de cualquier dispositivo con la hora correcta se descartaba **en silencio**.
+- `npm run verify:all` después del cambio → **9/9 pasos ok**, `lww` 30 → **42** (+12). `logic` 1461,
+  prune 22+20, rls 294, sync:pg 159+8, sync:wm 120 sin cambios; `rls:pg` PASS.
+- Mutaciones: **6 ejecutadas, 6 rompen**. Ninguna aserción nueva quedó como decoración.
+- **Hallazgo del propio arnés:** el primer intento acotaba contra `now()`, que está congelado por
+  transacción; eso anulaba el adelanto "+1 ms" de 0028/0029/0030 y `rls:pg` lo cazó (HITO 88,
+  `restore_event` no revivía). El tope correcto es `clock_timestamp()`, y quedó una aserción
+  explícita para que no vuelva a pasar.
+
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
 - **PASO 0 respetado.** El clón arrancó en `main` (`9687a8e`, sin `PROGRESS.md` ni migraciones
@@ -11275,3 +11295,117 @@ Este era el único con un camino alcanzable y con un dato de inquilino renderiz�
 - ~~`LOGOUT_REPORT_KEY` describe los pendientes del usuario anterior.~~ **Cerrado acá.**
 - Un kiosco de invitado sin sesión sigue leyendo `rsvp/<slug>` por backend (capability = slug): no
   toca almacenamiento local, así que no entra en este inventario.
+
+## HITO 113 — El reloj LWW del cliente no puede venir del futuro
+
+### El defecto
+
+`enforce_lww` (0011) descarta la escritura con `last_write_at` menor. Es la semántica correcta para
+una edición offline vieja, pero **no tenía cota superior**: el reloj del cliente es libre. Un
+teléfono con la hora adelantada —o un colaborador que manda `2099` a propósito— escribía una fila
+con el reloj en el futuro, y desde ahí **toda escritura posterior de cualquier dispositivo con la
+hora correcta comparaba menor y se descartaba**. El trigger devuelve `null`, el upsert responde
+éxito, WatermelonDB marca la fila como sincronizada: no hay error, no hay dead-letter, no hay fila
+rechazada en el semáforo. La edición desaparece. El mismo agujero existía en el alta: `0011` sólo
+instaló el trigger para `UPDATE`, así que una fila podía **nacer** envenenada.
+
+El arnés LWW ya tenía constancia del síntoma sin nombrarlo: `HITO 99` afirmaba «a direct UPDATE with
+the server clock loses to a future client clock (0 rows)». Ese test describía el defecto, no una
+garantía; y el `rsvp_by_slug` de 0012 existía en parte para esquivarlo adelantando el reloj **aún
+más** (`greatest(clock_timestamp(), last_write_at + 1ms)`).
+
+### Reproducción (PostgreSQL real, cadena completa de migraciones)
+
+```
+dispositivo B (reloj 2099)  -> 1 fila, last_write_at = 2099-01-01T00:00:00Z
+dispositivo A (reloj real)  -> 0 filas, sin error, dato perdido
+insert con 2099             -> aceptado: esa fila nace sin poder editarse nunca más
+```
+
+Después de `0034`, el mismo guion:
+
+```
+dispositivo B (reloj 2099)  -> 1 fila, last_write_at = 2027-01-02T07:08:33.331Z  (acotado)
+dispositivo A (reloj real)  -> 1 fila, last_write_at = 2027-01-02T07:08:33.341Z  (aplicado)
+insert con 2099             -> guardado acotado; la fila se puede editar
+```
+
+### Cambios
+
+- **`supabase/migrations/0034_lww_clock_sanity.sql` (nueva).** Tres reglas sobre `enforce_lww`:
+  1. la escritura entrante con reloj futuro se acota al reloj del servidor (`clock_timestamp()`), así
+     se guarda comparable y no envenena la fila;
+  2. un reloj **almacenado** en el futuro tampoco es válido: cuenta como epoch, de modo que una fila
+     envenenada por la versión anterior se puede volver a editar (sin esto, el acotado no serviría de
+     nada sobre lo ya escrito: la escritura nueva seguiría comparando menor);
+  3. el trigger pasa a `before insert or update` en las 5 tablas (`0011` sólo cubría `UPDATE`).
+  El resto de las reglas de 0011 queda igual (empate, tombstone, `null` = epoch).
+- **Reparación de datos en la misma migración.** `update … set last_write_at = clock_timestamp() where
+  last_write_at > clock_timestamp()` con **sólo** el trigger LWW desactivado: el
+  `trg_*_touch_updated_at` (0006) sigue activo, así `updated_at` avanza y todos los dispositivos
+  reciben la fila corregida en el próximo pull. Es idempotente (el replay la vuelve a correr y ya no
+  encuentra nada).
+- **Tope = `clock_timestamp()`, no `now()`.** `now()` está congelado por transacción; usarlo como
+  tope anulaba el adelanto "+1 ms" de 0028/0029/0030 y `rls:pg` lo detectó de inmediato
+  (`restore_event` no revivía el evento, HITO 88). Con `clock_timestamp()` la secuencia dentro de una
+  transacción sigue funcionando (aserción propia en el arnés).
+- **`supabase/tests/lww_conflict.mjs`.** +12 aserciones (30 → 42). Las dos aserciones de HITO 99 que
+  describían el síntoma se reescribieron a la garantía nueva (el UPDATE directo ya no se pierde) y la
+  que exigía `last_write_at > 2099` pasó a exigir «acotado por el servidor». La razón por la que el
+  endpoint sigue usando la función no se perdió: `last_writer = 'public:rsvp'` y no resucitar
+  invitados/eventos borrados siguen asertados por separado.
+- **Registro de la migración** en `scripts/test-rls.sh`, `supabase/tests/rls_isolation.mjs` (alta +
+  replay), `supabase/tests/sync_two_users.mjs` y `lww_conflict.mjs` (alta + replay). `verify:all` lo
+  exige.
+
+### Pruebas
+
+```
+$ npm run typecheck                       # exit 0
+$ npm run test:lww                        # LWW enforcement: 42 passed, 0 failed
+$ npm run verify:all                      # exit 0
+  ok    preflight / typecheck / logic / lww / prune / rls / sync:pg / sync:wm / rls:pg
+```
+
+Cifras: `lww` **30 → 42** (+12). `logic` 1461, prune 22+20, rls 294, sync:pg 159+8, sync:wm 120 sin
+cambios; `rls:pg` PASS. Ninguna suite existente se rompió (`restore_event`/`restore_child` incluidos).
+
+### Mutation check
+| Mutación | Resultado |
+|----------|-----------|
+| M1 quitar el acotado del reloj entrante | ❌ detectada (INSERT acotado, UPDATE acotado, LWW intacto) |
+| M2 quitar la rama «reloj almacenado futuro = epoch» | ❌ detectada (fila envenenada, ganadora, reloj guardado) |
+| M3 volver el trigger a `before update` | ❌ detectada (INSERT acotado, trigger cubre INSERT) |
+| M4 quitar la reparación de la migración | ❌ detectada (reparación del replay) |
+| M5 acotar siempre (ignorar relojes del pasado) | ❌ detectada por 7 (6 de LWW existentes + LWW intacto) |
+| M6 usar `now()` como tope | ❌ detectada (adelanto +1 ms dentro de una transacción) |
+
+M5 importa: demuestra que la aserción «una edición offline más vieja sigue perdiendo» no es
+decoración, es lo que impide que el arreglo se coma la semántica de LWW.
+
+### Por qué esto y no otra cosa
+
+Los pendientes del HITO 112 eran trabajo prohibido por el encargo (aplicar `0003…0033` a Supabase
+real), guardas para riesgos que hoy no existen (`event_members`/`event_invitations` fuera del espejo)
+o la carrera de commit ya cubierta por la ventana de solape. Este defecto era pérdida de datos real,
+silenciosa, alcanzable hoy desde el camino normal de push (un teléfono con la hora mal) y también un
+vector de manipulación: un colaborador con `2099` congela un evento entero hasta que llegue el año
+2099.
+
+### Pendientes (actualizado)
+- Aplicar `0003…0034` a un proyecto Supabase real (prohibido en este encargo).
+- Carrera de commit que empieza antes del pull y commitea después (cursor de commit/`xmin`), opcional.
+- `event_members`/`event_invitations` fuera del espejo de sync: si algún día se sincronizan offline,
+  necesitan las mismas tres guardas (nombres, tipos, nulabilidad).
+- ~~Guarda que verifique que toda clave de inquilino nueva esté en `TENANT_STORAGE_KEYS`.~~
+  **Cerrado en el HITO 112.**
+- ~~`LOGOUT_REPORT_KEY` describe los pendientes del usuario anterior.~~ **Cerrado en el HITO 112.**
+- ~~El reloj LWW del cliente puede venir del futuro y congelar la fila para siempre.~~
+  **Cerrado acá** (0034 + reparación + 12 aserciones).
+- **Límite honesto nuevo:** un reloj **atrasado** sigue perdiendo sus ediciones frente a una escritura
+  más nueva. Es LWW por reloj de cliente y no se cambia acá; lo que se cerró es la pérdida permanente
+  y silenciosa por el futuro. Si algún día se quisiera cerrar del todo, el camino es un reloj de
+  servidor por escritura (contador monótono por fila), no otro umbral en el cliente.
+- **Límite honesto:** la primera escritura que cura una fila ya envenenada gana aunque venga de un
+  reloj viejo (no hay reloj comparable). La reparación de la migración hace que ese estado no exista
+  después de aplicar 0034, así que la rama es una red de seguridad, no el mecanismo principal.

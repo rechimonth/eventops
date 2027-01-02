@@ -317,6 +317,7 @@ await db.exec(readSql('supabase/migrations/0032_required_timestamps_not_null.sql
 // HITO 105: el ancla de tenencia y los valores con DEFAULT dejan de admitir
 // NULL (el pull exige un valor en esas columnas locales).
 await db.exec(readSql('supabase/migrations/0033_child_tenant_anchor_not_null.sql'));
+await db.exec(readSql('supabase/migrations/0034_lww_clock_sanity.sql'));
 
 const legacyRates = Object.fromEntries(
   (
@@ -1264,6 +1265,7 @@ await db.exec(readSql('supabase/migrations/0008_audit_all_entities.sql'));
   await db.exec(readSql('supabase/migrations/0031_timeline_created_at.sql'));
   await db.exec(readSql('supabase/migrations/0032_required_timestamps_not_null.sql'));
   await db.exec(readSql('supabase/migrations/0033_child_tenant_anchor_not_null.sql'));
+await db.exec(readSql('supabase/migrations/0034_lww_clock_sanity.sql'));
 } catch {
   idempotent = false;
 }
