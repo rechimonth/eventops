@@ -5,6 +5,27 @@ Rama de trabajo: `openhands/eventops-sync-hardening`
 Base: `main` @ `9687a8e34a1f0dd66cf51c412bccc7baf60142e4`
 Repo: `rechimonth/eventops` (exclusivo)
 
+## Estado del entorno (ejecución HITO 114 — el drenaje explícito y la cota LWW)
+
+- OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
+- **PASO 0 respetado.** El clón arrancó en `main` (`9687a8e`): ahí no existen ni
+  `PROGRESS.md` ni `scripts/preflight-branch.mjs`, así que la primera orden fue el
+  `git fetch origin openhands/eventops-sync-hardening` +
+  `git checkout -B openhands/eventops-sync-hardening FETCH_HEAD` = `0630757`
+  (HITO 113). Con la rama real ya presente, `node scripts/preflight-branch.mjs` → OK.
+  `git status` sólo mostraba `.openhands/` sin seguimiento.
+- Imagen nueva: **sin `node_modules` y sin PostgreSQL.** `npm ci --legacy-peer-deps`
+  → exit 0. `sudo apt-get update` y después `apt-get install -y postgresql` → **17.12**
+  (la primera instalación quedó a medias con el lock de `dpkg` todavía tomado: hay que
+  esperar al proceso en curso, no relanzar).
+- **Baseline antes de tocar código:** `npm run verify:all` → **9/9 pasos ok, ningún
+  `skip`** (logic 1461, lww 42, prune, rls 294, sync:pg, sync:wm, rls:pg PASS).
+- Después del trabajo: `npm run verify:all` → **9/9**; `logic` 1461 → **1463**,
+  `lww` 42 → **43**.
+- El `lww` del baseline escondía una aserción **inestable** («0034: el acotado no rompe
+  el adelanto +1 ms…»): dos pasadas en verde y una en rojo sin tocar código. No era
+  ruido de CI: era el segundo defecto del HITO 114 asomando (ver abajo).
+
 ## Estado del entorno (ejecución de recuperación 2027-01-02 — sin hito nuevo)
 
 - OpenHands inició correctamente (no fue `SKIPPED — Preparing environment`).
@@ -11438,3 +11459,106 @@ vector de manipulación: un colaborador con `2099` congela un evento entero hast
 - **Límite honesto:** la primera escritura que cura una fila ya envenenada gana aunque venga de un
   reloj viejo (no hay reloj comparable). La reparación de la migración hace que ese estado no exista
   después de aplicar 0034, así que la rama es una red de seguridad, no el mecanismo principal.
+
+## HITO 114 — Dos silencios: el drenaje explícito se unía a la corrida en vuelo y la cota LWW borraba el paso de la cascada
+
+### Defecto A — «Reintentar» de la cuarentena no reintentaba nada
+
+`syncLoop.drainNow()` era `createSingleFlight()`: si había un drenaje en vuelo, la llamada
+**se unía a esa corrida** y recibía su resultado. Pero `drainRetryQueue()` toma su foto con
+`store.due(now)` al empezar, así que un registro reencolado después de ese instante no se
+intentaba. El camino real es exactamente ese: `SyncSemaphore.requeue()` hace
+`requeueDeadLetters(ids)` y acto seguido `getSharedLoop().drainNow()`. Con el drenaje periódico
+en vuelo (cada 60 s, y el ciclo drena antes de sincronizar), el botón **Reintentar** devolvía
+éxito sin intentar nada y el registro seguía pendiente hasta el tick siguiente. Sin error, sin
+aviso: la UI lo mostraba fuera de la cuarentena y todavía sin subir.
+
+Es el mismo motivo por el que el HITO 80 creó `createSerialQueue` para `refreshPayments`: una
+petición que necesita datos escritos **después** del inicio de la corrida en vuelo no puede
+compartirla. La corrección ya existía en el repo y no se había aplicado acá.
+
+Reproducción (dos tests nuevos en `__tests__/syncLoop.test.ts`, en rojo sobre el código viejo):
+
+```
+queue=['a'] -> drainNow()  (toma su foto)
+queue.push('b')            (el usuario reencola desde la cuarentena)
+drainNow()                 -> se unía a la corrida anterior
+=> la cola queda en ['b']: 'b' nunca se intentó
+```
+
+Cambios: `drainFlight` → `drainChain = createSerialQueue()`. `drainNow()` ahora garantiza un
+drenaje que **arranca después** de la llamada. El temporizador drena sólo si la cola está
+vacía (`drainChain.size() === 0`), para que un drenaje lento no apile una corrida por tick.
+`syncNow()` sigue deduplicado con `createSingleFlight` (el ciclo completo, no el drenaje).
+
+Mutaciones (4/4 rompen): volver al join single-flight; sacar el guardia del temporizador;
+sacar `refreshCounts` del drenaje; romper la serialización.
+
+### Defecto B — La cota del reloj LWW borraba el paso «+1 ms» de la cascada
+
+Este apareció **verificando** el arreglo anterior: `npm run verify:all` falló en el paso `lww`
+con `not ok - 0034: el acotado no rompe el adelanto +1 ms dentro de una transacción`. La
+aserción era **inestable** (2 pasadas en verde, 1 en rojo, sin tocar código), así que no era
+ruido: era un defecto real con un `ok` de una sola pasada encima.
+
+`0034` (HITO 113) acota la escritura entrante a `clock_timestamp()` cuando viene del futuro.
+La cota es correcta contra un reloj envenenado, pero también **aplasta** el adelanto
+`greatest(clock_timestamp(), last_write_at + interval '1 millisecond')` que usan 0028/0029/0030
+para que la cascada de borrado y `restore_event` ganen sobre lo que escribieron en el mismo
+instante. Si el borrado y la restauración caen dentro del mismo tick del reloj, los dos quedan
+con el **mismo** `last_write_at`; el empate contra un tombstone lo gana el tombstone (0011), el
+trigger devuelve `null` y la restauración **no revive nada**: sin error, sin fila rechazada, el
+evento sigue borrado.
+
+Medido con el `enforce_lww()` real de 0034 sobre PGlite, 20 guiones de borrar+restaurar dentro
+de una transacción:
+
+```
+restauración aplicada:   10
+restauración DESCARTADA: 10   <- el defecto
+clock_timestamp() distintos en 1000 llamadas seguidas: 1   (resolución de 1 ms en WASM)
+```
+
+La resolución del reloj no alcanza para que un paso fijo de 1 ms sobreviva a una cota que lo
+recorta a «ahora». En un Postgres real de µs la ventana es más chica, pero es la misma carrera
+y el mismo silencio (y `rls:pg` ya la había detectado una vez en el HITO 88, desde el otro lado).
+
+Cambios:
+
+- **`supabase/migrations/0035_lww_cap_keeps_cascade_step.sql` (nueva, aditiva).** Reemplaza
+  `public.enforce_lww()` con la cota `greatest(reloj del servidor, reloj guardado + 1 ms)`:
+  el paso de la cascada ya no se pierde y un cliente sigue sin poder escribir 2099 (queda a lo
+  sumo 1 ms por delante de lo guardado). El reloj **almacenado** envenenado se sigue tratando
+  como epoch, así que su cota es el reloj del servidor y la fila se puede volver a editar.
+  Los triggers no se tocan: ya apuntan a la función por nombre.
+- **Registrada en los 4 arneses** (regla de la casa): `scripts/test-rls.sh`,
+  `supabase/tests/rls_isolation.mjs` (alta **y** replay), `sync_two_users.mjs`,
+  `lww_conflict.mjs` (alta y replay).
+- **Aserción determinista en `lww_conflict.mjs`.** La pasada única se reemplazó por **12
+  intentos** que exigen 12/12 restauraciones aplicadas (con 0034 daba ~6/12), más una
+  aserción de que 2099 sigue acotado: medida contra `clock_timestamp()` del servidor dentro de
+  la misma transacción, queda **0–1 ms** por delante y nunca en el futuro lejano.
+
+Mutaciones (3/3 rompen): volver a la cota `server_clock` de 0034; sacar la cota entera; sacar
+la limpieza del reloj almacenado envenenado.
+
+### Verificación
+
+`npm run verify:all` → **9/9 pasos ok, sin `skip`** (preflight, typecheck, logic **1463**,
+lww **43**, prune, rls 294, sync:pg, sync:wm, **rls:pg PASS** sobre PostgreSQL 17.12 real).
+`lww` corrido cinco veces seguidas: 43/43 en todas.
+
+### Límites honestos (nuevos)
+
+- La cota LWW deja de ser «el reloj del servidor» exacto: pasa a ser «el servidor, o el reloj
+  guardado + 1 ms si es mayor». Un cliente que conozca el reloj guardado puede avanzar como
+  mucho 1 ms por escritura aceptada en vez de saltar a 2099; no puede congelar la fila porque
+  cualquier escritura real de 1 ms después gana. La pérdida **permanente** por un reloj en el
+  futuro sigue cerrada como en 0034. Un reloj **atrasado** sigue perdiendo, como ya documentaba
+  el HITO 113.
+- `drainNow()` ya no deduplica dos llamadas simultáneas: las encadena (la segunda arranca
+  después y encuentra la cola drenada). Se pierde el ahorro de una corrida redundante y se gana
+  la garantía que el botón promete. El drenaje periódico sí sigue sin apilar corridas.
+- El drenaje explícito sigue sin hacer pull: un registro reencolado se reintenta, pero el
+  resultado remoto no se refleja localmente hasta el próximo `syncNow()`.
+
